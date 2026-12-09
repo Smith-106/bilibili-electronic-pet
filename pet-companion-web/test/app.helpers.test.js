@@ -451,7 +451,6 @@ describe('pet companion helper coverage', () => {
     };
 
     const renderPromise = renderPetCompanion(container, { adapter });
-    const noteInput = container.querySelector('[data-role="action-note"]');
     const helpToggle = container.querySelector('[data-role="shortcut-help-toggle"]');
     const helpClose = container.querySelector('[data-role="shortcut-help-close"]');
     const liveRegion = container.querySelector('[data-role="live-region"]');

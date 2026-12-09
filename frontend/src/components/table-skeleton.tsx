@@ -11,7 +11,7 @@ interface TableSkeletonProps {
  * 表格页统一加载占位。替代 <div>加载...</div> 纯文本。
  * 容器自带 aria-busy + role="status" + sr-only 文案。
  */
-export function TableSkeleton({ rows = 5, columns = 5 }: TableSkeletonProps) {
+export function TableSkeleton({ rows = 5, columns: _columns = 5 }: TableSkeletonProps) {
   return (
     <div aria-busy="true" role="status" className="space-y-3 py-4">
       <span className="sr-only">加载中</span>

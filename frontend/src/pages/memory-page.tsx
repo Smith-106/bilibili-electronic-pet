@@ -27,9 +27,9 @@ const SPACE_TYPES = ['operator', 'project', 'archive', 'system']
 const ITEM_TYPES = ['note', 'fact', 'preference', 'event', 'companion_signal']
 const ITEM_SOURCES = ['operator', 'auto', 'user', 'system']
 
-interface MemorySpaceData extends MemorySpace {}
+type MemorySpaceData = MemorySpace
 
-interface MemoryItemsData extends MemoryItem {}
+type MemoryItemsData = MemoryItem
 
 export function MemoryPage() {
   const queryClient = useQueryClient()

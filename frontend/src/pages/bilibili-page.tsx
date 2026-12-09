@@ -40,7 +40,7 @@ function fmtDuration(sec: unknown): string {
 }
 
 /* Semantic colors come from theme tokens (all 3 themes), not hardcoded palette */
-function resolveCredentialExpiry(expiresAt?: string): { label: string; color: string } {
+function resolveCredentialExpiry(expiresAt?: string | null): { label: string; color: string } {
   if (!expiresAt) return { label: '未设置', color: 'text-muted-foreground' }
   const d = new Date(expiresAt)
   if (isNaN(d.getTime())) return { label: '无效', color: 'text-destructive' }

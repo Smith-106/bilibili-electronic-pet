@@ -14,5 +14,11 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     include: ['test/smoke.test.tsx', 'test/react/**/*.test.{ts,tsx}'],
+    coverage: {
+      provider: 'v8',
+      processingConcurrency: 1,
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['src/main.tsx', 'src/vite-env.d.ts', 'src/lib/contracts.generated.ts'],
+    },
   },
 })

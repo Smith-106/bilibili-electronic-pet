@@ -11,8 +11,27 @@ import { Loader2 } from 'lucide-react'
 
 const api = createAdminApi()
 
+type SignalFormat = 'configured' | 'enabled' | 'ready' | 'count'
+
+interface SignalSpec {
+  label: string
+  path: readonly string[]
+  format?: SignalFormat
+}
+
+interface SignalEntry {
+  label: string
+  value: string
+}
+
+interface ReadinessSignalSource extends Record<string, unknown> {
+  bilibili_diagnostics?: { effective_publish_mode?: unknown } | null
+  delivery_signals?: { effective_publish_mode?: unknown } | null
+  effective_publish_mode?: unknown
+}
+
 // 单一命名真源: 全部读取 /readiness 实际返回的 snake_case 嵌套路径, 不再做 camelCase 双拼兜底。
-const RUNTIME_SIGNAL_SPECS = [
+const RUNTIME_SIGNAL_SPECS: readonly SignalSpec[] = [
   { label: 'LLM 提供方', path: ['config', 'llm_provider'] },
   { label: '搜索提供方', path: ['config', 'search_provider'] },
   { label: '发布模式', path: ['publish', 'mode'] },
@@ -24,7 +43,7 @@ const RUNTIME_SIGNAL_SPECS = [
   { label: 'Kill Switch', path: ['kill_switch'], format: 'enabled' },
 ]
 
-const READINESS_SIGNAL_SPECS = [
+const READINESS_SIGNAL_SPECS: readonly SignalSpec[] = [
   { label: '基础就绪', path: ['foundation_ready'], format: 'ready' },
   { label: '交付就绪', path: ['delivery_ready'], format: 'ready' },
   { label: '基础阻塞', path: ['foundation_blockers'], format: 'count' },
@@ -33,16 +52,16 @@ const READINESS_SIGNAL_SPECS = [
 ]
 
 // 单一路径读取 (替代原 getFirstValue 多 key 兼容)
-function getPathValue(record, path) {
-  let current = record
+function getPathValue(record: unknown, path: readonly string[]): unknown {
+  let current: unknown = record
   for (const key of path) {
     if (current == null || typeof current !== 'object') return undefined
-    current = current[key]
+    current = (current as Record<string, unknown>)[key]
   }
   return current === null || current === '' ? undefined : current
 }
 
-function formatSignalValue(value, format) {
+function formatSignalValue(value: unknown, format?: SignalFormat): string {
   if (format === 'configured') {
     return value ? '已配置' : '未配置'
   }
@@ -61,36 +80,37 @@ function formatSignalValue(value, format) {
   return String(value)
 }
 
-function buildSignals(record, specs) {
-  return specs
-    .map((spec) => {
-      const value = getPathValue(record, spec.path)
-      if (value === undefined) {
-        return null
-      }
-      return {
-        label: spec.label,
-        value: formatSignalValue(value, spec.format),
-      }
+function buildSignals(record: unknown, specs: readonly SignalSpec[]): SignalEntry[] {
+  const result: SignalEntry[] = []
+  for (const spec of specs) {
+    const value = getPathValue(record, spec.path)
+    if (value === undefined) {
+      continue
+    }
+    result.push({
+      label: spec.label,
+      value: formatSignalValue(value, spec.format),
     })
-    .filter(Boolean)
+  }
+  return result
 }
 
-function resolveEffectivePublishMode(readiness) {
+function resolveEffectivePublishMode(readiness: ReadinessSignalSource): string {
   const mode = readiness?.bilibili_diagnostics?.effective_publish_mode
     ?? readiness?.delivery_signals?.effective_publish_mode
     ?? readiness?.effective_publish_mode
   return typeof mode === 'string' && mode.trim() ? mode.trim() : ''
 }
 
-function buildReadinessSignals(readiness) {
+function buildReadinessSignals(readiness: unknown): SignalEntry[] {
   if (!readiness || typeof readiness !== 'object' || Array.isArray(readiness)) {
     return []
   }
 
-  const entries = buildSignals(readiness, READINESS_SIGNAL_SPECS)
+  const readinessObj = readiness as ReadinessSignalSource
+  const entries = buildSignals(readinessObj, READINESS_SIGNAL_SPECS)
 
-  const effectivePublishMode = resolveEffectivePublishMode(readiness)
+  const effectivePublishMode = resolveEffectivePublishMode(readinessObj)
   if (effectivePublishMode) {
     entries.unshift({
       label: '发布模式',
@@ -101,7 +121,7 @@ function buildReadinessSignals(readiness) {
   return entries
 }
 
-function humanizeKey(key) {
+function humanizeKey(key: string): string {
   return String(key)
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[._]/g, ' ')
@@ -109,11 +129,11 @@ function humanizeKey(key) {
     .trim()
 }
 
-function flattenObservabilityEntries(value, prefix = '') {
+function flattenObservabilityEntries(value: unknown, prefix = ''): SignalEntry[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return []
   }
-  const entries = []
+  const entries: SignalEntry[] = []
   for (const [key, raw] of Object.entries(value)) {
     const nextKey = prefix ? `${prefix}.${key}` : key
     if (raw == null || raw === '') {
@@ -310,7 +330,7 @@ export function DashboardPage() {
                         <td className="px-4 py-3">
                           <StatusBadge status={j.status} />
                         </td>
-                        <td className="px-4 py-3 text-sm max-w-xs truncate" title={j.comment_text}>
+                        <td className="px-4 py-3 text-sm max-w-xs truncate" title={j.comment_text ?? undefined}>
                           {j.comment_text?.substring(0, 60)}
                         </td>
                         <td className="px-4 py-3 text-sm text-muted-foreground">{formatIsoDateTime(j.created_at)}</td>

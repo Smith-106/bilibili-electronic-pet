@@ -17,7 +17,7 @@
     "smoke:remote-platform": "node scripts/remote-platform-smoke.mjs",
     "test:ui": "playwright test",
     "build": "npm --prefix sidecar-kit run build && npm --prefix backend-ts run build && npm --prefix frontend run build && npm --prefix pet-companion-web run build && npm --prefix docs-site run build && npm --prefix douyin-sidecar run build && npm --prefix qq-sidecar run build",
-    "lint": "npm --prefix backend-ts run lint",
+    "lint": "npm --prefix backend-ts run lint && npm --prefix frontend run lint && npm --prefix sidecar-kit run lint && npm --prefix douyin-sidecar run lint && npm --prefix qq-sidecar run lint && npm --prefix pet-companion-web run lint && npm --prefix docs-site run lint",
     "deploy:config": "docker compose config && docker compose -f backend-ts/docker-compose.yml config",
     "staging:preflight": "npm --prefix backend-ts run staging:check -- --preflight-only --expanded-scope-trial --env-file ../.env.expanded-scope.preflight.example",
     "audit:high": "npm audit --audit-level=high && npm --prefix sidecar-kit audit --audit-level=high && npm --prefix backend-ts audit --audit-level=high && npm --prefix frontend audit --audit-level=high && npm --prefix pet-companion-web audit --audit-level=high && npm --prefix docs-site audit --audit-level=high && npm --prefix douyin-sidecar audit --audit-level=high && npm --prefix qq-sidecar audit --audit-level=high",

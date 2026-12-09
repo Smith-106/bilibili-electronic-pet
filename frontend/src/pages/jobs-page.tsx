@@ -233,13 +233,13 @@ export function JobsPage() {
                   {String(j.id).substring(0, 8)}
                 </TableCell>
                 <TableCell><StatusBadge status={j.status} /></TableCell>
-                <TableCell className="max-w-[200px] truncate" title={j.comment_text}>
+                <TableCell className="max-w-[200px] truncate" title={j.comment_text ?? undefined}>
                   {(j.comment_text || '').substring(0, 80)}
                 </TableCell>
                 <TableCell className="max-w-[150px] truncate" title={formatRouteContextLabel(j.route_context)}>
                   {formatRouteContextLabel(j.route_context)}
                 </TableCell>
-                <TableCell className="max-w-[150px] truncate" title={j.reply_text}>
+                <TableCell className="max-w-[150px] truncate" title={j.reply_text ?? undefined}>
                   {(j.reply_text || '').substring(0, 60)}
                 </TableCell>
                 <TableCell>
