@@ -8,15 +8,6 @@ export interface PublishPayload {
   trace_id: string;
 }
 
-export interface SidecarEnv {
-  SIDEcar_PORT?: string;
-  DOUYIN_SIDECAR_TOKEN?: string;
-  DOUYIN_DRIVER_MODE?: string;
-  DOUYIN_UPSTREAM_URL?: string;
-  DOUYIN_UPSTREAM_TOKEN?: string;
-  DOUYIN_UPSTREAM_TIMEOUT_SECONDS?: string;
-}
-
 function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
