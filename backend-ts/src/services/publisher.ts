@@ -19,11 +19,9 @@ import type { PublishIntentService, PublishReplyService } from './interfaces.js'
 import type { PublishReason } from '../domain/publish/types.js';
 import { prisma as getPrisma } from './db-queries.js';
 import {
-  recordAntiriskSignal,
   recordObservabilityEvent,
   getObservabilityDropCount,
 } from './observability.js';
-import { isPersonaInBackoff, applyBackoff } from './backoff-decision.js';
 import {
   getPublisherMode,
   resolveEffectivePublisherMode,
@@ -33,7 +31,12 @@ import {
   __resetStageReadyResolverForTest,
   type PublisherMode,
 } from './publisher-mode.js';
-import { isCircuitBreakerOpen, recordFailure, recordSuccess } from './publisher-breaker.js';
+import { recordFailure } from './publisher-breaker.js';
+import {
+  applyUnifiedAntiriskFailure,
+  checkUnifiedPublishGuards,
+  recordUnifiedPlatformOutcome,
+} from './publish-kernel.js';
 import {
   isPublishLogStorageError,
   normalizeFailureReason,
@@ -47,7 +50,6 @@ import {
   resolveIntentReplyText,
   resolveIntentCanonicalCommentId,
   resolveIntentPlatform,
-  resolveActivePersonaId,
   type PublishLogContext,
 } from './publisher-store.js';
 import {
@@ -105,36 +107,16 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     source,
   };
 
-  // A 层 backoff intercept (TASK-004): resolve the active persona and short-circuit
-  // when that persona is currently in backoff (per-persona isolation, L5). Returns the
-  // tuple [false, 'backoff_active', date, null] — does NOT throw (L7 tuple contract),
-  // so BullMQ retry is not triggered and the in-flight job simply fails this attempt.
-  // persona_id is read via resolveActivePersonaId (TASK-002 source, fail-safe null on
-  // any error). A null persona_id never enters backoff (isPersonaInBackoff returns false).
-  const backoffPersonaId = await resolveActivePersonaId();
-  if (isPersonaInBackoff(backoffPersonaId)) {
-    // H9 fix: publish 被 A 层退避拦截 (readiness red via backoff), stdout-only 无 event —
-    // 加 fire-and-forget ObservabilityEvent 使 block 可追溯 (与 applyBackoff 的 backoff_applied
-    // event 语义不同: 那是退避应用时, 这是退避生效拦截 publish 时).
-    void recordObservabilityEvent({
-      event_type: 'publish_blocked_by_backoff',
-      trace_id: intent.traceId ?? canonicalCommentId,
-      comment_id: commentId,
-      status: 'backoff_active',
-      metadata: {
-        persona_id: backoffPersonaId,
-      },
-    }).catch((error: unknown) => {
-      log.warn('publish_blocked_by_backoff_event_record_failed', {
-        comment_id: commentId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-    log.warn('publish_blocked_by_backoff', {
-      persona_id: backoffPersonaId,
-      comment_id: commentId,
-      trace_id: intent.traceId ?? canonicalCommentId,
-    });
+  // A-layer per-persona backoff intercept via unified publish kernel (ISS-001).
+  const preGuard = await checkUnifiedPublishGuards({
+    platform,
+    commentId,
+    traceId: intent.traceId ?? canonicalCommentId,
+    source,
+    checkPersonaBackoff: true,
+    checkCircuitBreaker: false,
+  });
+  if (preGuard.blocked) {
     return [false, 'backoff_active', new Date(), null];
   }
 
@@ -202,17 +184,17 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
       return [true, 'duplicate_reply', existing.published_at, { rpid: String(existing.id) }];
     }
 
-    // 2. Check circuit breaker (per-platform)
-    if (isCircuitBreakerOpen(platform)) {
-      const now = new Date();
-      void recordObservabilityEvent({
-        event_type: 'circuit_breaker_blocked',
-        trace_id: intent.traceId ?? canonicalCommentId,
-        comment_id: commentId,
-        status: 'blocked',
-        metadata: { platform, source },
-      }).catch(() => {});
-      return [false, 'circuit_breaker_open', now, null];
+    // 2. Check circuit breaker (per-platform) via unified kernel
+    const breakerGuard = await checkUnifiedPublishGuards({
+      platform,
+      commentId,
+      traceId: intent.traceId ?? canonicalCommentId,
+      source,
+      checkPersonaBackoff: false,
+      checkCircuitBreaker: true,
+    });
+    if (breakerGuard.blocked) {
+      return [false, 'circuit_breaker_open', new Date(), null];
     }
 
     // 3. Dispatch to mode-specific handler
@@ -241,12 +223,8 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
         break;
     }
 
-    // 4. Update circuit breaker (per-platform)
-    if (result[0]) {
-      recordSuccess(platform);
-    } else {
-      recordFailure(platform);
-    }
+    // 4. Update circuit breaker (per-platform) via unified kernel
+    recordUnifiedPlatformOutcome(platform, result[0], result[1]);
 
     return result;
   } catch (error) {
@@ -307,39 +285,15 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     // for all non-configuration errors so sustained outages actually open the breaker.
     recordFailure(platform);
 
-    // L3 / coding spec: classify antirisk signal subclass (-352 behavior_anomaly /
-    // -429 rate_limit) and persist synchronously via recordAntiriskSignal (fail-closed,
-    // not buffered). On DB failure the rejection propagates so readiness flags red.
-    const subclass = classifyAntiriskSubclass(error);
+    const subclass = await applyUnifiedAntiriskFailure({
+      error,
+      platform,
+      commentId,
+      traceId: intent.traceId ?? canonicalCommentId,
+      source,
+      failureReason,
+    });
     if (subclass) {
-      // persona_id attribution (TASK-002): read the active BilibiliCredential.name via
-      // getActivePersonaName. persona_id = credential.name string, shared with the C-layer
-      // @self detection gate. resolveActivePersonaId is fail-safe (null on any error, L7),
-      // so the antirisk signal still records even if the persona lookup fails.
-      const personaId = await resolveActivePersonaId();
-
-      // A 层 backoff (TASK-004): apply per-persona backoff BEFORE recording the
-      // antirisk signal so the persona is blocked for subsequent publishIntent calls
-      // (cap 600s behavior_anomaly / 60s rate_limit, L6). applyBackoff writes its own
-      // ObservabilityEvent {event_type:'backoff_applied'} (fail-closed) and never throws.
-      // CRITICAL: this is ADD after TASK-001's classifyAntiriskSubclass dispatch — the
-      // existing recordAntiriskSignal path below is preserved unchanged.
-      await applyBackoff(personaId, subclass, intent.traceId ?? canonicalCommentId);
-
-      await recordAntiriskSignal({
-        event_type: 'antirisk_signal_detected',
-        trace_id: intent.traceId ?? canonicalCommentId,
-        comment_id: commentId,
-        status: subclass,
-        error_subclass: subclass,
-        persona_id: personaId,
-        // F3 (security): persist the normalized failure_reason enum (not the raw errorMsg)
-        // to observabilityEvent.event_metadata — the raw message can carry upstream Bilibili
-        // response bodies / v_voucher (third-party content), which MUST NOT be stored
-        // verbatim in the audit log (same rationale as publish_log.failure_reason above).
-        // errorMsg is retained for the operator-only console.error at the catch entry.
-        metadata: { source, platform, error_message: failureReason },
-      });
       return [false, 'rate_limited', publishedAt, null];
     }
     // F15 (review-odyssey 006): 返回 normalize 算出的 failureReason (非硬编码 publish_failed),

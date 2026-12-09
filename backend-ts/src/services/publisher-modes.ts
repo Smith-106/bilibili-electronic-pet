@@ -4,7 +4,6 @@
  */
 
 import type { PublishReason } from '../domain/publish/types.js';
-import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { postReply, verifyReplyVisible } from './bilibili-client.js';
@@ -12,7 +11,8 @@ import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 import { recordAntiriskSignal, recordObservabilityEvent } from './observability.js';
 import { applyBackoff } from './backoff-decision.js';
 import { checkPersonaRateLimit } from './persona-token-bucket.js';
-import { isPublishLogStorageError, normalizeFailureReason, parseMockFromEnv, classifyAntiriskSubclass } from './publisher-failure.js';
+import { isPublishLogStorageError, parseMockFromEnv, classifyAntiriskSubclass } from './publisher-failure.js';
+import { dispatchWebhookPublish } from './publish-kernel.js';
 import {
   safeCreatePublishLog,
   createReplyHash,
@@ -106,71 +106,30 @@ export async function publishSimulated(
 }
 
 /**
- * webhook mode: Call external webhook for publish
+ * webhook mode: Call external webhook via unified publish kernel transport (ISS-001).
  */
 export async function publishWebhook(
   commentId: string,
   replyText: string,
   traceId?: string,
 ): Promise<PublishTuple> {
-  const webhookUrl = process.env.PUBLISHER_WEBHOOK_URL;
-  const webhookToken = process.env.PUBLISHER_WEBHOOK_TOKEN;
-  // Fix-Don't-Hide: parseInt('abc') === NaN, so the `|| '15'` fallback does not apply to a
-  // non-numeric env value. AbortSignal.timeout(NaN) throws RangeError synchronously, which
-  // would surface as a misleading `webhook_error` instead of a clean config error. Guard with
-  // isFinite — invalid config keeps the documented 15s default.
-  // review-odyssey 002: 加上界 300 (5min, webhook 单次超时封顶, 防挂起 × 重试长期阻塞 worker,
-  // 与 llm-client timeoutMs 上界守护同标准)。
-  const timeoutSeconds = parseEnvInt(process.env.PUBLISHER_TIMEOUT_SECONDS, 15, 1, 300);
-  const timeout = timeoutSeconds * 1000;
-  const now = new Date();
+  const dispatch = await dispatchWebhookPublish({
+    commentId,
+    replyText,
+    traceId,
+    includeTraceHeader: true,
+  });
 
-  if (!webhookUrl) {
-    return [false, 'webhook_not_configured', now, null];
+  if (dispatch.httpStatus !== undefined) {
+    const reason: PublishReason = dispatch.httpStatus >= 500 ? '5xx' : 'publish_failed';
+    return [false, reason, dispatch.publishedAt, { webhook_http_status: dispatch.httpStatus }];
   }
 
-  try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (webhookToken) {
-      headers['Authorization'] = `Bearer ${webhookToken}`;
-    }
-    const normalizedTraceId = typeof traceId === 'string' && traceId.trim() ? traceId.trim() : undefined;
-    if (normalizedTraceId) {
-      headers['X-Trace-Id'] = normalizedTraceId;
-    }
-
-    const response = await fetch(webhookUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        comment_id: commentId,
-        reply_text: replyText,
-        ...(normalizedTraceId ? { trace_id: normalizedTraceId } : {}),
-      }),
-      signal: AbortSignal.timeout(timeout),
-    });
-
-    if (!response.ok) {
-      // F1 (review-odyssey 004, fix-completeness): HTTP 非 2xx 是 L7 tuple-return 失败路径,
-      // 与 catch 路径一样 MUST 走 normalize 收敛 (spec S-20260711-x96s)。status 是安全 number
-      // 但 `webhook_http_${status}` 非 enum, queue 路径会原样持久化到 risk_flags 破坏 enum 一致性。
-      // 5xx → '5xx' (STANDARD enum, 可重试 channel failure), 4xx → 'publish_failed' (client 配置错)。
-      // status 保留进 metadata 供 operator 诊断, 不进 reason enum。
-      log.error(`[publisher] webhook HTTP ${response.status}`, { status: response.status });
-      return [false, response.status >= 500 ? '5xx' : 'publish_failed', now, { webhook_http_status: response.status }];
-    }
-
-    const data = await response.json();
-    return [true, 'webhook_published', now, { webhook_response: data }];
-  } catch (error) {
-    // F1 (review-odyssey 003, fix-completeness): webhook catch 走与 publishReal/publishIntentWithResult
-    // catch 同一的 normalizeFailureReason 收敛为 enum, raw error.message (可含 webhook 主机名/URL 片段)
-    // 仅留 console.error (operator-only), 不进 event_metadata/risk_flags durable 列 (spec S-20260711-9n3j)。
-    log.error('[publisher] webhook publish failed', error);
-    return [false, normalizeFailureReason(error), now, null];
+  if (dispatch.published) {
+    return [true, 'webhook_published', dispatch.publishedAt, { webhook_response: dispatch.responsePayload }];
   }
+
+  return [false, dispatch.reason as PublishReason, dispatch.publishedAt, null];
 }
 
 /**

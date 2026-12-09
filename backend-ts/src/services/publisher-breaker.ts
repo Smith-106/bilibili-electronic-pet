@@ -91,3 +91,7 @@ export function recordSuccess(platform: string): void {
 function isCircuitBreakerEnabled(): boolean {
   return process.env.PUBLISHER_CIRCUIT_BREAKER_ENABLED !== 'false';
 }
+
+export function __resetCircuitBreakersForTest(): void {
+  breakers.clear();
+}

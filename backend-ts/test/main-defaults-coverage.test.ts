@@ -11,6 +11,8 @@ import type { RuntimeSettings } from '../src/server/contracts.js';
 import { DuplicateKeyError } from '../src/lib/duplicate-key-error.js';
 import { resetPlatformControlState, setPlatformControlState } from '../src/platforms/control-state.js';
 import { __resetObservabilityBufferForTest } from '../src/services/observability.js';
+import { __resetCircuitBreakersForTest } from '../src/services/publisher-breaker.js';
+import { __resetBackoffMapForTest } from '../src/services/backoff-decision.js';
 
 const {
   buildDefaultServerDependenciesMock,
@@ -2952,6 +2954,10 @@ describe('main default dependency coverage', () => {
       status: 'failed',
     });
 
+    // ISS-001: 3 consecutive webhook failures above legitimately trip the shared circuit breaker;
+    // reset breaker state before exercising the independent native_bilibili case in this test.
+    __resetCircuitBreakersForTest();
+    __resetBackoffMapForTest();
     postReplyMock.mockResolvedValueOnce({ success: true });
     await expect(
       t.defaultPublishGatewayReply(
