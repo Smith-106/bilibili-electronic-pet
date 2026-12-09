@@ -1,6 +1,6 @@
 import './styles.css';
 
-const releaseUrl = 'https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.5.0';
+const releaseUrl = 'https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.0';
 const pagesUrl = 'https://smith-106.github.io/bilibili-electronic-pet/';
 const OPS_STORAGE_KEY = 'bili_pet_docs_ops_v1';
 
@@ -57,8 +57,8 @@ const readerPaths = [
 ];
 
 const baseline = [
-  ['Shipped baseline', 'v1.5.0', 'Current Bilibili-first release baseline with the TypeScript backend and operator control plane.'],
-  ['Docs release', 'v1.5.0', 'GitHub Pages documentation layer and docs deployment workflow.'],
+  ['Shipped baseline', 'v1.6.0', 'Current Bilibili-first release baseline with the TypeScript backend and operator control plane.'],
+  ['Docs release', 'v1.6.0', 'GitHub Pages documentation layer and docs deployment workflow.'],
   ['Pages path', '/bilibili-electronic-pet/', 'Project site base path used by the Vite docs build.'],
   ['Scope', 'Docs only', 'This documentation surface explains the runtime and release shape without changing business logic.'],
 ];
@@ -384,7 +384,7 @@ function createAppMarkup() {
     <main id="top" tabindex="-1">
       <section class="hero" id="overview">
         <div class="hero-copy">
-          <p class="eyebrow">Documentation · v1.5.0 docs release</p>
+          <p class="eyebrow">Documentation · v1.6.0 docs release</p>
           <h1>One docs surface for product shape, runtime boundaries, and release truth.</h1>
           <p class="hero-text">
             This site explains what the repository actually ships today: the Bilibili-first automation flow,
@@ -569,7 +569,7 @@ function createAppMarkup() {
     </main>
 
     <footer>
-      <p>Bilibili Electronic Pet documentation site · Repository baseline v1.5.0 · Docs release v1.5.0</p>
+      <p>Bilibili Electronic Pet documentation site · Repository baseline v1.6.0 · Docs release v1.6.0</p>
     </footer>
   `;
 }

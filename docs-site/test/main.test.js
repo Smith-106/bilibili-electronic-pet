@@ -19,7 +19,7 @@ describe('docs site', () => {
     expect(document.querySelector('th')?.getAttribute('scope')).toBe('col');
     expect(document.querySelector('#platforms')?.textContent).toContain('Bilibili');
     expect(document.querySelector('#deploy')?.textContent).toContain('Release and deployment runbook');
-    expect(document.querySelector('footer')?.textContent).toContain('Docs release v1.5.0');
+    expect(document.querySelector('footer')?.textContent).toContain('Docs release v1.6.0');
   });
 
   it('supports interactive ops checklist persistence and deploy command copy', async () => {

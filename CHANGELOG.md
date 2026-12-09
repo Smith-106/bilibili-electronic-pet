@@ -3,6 +3,52 @@
 本文件记录 bilibili-electronic-pet 的版本变更。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.6.0] - 2026-12-10
+
+minor 版本：面向生产稳定性、架构解耦与全端体验的综合升级。覆盖核心可靠性与安全加固（`odyssey-improve`）、11 项架构与工程债清零（`ISS-001`..`ISS-011`）以及管理后台、伴宠 Web 与文档站三端 UI 体验重构（`odyssey-ui`）。无 breaking change（公共 API 响应兼容，53 个测试契约导出完整保留，Prisma 7.10.1 生产基线保持不变）。
+
+### Added
+
+- **`/readiness` 双视图脱敏鉴权与探针防放大 (ISS-003)**
+  - 未鉴权探针返回精简健康态视图，已鉴权管理员/运维请求返回完整诊断细节，配合 30 秒 TTL 缓存降低高频探针放大风险。
+- **记忆条目删除闭环 (ISS-004)**
+  - 补齐 `DELETE /api/admin/memory/items/:itemId` 路由与审计日志，打通管理后台记忆删除交互。
+- **共享 Sidecar 基础包 `@bili-pet/sidecar-kit` (ISS-005)**
+  - 抽取统一 Fastify 服务、签名鉴权、Webhook 代理与优雅停机内核，消除 `douyin-sidecar` 与 `qq-sidecar` 93%+ 重复代码。
+- **Prisma 7 CVE 防降级守卫 (`audit:prisma-guard`) (ISS-010)**
+  - 新增 `scripts/check-prisma-cve.mjs` 与对应测试，通过 `overrides.effect` 缓解上游 `@prisma/config` 传递告警并防止依赖修复误降级 Prisma 7.10.1。
+- **有界环境变量解析工具与 ESLint 防复发门禁 (ISS-011)**
+  - 抽离共享 `parseEnvInt` / `parseEnvFloat` 工具并在 `backend-ts/eslint.config.mjs` 启用 `no-restricted-syntax` 规则阻断裸 `parseInt`/`parseFloat(process.env.*)` 复发。
+
+### Changed & Refactored
+
+- **统一双发布内核 (ISS-001)**
+  - 统一 Gateway HTTP（`publish-execution.ts`）与 Worker（`publisher.ts`）双发布路径及失败分类/归一化语义。
+- **跨进程状态外置与路由依赖注入 (ISS-002)**
+  - 统一轮询入队路径，将 4 处 API/Worker 跨进程内存单例状态外置至 Redis/DB，完成 17 组路由依赖注入改造并消除反向依赖。
+- **前端 TypeScript 严格模式与跨包 Lint / Coverage 接入 (ISS-006)**
+  - 开启 `frontend/tsconfig.app.json` `strict: true`，将全仓 7 个子包统一接入 `npm run lint` 与 `@vitest/coverage-v8` 覆盖率统计。
+- **结构化日志迁移与超大文件拆解 (ISS-008)**
+  - 迁移后端 75 处 `console.*` 至脱敏结构化 logger 并启用 ESLint `no-console` 门禁；按单一职责拆解 8 个超 500 行大文件并移除确认未接入的冗余模块（`queue-retry-orchestrator`、`provider-registry`）。
+
+### Performance & Security
+
+- **数据库复合索引优化 (ISS-007)**
+  - 为 `Comment(video_id, created_at)` 与 `PublishLog(status, created_at)` 添加 Prisma 复合索引并清理冗余索引。
+- **核心可靠性、安全与可观测性加固 (`odyssey-improve`)**
+  - 完成 3 项 Critical、20+ 项 High 及多项 Medium/Sibling 改进（覆盖架构边界、安全防线、并发可靠性、性能瓶颈与可观测性补齐），同步重编伴宠静态产物。
+- **全仓高危依赖告警清零 (ISS-009 / ISS-010 / v1.6.0 Release Audit)**
+  - 升级 `promptfoo` 至 0.127 与 `vitest` 补丁，并完成前端及 Sidecar 开发依赖安全更新；全仓 8 个包 `npm run audit:high` 与生产依赖审计均为 0 High/Critical 漏洞。
+
+### UI / UX (`odyssey-ui`)
+
+- **管理后台 (`frontend`)**
+  - 修复排版字阶倒挂、双层嵌套边框、暗色与护眼（Sepia）主题对比度与徽章底色、移动端抽屉无障碍焦点陷阱、角色卡闭包状态、多页错误恢复与宽表响应式溢出；补齐 `ErrorBoundary`、后端 `/admin` 静态托管与 Playwright UI 冒烟测试。
+- **电子宠物伴宠端 (`pet-companion-web`)**
+  - 修复布局特异性冲突、`hidden` 属性失效、对比度、无障碍语义、伴宠网格拉伸与互动反馈。
+- **项目文档站 (`docs-site`)**
+  - 重构首屏字阶、移动端导航、WCAG 对比度、Design Token 体系，新增可持久化运维检查清单与部署命令一键复制。
+
 ## [1.5.0] - 2026-09-19
 
 minor 版本：v1.4.1 之后的架构收口与性能/可观测性改进。核心是 route 数据访问层收口、前后端契约单一真源、无界查询分页化、observability 补齐、god-file 拆分，以及仓库文档结构整理。无 breaking change（HTTP 响应字段逐字节不变，公共 API 签名不变）。

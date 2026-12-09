@@ -11,9 +11,9 @@ version**, bumped in lockstep on every release:
 
 | Package | `package.json` | Version |
 |---------|----------------|---------|
-| repo root | `package.json` | `1.4.1` |
-| `backend-ts` | `backend-ts/package.json` | `1.4.1` |
-| `frontend` | `frontend/package.json` | `1.4.1` |
+| repo root | `package.json` | `1.6.0` |
+| `backend-ts` | `backend-ts/package.json` | `1.6.0` |
+| `frontend` | `frontend/package.json` | `1.6.0` |
 
 These follow [Semantic Versioning](https://semver.org/): **MAJOR** breaking
 change, **MINOR** backward-compatible feature, **PATCH** backward-compatible
@@ -29,6 +29,7 @@ release on a different cadence and are not part of the core release train:
 
 | Package | Version | Reasoning |
 |---------|---------|-----------|
+| `sidecar-kit` | `1.0.0` | Shared Fastify server, auth, webhook proxy, and shutdown kit used by sidecars. |
 | `douyin-sidecar` | `1.2.0` | Independent sidecar; bumped on its own feature/fix line. |
 | `qq-sidecar` | `1.2.0` | Independent sidecar; bumped on its own feature/fix line. |
 | `docs-site` | `1.0.0` | Documentation site; version tracks its own content releases. |
