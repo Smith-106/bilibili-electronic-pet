@@ -37,10 +37,10 @@ export function recordFailure(platform: string): void {
   // comparison always false and silently disable the circuit breaker (fail-open).
   // Guard with isFinite — invalid config keeps the documented default.
   const thresholdRaw = parseInt(process.env.PUBLISHER_CIRCUIT_FAILURE_THRESHOLD || '3', 10);
-  const threshold = Number.isFinite(thresholdRaw) && thresholdRaw > 0 ? thresholdRaw : 3;
+  const threshold = Number.isFinite(thresholdRaw) && thresholdRaw > 0 && thresholdRaw <= 100 ? thresholdRaw : 3;
   if (breaker.failureCount >= threshold) {
     const openSecondsRaw = parseInt(process.env.PUBLISHER_CIRCUIT_OPEN_SECONDS || '30', 10);
-    const openSeconds = Number.isFinite(openSecondsRaw) && openSecondsRaw > 0 ? openSecondsRaw : 30;
+    const openSeconds = Number.isFinite(openSecondsRaw) && openSecondsRaw > 0 && openSecondsRaw <= 3600 ? openSecondsRaw : 30;
     breaker.openUntil = Date.now() + openSeconds * 1000;
     // H7 fix: circuit-breaker OPEN stdout-only 无 ObservabilityEvent 无 gate — 加 fire-and-forget
     // event 使 breaker 翻红可追溯 (平台级非 job 级, trace_id 用 ensureTraceId 占位, 非绑定单 comment).
@@ -71,8 +71,26 @@ export function recordFailure(platform: string): void {
 
 export function recordSuccess(platform: string): void {
   const breaker = getPlatformBreaker(platform);
+  const wasOpen = breaker.openUntil > 0;
   breaker.failureCount = 0;
   breaker.openUntil = 0;
+  if (wasOpen) {
+    void recordObservabilityEvent({
+      event_type: 'circuit_breaker_closed',
+      trace_id: ensureTraceId(),
+      status: 'closed',
+      metadata: { platform },
+    }).catch((error: unknown) => {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          message: 'circuit_breaker_closed_event_record_failed',
+          platform,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    });
+  }
 }
 
 function isCircuitBreakerEnabled(): boolean {

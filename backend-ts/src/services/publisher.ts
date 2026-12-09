@@ -218,6 +218,13 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     // 2. Check circuit breaker (per-platform)
     if (isCircuitBreakerOpen(platform)) {
       const now = new Date();
+      void recordObservabilityEvent({
+        event_type: 'circuit_breaker_blocked',
+        trace_id: intent.traceId ?? canonicalCommentId,
+        comment_id: commentId,
+        status: 'blocked',
+        metadata: { platform, source },
+      }).catch(() => {});
       return [false, 'circuit_breaker_open', now, null];
     }
 
@@ -311,6 +318,11 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     if (error instanceof Error && error.name === 'NotConfiguredError') {
       return [false, 'not_configured', publishedAt, null];
     }
+
+    // IMP-H04: thrown runtime/upstream exceptions (e.g. network errors, Bilibili API rejections)
+    // bypassed step 4 above and never tripped the per-platform circuit breaker. Record failure here
+    // for all non-configuration errors so sustained outages actually open the breaker.
+    recordFailure(platform);
 
     // L3 / coding spec: classify antirisk signal subclass (-352 behavior_anomaly /
     // -429 rate_limit) and persist synchronously via recordAntiriskSignal (fail-closed,

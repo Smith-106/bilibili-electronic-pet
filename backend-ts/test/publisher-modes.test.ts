@@ -954,4 +954,44 @@ describe('publisher mode coverage', () => {
     expect(result[3]).toBeNull();
     expect(postReplyMock).not.toHaveBeenCalled();
   });
+
+  it('opens the circuit breaker on thrown publish errors and clamps out-of-range breaker env values (IMP-H04)', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2035-01-01T00:00:00.000Z'));
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    process.env.PUBLISHER_CIRCUIT_BREAKER_ENABLED = 'true';
+    process.env.PUBLISHER_CIRCUIT_FAILURE_THRESHOLD = '1';
+    // Out-of-range open seconds (>3600) must fall back to 30s default
+    process.env.PUBLISHER_CIRCUIT_OPEN_SECONDS = '999999';
+    process.env.PUBLISHER_MODE = 'real_publish';
+    postReplyMock.mockRejectedValueOnce(new Error('fetch failed ECONNREFUSED'));
+
+    const first = await publishIntentWithResult(
+      buildIntent({
+        target: {
+          platform: 'bilibili',
+          targetKind: 'comment-reply' as const,
+          externalId: 'comment-throw-breaker-1',
+          canonicalId: 'bilibili:comment-throw-breaker-1',
+        },
+      }),
+    );
+    expect(first.slice(0, 2)).toEqual([false, 'network_error']);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('for 30s after'),
+    );
+
+    const blocked = await publishIntentWithResult(
+      buildIntent({
+        target: {
+          platform: 'bilibili',
+          targetKind: 'comment-reply' as const,
+          externalId: 'comment-throw-breaker-2',
+          canonicalId: 'bilibili:comment-throw-breaker-2',
+        },
+      }),
+    );
+    expect(blocked.slice(0, 2)).toEqual([false, 'circuit_breaker_open']);
+  });
 });
