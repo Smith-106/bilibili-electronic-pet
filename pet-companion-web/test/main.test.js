@@ -55,6 +55,17 @@ describe('pet companion bootstrap', () => {
     expect(document.querySelector('[data-surface="pet-companion"]')?.textContent).toContain('Unknown startup error');
   });
 
+  it('escapes HTML in bootstrap error messages to prevent XSS (IMP-M02)', async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    renderPetCompanionMock.mockRejectedValueOnce(new Error('<img src=x onerror=alert(1)>'));
+
+    await import('../src/main.js?case=xss');
+    await flushPromises();
+
+    expect(document.querySelector('img')).toBeNull();
+    expect(document.querySelector('.panel-copy')?.textContent).toBe('<img src=x onerror=alert(1)>');
+  });
+
   it('does nothing when the page root is absent', async () => {
     document.body.innerHTML = '';
 
