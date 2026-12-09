@@ -2,6 +2,7 @@ import './styles.css';
 
 const releaseUrl = 'https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.5.0';
 const pagesUrl = 'https://smith-106.github.io/bilibili-electronic-pet/';
+const OPS_STORAGE_KEY = 'bili_pet_docs_ops_v1';
 
 const heroPanels = [
   {
@@ -91,8 +92,8 @@ const responsibilities = [
 ];
 
 const stack = [
-  ['Backend', 'Node.js 20, TypeScript 5, Fastify 5, Prisma 7, Vitest'],
-  ['Frontend', 'Vite 6, native ES modules, native CSS, no React or Vue'],
+  ['Backend', 'Node.js 22+, TypeScript 5, Fastify 5, Prisma 7, Vitest'],
+  ['Frontend', 'Admin UI: React 19, TypeScript 5, Tailwind CSS v4, Vite 6; Companion & Docs: Vite 6 + native ESM'],
   ['Infra', 'Docker, Docker Compose, Redis 7, SQLite or libSQL'],
   ['Worker model', 'BullMQ, ioredis, comment-event queue, polling scheduler'],
 ];
@@ -124,6 +125,13 @@ const deploySteps = [
   ['Deploy docs separately', 'Publish the docs site through the GitHub Pages workflow rather than coupling it to the business runtime deployment.'],
 ];
 
+const deployCommands = [
+  ['Initialize env', 'cp .env.example .env'],
+  ['Start runtime stack', 'docker compose up -d --build'],
+  ['Verify readiness', 'curl -fsS http://127.0.0.1:8080/readiness'],
+  ['Validate packages', 'npm run lint && npm test && npm run build'],
+];
+
 const ops = [
   'Confirm active Bilibili credentials and monitored video configuration before debugging downstream publish behavior.',
   'Check queue depth, worker logs, and Redis connectivity before treating a missing job as a frontend issue.',
@@ -149,13 +157,25 @@ const platforms = [
   ['WeChat', 'Not supported', 'Outside the current roadmap boundary.', 'Do not present it as available.'],
 ];
 
+function escapeAttr(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+function formatInlineCode(text) {
+  return String(text).replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+}
+
 function renderCardGrid(items) {
   return items
     .map(
       ([title, body]) => `
         <article class="card">
           <h3>${title}</h3>
-          <p>${body}</p>
+          <p>${formatInlineCode(body)}</p>
         </article>
       `,
     )
@@ -191,15 +211,21 @@ function renderBaseline(items) {
     .join('');
 }
 
-function renderTable(headers, rows) {
+function renderTable(caption, headers, rows) {
   return `
-    <div class="table-wrap">
+    <div class="table-wrap" tabindex="0" role="region" aria-label="${escapeAttr(caption)}">
       <table>
+        <caption class="sr-only">${caption}</caption>
         <thead>
-          <tr>${headers.map((header) => `<th>${header}</th>`).join('')}</tr>
+          <tr>${headers.map((header) => `<th scope="col">${header}</th>`).join('')}</tr>
         </thead>
         <tbody>
-          ${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('')}
+          ${rows
+            .map(
+              (row) =>
+                `<tr>${row.map((cell) => `<td>${formatInlineCode(cell)}</td>`).join('')}</tr>`,
+            )
+            .join('')}
         </tbody>
       </table>
     </div>
@@ -211,15 +237,44 @@ function renderSteps(items) {
     .map(
       ([title, body], index) => `
         <li class="step">
-          <span>${String(index + 1).padStart(2, '0')}</span>
+          <span aria-hidden="true">${String(index + 1).padStart(2, '0')}</span>
           <div>
             <h3>${title}</h3>
-            <p>${body}</p>
+            <p>${formatInlineCode(body)}</p>
           </div>
         </li>
       `,
     )
     .join('');
+}
+
+function renderCommandStack(items) {
+  return `
+    <div class="command-stack" aria-label="Release verification commands">
+      ${items
+        .map(
+          ([label, command], index) => `
+            <div class="command-row">
+              <div class="command-body">
+                <span class="command-label">${label}</span>
+                <code>${command}</code>
+              </div>
+              <button
+                type="button"
+                class="copy-cmd-btn"
+                data-role="copy-command"
+                data-command-index="${index}"
+                data-command="${escapeAttr(command)}"
+                aria-label="Copy command: ${escapeAttr(label)}"
+              >
+                Copy
+              </button>
+            </div>
+          `,
+        )
+        .join('')}
+    </div>
+  `;
 }
 
 function renderHeroPanels(items) {
@@ -259,10 +314,10 @@ function renderStatusTable(items) {
       ${items
         .map(
           ([label, status, note]) => `
-            <div>
-              <span>${label}</span>
-              <strong>${status}</strong>
-              <span>${note}</span>
+            <div class="status-row">
+              <span class="status-name">${label}</span>
+              <strong class="status-badge">${status}</strong>
+              <span class="status-note">${note}</span>
             </div>
           `,
         )
@@ -273,22 +328,51 @@ function renderStatusTable(items) {
 
 function renderCallout(type, title, body) {
   return `
-    <aside class="callout ${type}">
+    <aside class="callout ${type}" aria-label="${escapeAttr(title)}">
       <strong>${title}</strong>
       <p>${body}</p>
     </aside>
   `;
 }
 
+function renderOpsChecklist(items) {
+  return `
+    <div class="ops-toolbar">
+      <span class="ops-progress" data-role="ops-progress">0 / ${items.length} verified</span>
+      <button type="button" class="ops-reset-btn" data-role="ops-reset">Reset checklist</button>
+    </div>
+    <ul class="ops-list">
+      ${items
+        .map(
+          (item, index) => `
+            <li class="ops-item">
+              <label class="ops-check-label">
+                <input type="checkbox" class="ops-checkbox" data-role="ops-check" data-ops-index="${index}" />
+                <span>${item}</span>
+              </label>
+            </li>
+          `,
+        )
+        .join('')}
+    </ul>
+  `;
+}
+
 function createAppMarkup() {
   return `
+    <div class="reading-progress" aria-hidden="true">
+      <span class="reading-progress-bar" data-role="reading-progress"></span>
+    </div>
+    <a class="skip-link" href="#top">Skip to documentation content</a>
+    <div class="sr-only" data-role="docs-live" aria-live="polite" aria-atomic="true"></div>
+
     <header class="site-header">
       <a class="brand" href="#top" aria-label="Bilibili Electronic Pet documentation home">
-        <span class="brand-mark">B</span>
+        <span class="brand-mark" aria-hidden="true">B</span>
         <span>Bilibili Electronic Pet</span>
       </a>
       <nav aria-label="Primary">
-        <a href="#overview">Overview</a>
+        <a href="#overview" aria-current="location">Overview</a>
         <a href="#architecture">Architecture</a>
         <a href="#principles">Principles</a>
         <a href="#deploy">Deploy</a>
@@ -297,7 +381,7 @@ function createAppMarkup() {
       </nav>
     </header>
 
-    <main id="top">
+    <main id="top" tabindex="-1">
       <section class="hero" id="overview">
         <div class="hero-copy">
           <p class="eyebrow">Documentation · v1.5.0 docs release</p>
@@ -376,19 +460,19 @@ function createAppMarkup() {
             The backend, worker, queue, database, admin UI, and companion UI all belong to one delivery contract.
           </p>
         </div>
-        <div class="diagram" role="img" aria-label="Runtime architecture diagram">
-          <div>Admin UI</div>
-          <div>Companion UI</div>
-          <div class="wide">Fastify API · Readiness · Gateway · Audit</div>
-          <div>Bilibili Poller</div>
-          <div>BullMQ Worker</div>
-          <div>Redis Queue</div>
-          <div>Prisma</div>
-          <div>SQLite / libSQL</div>
-          <div>Static asset serving</div>
-        </div>
+        <ul class="diagram" role="region" aria-label="Runtime architecture diagram">
+          <li class="diagram-node diagram-top">Admin UI</li>
+          <li class="diagram-node diagram-top">Companion UI</li>
+          <li class="diagram-node wide">Fastify API · Readiness · Gateway · Audit</li>
+          <li class="diagram-node diagram-core">Bilibili Poller</li>
+          <li class="diagram-node diagram-core">BullMQ Worker</li>
+          <li class="diagram-node diagram-core">Redis Queue</li>
+          <li class="diagram-node diagram-core">Prisma</li>
+          <li class="diagram-node diagram-core">SQLite / libSQL</li>
+          <li class="diagram-node diagram-core">Static asset serving</li>
+        </ul>
         <div class="stack-grid">${renderCardGrid(stack)}</div>
-        ${renderTable(['Surface', 'Primary role', 'Why it matters'], responsibilities)}
+        ${renderTable('Runtime surface responsibilities', ['Surface', 'Primary role', 'Why it matters'], responsibilities)}
       </section>
 
       <section id="flow" class="section flow-deep">
@@ -404,7 +488,7 @@ function createAppMarkup() {
             .map(
               ([state, trigger], index) => `
                 <article>
-                  <span>${String(index + 1).padStart(2, '0')}</span>
+                  <span aria-hidden="true">${String(index + 1).padStart(2, '0')}</span>
                   <h3>${state}</h3>
                   <p>${trigger}</p>
                 </article>
@@ -440,7 +524,10 @@ function createAppMarkup() {
           'Before calling a release ready',
           'Use readiness, queue health, and package builds as release truth. A running process or a rendered page is not enough on its own.',
         )}
-        <ol class="steps">${renderSteps(deploySteps)}</ol>
+        <div class="deploy-layout">
+          <ol class="steps">${renderSteps(deploySteps)}</ol>
+          ${renderCommandStack(deployCommands)}
+        </div>
       </section>
 
       <section id="ops" class="section ops">
@@ -448,7 +535,7 @@ function createAppMarkup() {
           <p class="eyebrow">Operations</p>
           <h2>Operator checklist for live systems.</h2>
         </div>
-        <ul>${ops.map((item) => `<li>${item}</li>`).join('')}</ul>
+        ${renderOpsChecklist(ops)}
       </section>
 
       <section id="troubleshooting" class="section">
@@ -460,7 +547,7 @@ function createAppMarkup() {
             treating every problem as a frontend issue.
           </p>
         </div>
-        ${renderTable(['Symptom', 'Likely boundary', 'Check first'], troubleshooting)}
+        ${renderTable('Subsystem troubleshooting map', ['Symptom', 'Likely boundary', 'Check first'], troubleshooting)}
       </section>
 
       <section id="platforms" class="section roadmap">
@@ -477,7 +564,7 @@ function createAppMarkup() {
             'Trial capability is still useful for validation, but it must not be presented as equivalent to the primary shipped platform.',
           )}
         </div>
-        ${renderTable(['Platform', 'Status', 'Capability', 'Notes'], platforms)}
+        ${renderTable('Platform support matrix', ['Platform', 'Status', 'Capability', 'Notes'], platforms)}
       </section>
     </main>
 
@@ -487,8 +574,146 @@ function createAppMarkup() {
   `;
 }
 
+function readOpsState() {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(OPS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeOpsState(state) {
+  try {
+    globalThis.sessionStorage?.setItem(OPS_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore restricted storage environments.
+  }
+}
+
+function wireInteractions(root) {
+  const liveRegion = root.querySelector('[data-role="docs-live"]');
+  const progressBar = root.querySelector('[data-role="reading-progress"]');
+  const announce = (msg) => {
+    if (liveRegion) {
+      liveRegion.textContent = '';
+      liveRegion.textContent = msg;
+    }
+  };
+
+  // Copyable deploy commands
+  const copyButtons = [...root.querySelectorAll('[data-role="copy-command"]')];
+  copyButtons.forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const command = btn.getAttribute('data-command') || '';
+      try {
+        if (globalThis.navigator?.clipboard?.writeText) {
+          await globalThis.navigator.clipboard.writeText(command);
+        }
+      } catch {
+        // Still acknowledge selection in restricted contexts.
+      }
+      btn.textContent = 'Copied';
+      btn.classList.add('is-copied');
+      announce(`Copied command: ${command}`);
+      setTimeout(() => {
+        btn.textContent = 'Copy';
+        btn.classList.remove('is-copied');
+      }, 1800);
+    });
+  });
+
+  // Checkable ops checklist persisted in sessionStorage
+  const opsBoxes = [...root.querySelectorAll('[data-role="ops-check"]')];
+  const opsProgress = root.querySelector('[data-role="ops-progress"]');
+  const opsReset = root.querySelector('[data-role="ops-reset"]');
+  const savedOps = readOpsState();
+
+  const syncOpsProgress = () => {
+    const checkedCount = opsBoxes.filter((box) => box.checked).length;
+    if (opsProgress) {
+      opsProgress.textContent = `${checkedCount} / ${opsBoxes.length} verified`;
+    }
+    opsBoxes.forEach((box) => {
+      box.closest('.ops-item')?.classList.toggle('is-checked', box.checked);
+    });
+  };
+
+  opsBoxes.forEach((box) => {
+    const idx = box.getAttribute('data-ops-index');
+    if (idx && savedOps[idx]) {
+      box.checked = true;
+    }
+    box.addEventListener('change', () => {
+      const next = {};
+      opsBoxes.forEach((b) => {
+        const key = b.getAttribute('data-ops-index');
+        if (key && b.checked) next[key] = true;
+      });
+      writeOpsState(next);
+      syncOpsProgress();
+    });
+  });
+
+  opsReset?.addEventListener('click', () => {
+    opsBoxes.forEach((box) => {
+      box.checked = false;
+    });
+    writeOpsState({});
+    syncOpsProgress();
+    announce('Operations checklist reset.');
+  });
+
+  syncOpsProgress();
+
+  // Hairline reading progress bar
+  if (progressBar && typeof globalThis.addEventListener === 'function') {
+    const updateProgress = () => {
+      const docEl = document.documentElement;
+      const maxScroll = Math.max(1, docEl.scrollHeight - (globalThis.innerHeight || 900));
+      const ratio = Math.min(1, Math.max(0, (globalThis.scrollY || 0) / maxScroll));
+      progressBar.style.transform = `scaleX(${ratio})`;
+    };
+    globalThis.addEventListener('scroll', updateProgress, { passive: true });
+    updateProgress();
+  }
+
+  // Primary navigation ScrollSpy
+  const navLinks = [...root.querySelectorAll('.site-header nav a[href^="#"]')];
+  if (typeof globalThis.IntersectionObserver === 'function' && navLinks.length > 0) {
+    const sectionMap = new Map();
+    navLinks.forEach((link) => {
+      const id = link.getAttribute('href')?.slice(1);
+      const section = id ? root.querySelector(`#${id}`) : null;
+      if (section) sectionMap.set(section, link);
+    });
+
+    const observer = new globalThis.IntersectionObserver(
+      (entries) => {
+        const visible = entries.find((entry) => entry.isIntersecting);
+        if (!visible) return;
+        const activeLink = sectionMap.get(visible.target);
+        if (!activeLink) return;
+        navLinks.forEach((link) => {
+          if (link === activeLink) {
+            link.setAttribute('aria-current', 'location');
+          } else {
+            link.removeAttribute('aria-current');
+          }
+        });
+      },
+      { rootMargin: '-25% 0px -60% 0px', threshold: 0.05 },
+    );
+
+    sectionMap.forEach((_link, section) => observer.observe(section));
+  }
+}
+
 const appRoot = document.querySelector('#app');
 
 if (appRoot) {
   appRoot.innerHTML = createAppMarkup();
+  wireInteractions(appRoot);
 }

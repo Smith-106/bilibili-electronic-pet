@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Repository-level validation scripts for the Bilibili Electronic Pet MVP.",
   "scripts": {
-    "test": "npm run test:root-scripts && npm --prefix sidecar-kit test && npm --prefix backend-ts test && npm --prefix frontend test && npm --prefix pet-companion-web test && npm --prefix douyin-sidecar test && npm --prefix qq-sidecar test",
+    "test": "npm run test:root-scripts && npm --prefix sidecar-kit test && npm --prefix backend-ts test && npm --prefix frontend test && npm --prefix pet-companion-web test && npm --prefix docs-site test && npm --prefix douyin-sidecar test && npm --prefix qq-sidecar test",
     "test:root-scripts": "node --test tests/completion-gate.test.mjs tests/remote-platform-smoke.test.mjs tests/prisma-cve-guard.test.mjs",
     "audit:prisma-guard": "node scripts/check-prisma-cve.mjs",
     "test:completion-gate": "node --test tests/completion-gate.test.mjs",
