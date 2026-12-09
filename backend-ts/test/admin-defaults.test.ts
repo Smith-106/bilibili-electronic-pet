@@ -41,6 +41,7 @@ const mockPrisma = {
     create: vi.fn(),
     findMany: vi.fn(),
     findFirst: vi.fn(),
+    groupBy: vi.fn(),
   },
   commentQueueBacklog: {
     findUnique: vi.fn(),
@@ -842,10 +843,9 @@ describe('default admin data providers', () => {
         updated_at: new Date('2026-04-02T09:05:00.000Z'),
       },
     ]);
-    mockPrisma.comment.findMany.mockResolvedValue([
-      { video_id: 'BV1GJ411x7fD' },
-      { video_id: 'BV1GJ411x7fD' },
-      { video_id: 'BV1Q541167Qg' },
+    mockPrisma.comment.groupBy.mockResolvedValue([
+      { video_id: 'BV1GJ411x7fD', _count: { _all: 2 } },
+      { video_id: 'BV1Q541167Qg', _count: { _all: 1 } },
     ]);
 
     const app = createServer(buildDeps());
@@ -862,9 +862,10 @@ describe('default admin data providers', () => {
       skip: 5,
       take: 20,
     });
-    expect(mockPrisma.comment.findMany).toHaveBeenCalledWith({
+    expect(mockPrisma.comment.groupBy).toHaveBeenCalledWith({
+      by: ['video_id'],
       where: { video_id: { in: ['BV1GJ411x7fD', 'BV1Q541167Qg'] } },
-      select: { video_id: true },
+      _count: { _all: true },
     });
     expect(response.json()).toEqual({
       ok: true,

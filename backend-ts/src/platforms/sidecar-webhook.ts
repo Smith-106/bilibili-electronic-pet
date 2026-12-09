@@ -156,7 +156,9 @@ export async function publishViaSidecarWebhook(input: {
         error_class: errorClass,
       }),
     );
-    void recordObservabilityEvent('sidecar_webhook_failed', input.traceId, {
+    void recordObservabilityEvent({
+      event_type: 'sidecar_webhook_failed',
+      trace_id: input.traceId,
       comment_id: input.commentId,
       status: 'failed',
       metadata: {
