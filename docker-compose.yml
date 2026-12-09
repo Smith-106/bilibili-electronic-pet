@@ -135,8 +135,8 @@ services:
   douyin-sidecar:
     profiles: ["sidecar"]
     build:
-      context: ./douyin-sidecar
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: douyin-sidecar/Dockerfile
     ports:
       - "8081:8080"
     environment:
@@ -151,8 +151,8 @@ services:
   qq-sidecar:
     profiles: ["sidecar"]
     build:
-      context: ./qq-sidecar
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: qq-sidecar/Dockerfile
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

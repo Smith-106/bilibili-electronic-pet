@@ -13,6 +13,7 @@ export const DEFAULT_COVERAGE_PROJECTS = [
   { name: 'frontend', coveragePath: 'frontend/coverage/coverage-final.json' },
   { name: 'pet-companion-web', coveragePath: 'pet-companion-web/coverage/coverage-final.json' },
   { name: 'docs-site', coveragePath: 'docs-site/coverage/coverage-final.json' },
+  { name: 'sidecar-kit', coveragePath: 'sidecar-kit/coverage/coverage-final.json' },
   { name: 'douyin-sidecar', coveragePath: 'douyin-sidecar/coverage/coverage-final.json' },
   { name: 'qq-sidecar', coveragePath: 'qq-sidecar/coverage/coverage-final.json' },
 ];

@@ -1,0 +1,34 @@
+{
+  "name": "@bili-pet/sidecar-kit",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Shared Fastify server, auth, webhook proxy, and graceful shutdown kit for platform sidecars",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^4.1.8",
+    "fastify": "^5.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.8"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=9.0.0"
+  }
+}

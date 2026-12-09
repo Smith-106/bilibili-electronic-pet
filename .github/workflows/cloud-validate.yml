@@ -32,7 +32,17 @@ jobs:
           cache: npm
           cache-dependency-path: |
             backend-ts/package-lock.json
+            sidecar-kit/package-lock.json
             qq-sidecar/package-lock.json
+
+      - name: Install sidecar-kit dependencies
+        run: npm --prefix sidecar-kit ci
+
+      - name: Run sidecar-kit tests
+        run: npm --prefix sidecar-kit test
+
+      - name: Build sidecar-kit
+        run: npm --prefix sidecar-kit run build
 
       - name: Install backend-ts dependencies
         run: npm --prefix backend-ts ci
@@ -174,7 +184,17 @@ jobs:
           cache: npm
           cache-dependency-path: |
             backend-ts/package-lock.json
+            sidecar-kit/package-lock.json
             qq-sidecar/package-lock.json
+
+      - name: Install sidecar-kit dependencies
+        run: npm --prefix sidecar-kit ci
+
+      - name: Run sidecar-kit tests
+        run: npm --prefix sidecar-kit test
+
+      - name: Build sidecar-kit
+        run: npm --prefix sidecar-kit run build
 
       - name: Install backend-ts dependencies
         run: npm --prefix backend-ts ci

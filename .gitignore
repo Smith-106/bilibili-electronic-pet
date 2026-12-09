@@ -21,6 +21,7 @@ douyin-sidecar/coverage/
 frontend/coverage/
 pet-companion-web/coverage/
 qq-sidecar/coverage/
+sidecar-kit/coverage/
 *.sqlite3
 *.db
 *.db-journal
