@@ -37,6 +37,33 @@ function recordAuthUnconfigured(gate: 'admin_auth' | 'comment_ingress_auth'): vo
   });
 }
 
+/**
+ * 无副作用的管理员请求鉴权判定（ISS-003 供 /readiness 双视图分流使用）。
+ * 与 checkApiKey 保持同源校验逻辑：
+ * 1) 有效 x-admin-session → true；
+ * 2) 若配置了 apiKey → 必须 timingSafeStringCompare(x-api-key, apiKey) 命中；
+ * 3) 若仅配置了 adminSessionSecret 而未配 apiKey → false（需走 session）；
+ * 4) 生产环境两者均未配置 → fail-closed 返回 false；非生产开发/测试态两者均未配置 → true。
+ */
+function isAdminRequestAuthenticated(request: FastifyRequest, settings: RuntimeSettings): boolean {
+  const providedSessionToken = getHeaderValue(request.headers['x-admin-session']).trim();
+  if (providedSessionToken && verifyAdminSessionToken(providedSessionToken, settings)) {
+    return true;
+  }
+
+  const expected = settings.apiKey.trim();
+  const hasSessionSecret = String(settings.adminSessionSecret ?? '').trim().length > 0;
+  if (!expected) {
+    if (hasSessionSecret) {
+      return false;
+    }
+    return !isProductionRuntime();
+  }
+
+  const provided = getHeaderValue(request.headers['x-api-key']).trim();
+  return timingSafeStringCompare(provided, expected);
+}
+
 /** Check x-api-key header; returns false and sends 401 on failure */
 function checkApiKey(request: FastifyRequest, reply: FastifyReply, settings: RuntimeSettings): boolean {
   const providedSessionToken = getHeaderValue(request.headers['x-admin-session']).trim();
@@ -93,4 +120,4 @@ function checkCommentIngressAuth(request: FastifyRequest, reply: FastifyReply, s
   return false;
 }
 
-export { checkApiKey, checkCommentIngressAuth, getHeaderValue };
+export { checkApiKey, checkCommentIngressAuth, getHeaderValue, isAdminRequestAuthenticated };

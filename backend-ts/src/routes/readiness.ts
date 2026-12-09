@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import type {
   BilibiliDiagnostics,
@@ -7,6 +7,7 @@ import type {
   PlatformConnectionSnapshot,
   RuntimeSettings,
 } from '../server/contracts.js';
+import { isAdminRequestAuthenticated } from '../server/auth-prehandler.js';
 import { isCompliancePassive } from '../services/compliance-mode.js';
 import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
 
@@ -93,6 +94,8 @@ export type ReadinessRouteDependencies = {
   // probe-scheduler / comment-ingest). Optional dep so existing test fixtures compile without
   // wiring it (defaults to the env read).
   isComplianceModePassive?: () => boolean;
+  // ISS-003: 双视图鉴权判定（匿名返回最小脱敏健康摘要，携带有效 API Key / Admin Session 返回完整诊断矩阵）。
+  isReadinessAuthenticated?: (request: FastifyRequest, settings: RuntimeSettings) => boolean;
 };
 
 // TASK-003/P3 SC4 gate: antirisk three-layer flag aggregation. All four antirisk
@@ -136,10 +139,9 @@ function isPublishingReady(snapshot: PlatformConnectionSnapshot): boolean {
 }
 
 export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRouteDependencies): void {
-  app.get('/readiness', async () => {
+  app.get('/readiness', async (request) => {
     const dbStatus = await deps.checkDatabaseConnection();
     const redisStatus = await deps.checkRedisConnection();
-    const configStatus = deps.buildDefaultReadinessSummary(deps.settings);
 
     const foundationBlockers: string[] = [];
     if (!dbStatus.connected) {
@@ -149,6 +151,25 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
       deps.addBlocker(foundationBlockers, `redis:${redisStatus.error ?? 'unavailable'}`);
     }
     const foundationReady = foundationBlockers.length === 0;
+
+    // ISS-003: 双视图脱敏 — 未认证请求仅返回最小健康摘要，绝不暴露内部安全配置/阻断器，
+    // 亦不触发外部 Bilibili 探针或 DB 观测事件写入（根治未认证放大风险）。
+    const isAuthenticated = (deps.isReadinessAuthenticated ?? isAdminRequestAuthenticated)(request, deps.settings);
+    if (!isAuthenticated) {
+      return {
+        status: foundationReady ? 'ready' : 'degraded',
+        ready: foundationReady,
+        foundation_ready: foundationReady,
+        authenticated: false,
+        view: 'public',
+        checks: {
+          database: dbStatus.connected,
+          redis: redisStatus.connected,
+        },
+      };
+    }
+
+    const configStatus = deps.buildDefaultReadinessSummary(deps.settings);
 
     const emitProbeError = (probe: string, error: unknown): void => {
       void recordObservabilityEvent({
@@ -559,6 +580,8 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
     // misleading consumers into reading `ready` as product readiness). Consumers MUST read
     // `foundation_ready` (foundation only) or `product_ready` (full product gate) explicitly.
     return {
+      view: 'full',
+      authenticated: true,
       database: dbStatus,
       redis: redisStatus,
       config: configStatus.config,

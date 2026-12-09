@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
 import { registerReadinessRoute, type ReadinessRouteDependencies } from '../src/routes/readiness.js';
+import { issueAdminSession } from '../src/server/admin-auth.js';
 import type { BilibiliDiagnostics, CompanionStateV2, RuntimeSettings } from '../src/server/contracts.js';
 import type { PlatformConnectionSnapshot } from '../src/server/platform-contracts.js';
 
@@ -148,11 +149,15 @@ function buildDeps(overrides: Partial<ReadinessRouteDependencies> = {}): Readine
   };
 }
 
-async function injectReadiness(overrides: Partial<ReadinessRouteDependencies> = {}) {
+async function injectReadiness(
+  overrides: Partial<ReadinessRouteDependencies> = {},
+  headers?: Record<string, string>,
+) {
   const app = Fastify();
   const deps = buildDeps(overrides);
   registerReadinessRoute(app, deps);
-  const response = await app.inject({ method: 'GET', url: '/readiness' });
+  const resolvedHeaders = headers ?? (deps.settings.apiKey ? { 'x-api-key': deps.settings.apiKey } : undefined);
+  const response = await app.inject({ method: 'GET', url: '/readiness', headers: resolvedHeaders });
   await app.close();
   return { response, deps };
 }
@@ -564,5 +569,71 @@ describe('readiness route coverage', () => {
     expect(body).not.toHaveProperty('ready');
     expect(body).toHaveProperty('foundation_ready');
     expect(body).toHaveProperty('product_ready');
+    expect(body.view).toBe('full');
+    expect(body.authenticated).toBe(true);
+  });
+
+  it('returns sanitized public health summary without external probes for unauthenticated requests (ISS-003)', async () => {
+    const { response, deps } = await injectReadiness({}, {});
+    const body = response.json();
+
+    expect(response.statusCode).toBe(200);
+    expect(body).toEqual({
+      status: 'ready',
+      ready: true,
+      foundation_ready: true,
+      authenticated: false,
+      view: 'public',
+      checks: {
+        database: true,
+        redis: true,
+      },
+    });
+    expect(body).not.toHaveProperty('config');
+    expect(body).not.toHaveProperty('publish');
+    expect(body).not.toHaveProperty('bilibili_diagnostics');
+    expect(body).not.toHaveProperty('product_blockers');
+    expect(body).not.toHaveProperty('product_readiness');
+    expect(deps.buildBilibiliDiagnostics).not.toHaveBeenCalled();
+    expect(deps.getCompanionStateV2).not.toHaveBeenCalled();
+    expect(deps.listPlatformConnections).not.toHaveBeenCalled();
+  });
+
+  it('returns degraded public summary when DB is down and request is unauthenticated (ISS-003)', async () => {
+    const { response, deps } = await injectReadiness(
+      { checkDatabaseConnection: () => ({ connected: false, error: 'secret-db-host' }) },
+      { 'x-api-key': 'wrong-key' },
+    );
+    const body = response.json();
+
+    expect(response.statusCode).toBe(200);
+    expect(body).toEqual({
+      status: 'degraded',
+      ready: false,
+      foundation_ready: false,
+      authenticated: false,
+      view: 'public',
+      checks: {
+        database: false,
+        redis: true,
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain('secret-db-host');
+    expect(deps.buildBilibiliDiagnostics).not.toHaveBeenCalled();
+  });
+
+  it('returns full diagnostics matrix when authenticated via x-admin-session (ISS-003)', async () => {
+    const settings = buildSettings();
+    const issued = issueAdminSession(settings);
+    expect(issued.token).toBeTruthy();
+
+    const { response } = await injectReadiness({ settings }, { 'x-admin-session': issued.token! });
+    const body = response.json();
+
+    expect(response.statusCode).toBe(200);
+    expect(body.view).toBe('full');
+    expect(body.authenticated).toBe(true);
+    expect(body).toHaveProperty('completion_matrix');
+    expect(body).toHaveProperty('product_readiness');
   });
 });

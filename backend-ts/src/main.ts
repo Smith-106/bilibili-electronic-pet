@@ -47,7 +47,7 @@ import {
   startCase,
 } from './server/normalizers.js';
 import { csvEscape, getAuditLogDetail, writeAuditLog } from './server/audit-log.js';
-import { checkApiKey, checkCommentIngressAuth, getHeaderValue } from './server/auth-prehandler.js';
+import { checkApiKey, checkCommentIngressAuth, getHeaderValue, isAdminRequestAuthenticated } from './server/auth-prehandler.js';
 import { normalizePublishMode } from './server/runtime-platform.js';
 import { collectCommentEvent, type CollectorSource } from './services/collector.js';
 import { ensureTraceId, isDropCountThresholdExceeded, recordObservabilityEvent } from './services/observability.js';
@@ -284,6 +284,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     isAuthProbeHealthy: () => isAuthProbeHealthy(),
     isReplyVisibilityHealthy: defaultIsReplyVisibilityHealthy,
     isComplianceModePassive: () => isCompliancePassive(),
+    isReadinessAuthenticated: isAdminRequestAuthenticated,
   });
 
   registerGatewayPublishRoutes(app, {

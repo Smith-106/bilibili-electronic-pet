@@ -653,7 +653,11 @@ async function injectComplianceReadiness(overrides: Partial<ReadinessRouteDepend
   const app = Fastify();
   const deps = buildComplianceDeps(overrides);
   registerReadinessRoute(app, deps);
-  const response = await app.inject({ method: 'GET', url: '/readiness' });
+  const response = await app.inject({
+    method: 'GET',
+    url: '/readiness',
+    headers: deps.settings.apiKey ? { 'x-api-key': deps.settings.apiKey } : undefined,
+  });
   await app.close();
   return { response, deps };
 }

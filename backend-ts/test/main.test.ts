@@ -527,26 +527,50 @@ describe('health/readiness parity', () => {
     await app.close();
   });
 
-  it('surfaces production auth blockers in product readiness', async () => {
+  it('returns sanitized public view in production when unauthenticated and surfaces auth blockers when authenticated (ISS-003)', async () => {
     await withNodeEnv('production', async () => {
-      const app = createServer(buildDeps());
+      const unauthApp = createServer(buildDeps());
+      const unauthResponse = await unauthApp.inject({ method: 'GET', url: '/readiness' });
+      const unauthData = unauthResponse.json();
 
-      const response = await app.inject({ method: 'GET', url: '/readiness' });
-      const data = response.json();
+      expect(unauthResponse.statusCode).toBe(200);
+      expect(unauthData).toMatchObject({
+        view: 'public',
+        authenticated: false,
+        status: 'ready',
+        ready: true,
+        foundation_ready: true,
+      });
+      expect(unauthData).not.toHaveProperty('product_blockers');
+      expect(unauthData).not.toHaveProperty('config');
+      await unauthApp.close();
 
-      expect(response.statusCode).toBe(200);
-      expect(data.product_ready).toBe(false);
-      expect(data.product_blockers).toContain('admin_auth:unconfigured');
-      expect(data.product_blockers).toContain('gateway_auth:unconfigured');
-      expect(data.product_blockers).toContain('comment_ingress_auth:unconfigured');
-      expect(data.product_readiness.admin_control_plane).toMatchObject({
+      const authApp = createServer(
+        buildDeps({
+          settings: buildSettings({ apiKey: 'prod-admin-key' }),
+        }),
+      );
+      const authResponse = await authApp.inject({
+        method: 'GET',
+        url: '/readiness',
+        headers: { 'x-api-key': 'prod-admin-key' },
+      });
+      const authData = authResponse.json();
+
+      expect(authResponse.statusCode).toBe(200);
+      expect(authData.view).toBe('full');
+      expect(authData.authenticated).toBe(true);
+      expect(authData.product_ready).toBe(false);
+      expect(authData.product_blockers).toContain('gateway_auth:unconfigured');
+      expect(authData.product_blockers).toContain('comment_ingress_auth:unconfigured');
+      expect(authData.product_readiness.admin_control_plane).toMatchObject({
         comment_ingress_auth_configured: false,
       });
-      expect(data.product_readiness.bilibili_delivery_contract).toMatchObject({
+      expect(authData.product_readiness.bilibili_delivery_contract).toMatchObject({
         gateway_auth_configured: false,
       });
 
-      await app.close();
+      await authApp.close();
     });
   });
 
@@ -655,7 +679,11 @@ describe('health/readiness parity', () => {
       }),
     );
 
-    const response = await app.inject({ method: 'GET', url: '/readiness' });
+    const response = await app.inject({
+      method: 'GET',
+      url: '/readiness',
+      headers: { 'x-api-key': 'admin-key' },
+    });
     const data = response.json();
 
     expect(response.statusCode).toBe(200);

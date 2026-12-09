@@ -882,7 +882,7 @@ async function main() {
     const headers = buildAdminHeaders(apiKey);
 
     const readinessUrl = buildUrl(baseUrl, '/readiness');
-    const { response: readinessResponse, parsed: readinessPayload } = await fetchJson(readinessUrl);
+    const { response: readinessResponse, parsed: readinessPayload } = await fetchJson(readinessUrl, { headers });
     // readiness route 已去除两套语义并存的顶层 `ready` (原 ready: foundationReady),
     // 改为显式 foundation_ready/delivery_ready/product_ready (readiness.ts:437-456).
     // strict smoke 校验 backend 启动 + foundation 健康 (DB/Redis connected),
