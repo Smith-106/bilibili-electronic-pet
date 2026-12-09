@@ -24,7 +24,7 @@ export function safeCount(value: unknown): number {
 export function safeCountStr(value: unknown): string {
   if (value == null) return '0'
   const n = Number(value)
-  return isNaN(n) ? '0' : String(n)
+  return Number.isFinite(n) ? String(n) : '0'
 }
 
 export function formatIsoDateTime(iso: string | null | undefined): string {
@@ -52,6 +52,15 @@ export function timeAgo(isoString: string | null | undefined): string {
     const d = new Date(isoString)
     if (isNaN(d.getTime())) return ''
     const diff = Date.now() - d.getTime()
+    if (diff < 0) {
+      const futureSec = Math.floor(Math.abs(diff) / 1000)
+      if (futureSec < 60) return '即将'
+      const futureMin = Math.floor(futureSec / 60)
+      if (futureMin < 60) return `${futureMin}分钟后`
+      const futureHr = Math.floor(futureMin / 60)
+      if (futureHr < 24) return `${futureHr}小时后`
+      return `${Math.floor(futureHr / 24)}天后`
+    }
     const sec = Math.floor(diff / 1000)
     if (sec < 60) return '刚刚'
     const min = Math.floor(sec / 60)

@@ -18,12 +18,17 @@ interface EmptyStateProps {
 export function EmptyState({ icon: Icon, title, description, action, className }: EmptyStateProps) {
   const descId = useId()
   return (
-    <div className={cn('flex flex-col items-start gap-3 py-16 pl-2', className)}>
-      <div className="flex size-12 items-center justify-center rounded-lg bg-muted">
+    <div
+      className={cn(
+        'flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-card/60 px-6 py-12 text-center',
+        className,
+      )}
+    >
+      <div className="flex size-12 items-center justify-center rounded-xl bg-muted">
         <Icon className="size-6 text-muted-foreground" aria-hidden="true" />
       </div>
-      <h2 className="text-lg font-semibold">{title}</h2>
-      <p id={descId} className="max-w-[52ch] text-sm leading-relaxed text-muted-foreground">{description}</p>
+      <h2 className="text-lg font-semibold text-foreground">{title}</h2>
+      <p id={descId} className="max-w-[48ch] text-sm leading-relaxed text-muted-foreground">{description}</p>
       {action && (
         <div className="mt-2">
           {isValidElement(action)

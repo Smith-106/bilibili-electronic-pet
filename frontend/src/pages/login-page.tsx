@@ -17,7 +17,6 @@ export function LoginPage() {
   const [apiKey, setApiKey] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  // L-06: API Key 明文/密文切换（复用 bilibili-page show/hide 模式）
   const [showKey, setShowKey] = useState(false)
 
   async function handleSubmit(e: React.FormEvent) {
@@ -29,21 +28,26 @@ export function LoginPage() {
     try {
       await login(apiKey.trim())
     } catch (err) {
-      // L-06: 错误文案补 how-to-fix 指引
-      setError(err instanceof Error
-        ? `${err.message}。请检查 Key 是否与部署配置一致，确认无多余空格`
-        : '登录失败，请稍后重试')
+      setError(
+        err instanceof Error
+          ? `${err.message}。请检查 Key 是否与部署配置一致，确认无多余空格`
+          : '登录失败，请稍后重试',
+      )
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background">
+    <main className="flex min-h-dvh items-center justify-center bg-background px-4 py-8">
       <Card className="w-full max-w-sm">
         <CardHeader className="text-center">
-          <CardTitle className="text-xl text-primary">Bili Pet 管理面板</CardTitle>
-          <CardDescription>请输入 API Key 以登录（在部署配置的 .env 中设置 ADMIN_API_KEY）</CardDescription>
+          <CardTitle as-heading="true" className="text-xl text-primary">
+            <h1 className="text-xl font-semibold text-primary">Bili Pet 管理面板</h1>
+          </CardTitle>
+          <CardDescription>
+            请输入 API Key 以登录（在部署配置的 .env 中设置 ADMIN_API_KEY）
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -56,33 +60,47 @@ export function LoginPage() {
                   placeholder="API Key"
                   autoComplete="off"
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => {
+                    setApiKey(e.target.value)
+                    if (error) setError('')
+                  }}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? 'login-error-alert' : undefined}
                   autoFocus
-                  className="pr-10"
+                  className="pr-12"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowKey(v => !v)}
+                  onClick={() => setShowKey((v) => !v)}
                   aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
                   aria-pressed={showKey}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+                  className="absolute right-0 top-1/2 flex size-11 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
                 >
-                  {showKey ? <EyeOff className="size-4" aria-hidden="true" /> : <Eye className="size-4" aria-hidden="true" />}
+                  {showKey ? (
+                    <EyeOff className="size-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="size-4" aria-hidden="true" />
+                  )}
                 </button>
               </div>
             </div>
-            <Button type="submit" className="w-full" disabled={loading || !apiKey.trim()} aria-busy={loading}>
+            <Button
+              type="submit"
+              className="w-full"
+              disabled={loading || !apiKey.trim()}
+              aria-busy={loading}
+            >
               {loading && <Loader2 className="animate-spin" aria-hidden="true" />}
               {loading ? '登录中...' : '登录'}
             </Button>
             {error && (
-              <p className="text-sm text-destructive" role="alert">
+              <p id="login-error-alert" className="text-sm text-destructive" role="alert">
                 {error}
               </p>
             )}
           </form>
         </CardContent>
       </Card>
-    </div>
+    </main>
   )
 }

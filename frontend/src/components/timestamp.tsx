@@ -4,10 +4,14 @@ export function Timestamp({ value }: { value: string | null | undefined }) {
   const ago = timeAgo(value)
   const full = formatIsoDateTime(value)
 
-  if (!ago) return <span className="text-muted-foreground">{full}</span>
+  if (!ago) return <span className="tabular-nums text-muted-foreground">{full}</span>
   return (
-    <span className="text-muted-foreground" title={full}>
+    <time
+      dateTime={value || undefined}
+      className="tabular-nums text-muted-foreground"
+      title={full}
+    >
       {ago}
-    </span>
+    </time>
   )
 }

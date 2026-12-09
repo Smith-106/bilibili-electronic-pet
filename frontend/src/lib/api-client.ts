@@ -47,6 +47,13 @@ export async function requestJson<T = unknown>(
 
   const response = await fetch(path, { ...options, headers })
   const responseTraceId = response.headers?.get?.('x-trace-id')?.trim() || traceId
+  const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? ''
+  if (response.ok && contentType && contentType.includes('text/html')) {
+    const err: ApiRequestError = new Error('unexpected_html_response')
+    err.status = response.status
+    err.traceId = responseTraceId
+    throw err
+  }
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
     const detail =

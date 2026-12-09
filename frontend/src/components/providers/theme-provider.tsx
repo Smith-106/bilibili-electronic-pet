@@ -20,10 +20,12 @@ function getStoredTheme(): Theme {
 }
 
 function applyThemeClass(theme: Theme) {
-  const body = document.body
-  body.classList.remove('dark', 'sepia')
-  if (theme !== 'light') {
-    body.classList.add(theme)
+  const targets = [document.documentElement, document.body]
+  for (const el of targets) {
+    el.classList.remove('dark', 'sepia')
+    if (theme !== 'light') {
+      el.classList.add(theme)
+    }
   }
 }
 

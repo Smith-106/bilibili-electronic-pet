@@ -4,7 +4,8 @@ import { QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-qu
 import { toast } from 'sonner'
 import type { ApiRequestError } from '@/lib/api-client'
 import { ThemeProvider } from '@/components/providers/theme-provider'
-import { AuthProvider } from '@/components/providers/auth-provider'
+import { AuthProvider, notifySessionExpired } from '@/components/providers/auth-provider'
+import { humanizeErrorCode } from '@/lib/feedback'
 import { App } from '@/app'
 import './index.css'
 
@@ -13,6 +14,8 @@ const queryClient = new QueryClient({
     onError(error, query) {
       const apiError = error as ApiRequestError
       if (apiError?.status === 401 || apiError?.message === 'unauthorized') {
+        notifySessionExpired()
+        toast.error('登录状态已失效，请重新登录', { id: 'auth-expired' })
         return
       }
       console.error('[QueryCache] Query failed:', {
@@ -22,7 +25,8 @@ const queryClient = new QueryClient({
         traceId: apiError?.traceId ?? null,
       })
       const traceSuffix = apiError?.traceId ? ` (${apiError.traceId.slice(0, 8)})` : ''
-      toast.error(`数据加载失败：${apiError?.message || 'request_failed'}${traceSuffix}`, {
+      const humanDetail = humanizeErrorCode(apiError?.message || 'request_failed')
+      toast.error(`数据加载失败：${humanDetail}${traceSuffix}`, {
         id: `query-error:${JSON.stringify(query.queryKey)}`,
       })
     },

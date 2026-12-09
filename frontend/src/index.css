@@ -8,72 +8,70 @@
   color-scheme: light;
 
   /* Near-white surfaces tinted toward brand hue 293 (no pure white, chroma 0) */
-  --background: oklch(0.98 0.005 293);
-  --foreground: oklch(0.28 0.02 260);
-  --card: oklch(0.995 0.004 293);
-  --card-foreground: oklch(0.28 0.02 260);
-  --popover: oklch(0.995 0.004 293);
-  --popover-foreground: oklch(0.28 0.02 260);
-  --primary: oklch(0.42 0.24 293);
-  --primary-foreground: oklch(0.98 0.005 293);
-  --secondary: oklch(0.96 0.01 293);
-  --secondary-foreground: oklch(0.35 0.02 260);
-  --muted: oklch(0.96 0.005 260);
-  --muted-foreground: oklch(0.55 0.02 260);
-  --accent: oklch(0.94 0.03 293);
-  --accent-foreground: oklch(0.35 0.02 260);
-  --destructive: oklch(0.55 0.22 25);
-  --destructive-foreground: oklch(0.98 0.005 293);
-  /* WCAG 1.4.11: component boundaries need >=3:1 against adjacent surfaces.
-     0.62 vs card 0.995 / bg 0.98 -> ~3.4-3.6:1 (was 0.91 -> ~1.2:1 fail) */
-  --border: oklch(0.62 0.01 260);
-  --input: oklch(0.62 0.01 260);
-  --ring: oklch(0.42 0.24 293);
+  --background: oklch(0.978 0.006 293);
+  --foreground: oklch(0.26 0.022 260);
+  --card: oklch(0.996 0.003 293);
+  --card-foreground: oklch(0.26 0.022 260);
+  --popover: oklch(0.998 0.003 293);
+  --popover-foreground: oklch(0.26 0.022 260);
+  --primary: oklch(0.42 0.23 293);
+  --primary-foreground: oklch(0.985 0.005 293);
+  --secondary: oklch(0.955 0.012 293);
+  --secondary-foreground: oklch(0.32 0.02 260);
+  --muted: oklch(0.955 0.006 260);
+  --muted-foreground: oklch(0.45 0.02 260);
+  --accent: oklch(0.935 0.032 293);
+  --accent-foreground: oklch(0.30 0.025 260);
+  --destructive: oklch(0.52 0.21 25);
+  --destructive-foreground: oklch(0.985 0.005 293);
+
+  /* Decoupled border hierarchy:
+     --border = subtle structural hairline for cards/tables/dividers
+     --input = WCAG 1.4.11 >=3.2:1 non-text contrast for form controls & buttons */
+  --border: oklch(0.89 0.008 293);
+  --input: oklch(0.58 0.015 260);
+  --ring: oklch(0.42 0.23 293);
   --radius: 0.625rem;
+  --shadow-card: 0 1px 2px oklch(0.28 0.03 293 / 0.05), 0 4px 12px oklch(0.28 0.03 293 / 0.04);
 
-  /* Semantic status colors (all themes redefine; consumed via text-success etc.) */
-  --success: oklch(0.50 0.12 160);
-  --warning: oklch(0.50 0.12 75);
-  --error: oklch(0.50 0.17 25);
-  --info: oklch(0.50 0.11 265);
+  /* Semantic status colors */
+  --success: oklch(0.46 0.13 160);
+  --warning: oklch(0.48 0.13 75);
+  --error: oklch(0.50 0.18 25);
+  --info: oklch(0.46 0.12 265);
 
-  /* Badge tokens — unified OKLCH, WCAG AA (>=4.5:1) at 12px on their backgrounds */
-  --badge-success-bg: oklch(0.96 0.02 160);
-  --badge-success-fg: oklch(0.50 0.12 160);
-  --badge-danger-bg: oklch(0.95 0.02 20);
-  --badge-danger-fg: oklch(0.50 0.17 25);
-  --badge-warning-bg: oklch(0.97 0.03 85);
-  --badge-warning-fg: oklch(0.50 0.12 75);
-  --badge-info-bg: oklch(0.96 0.015 265);
-  --badge-info-fg: oklch(0.50 0.11 265);
-  --badge-muted-bg: oklch(0.96 0.005 260);
-  --badge-muted-fg: oklch(0.50 0.01 260); /* was 0.65 -> 2.88:1 AA fail; 0.50 -> ~5.3:1 */
-  --risk-flag-bg: oklch(0.97 0.025 70);
-  --risk-flag-fg: oklch(0.50 0.13 45); /* was #e65100 -> 3.45:1 fail; now ~5.4:1 */
+  /* Badge tokens — unified OKLCH, WCAG AA (>=4.5:1) */
+  --badge-success-bg: oklch(0.955 0.025 160);
+  --badge-success-fg: oklch(0.42 0.12 160);
+  --badge-danger-bg: oklch(0.95 0.025 20);
+  --badge-danger-fg: oklch(0.46 0.17 25);
+  --badge-warning-bg: oklch(0.965 0.035 85);
+  --badge-warning-fg: oklch(0.45 0.12 75);
+  --badge-info-bg: oklch(0.955 0.02 265);
+  --badge-info-fg: oklch(0.44 0.12 265);
+  --badge-muted-bg: oklch(0.955 0.006 260);
+  --badge-muted-fg: oklch(0.45 0.015 260);
+  --risk-flag-bg: oklch(0.965 0.03 70);
+  --risk-flag-fg: oklch(0.46 0.14 45);
 
-  --sidebar: oklch(0.98 0.005 293);
-  --sidebar-foreground: oklch(0.35 0.02 260);
-  --sidebar-primary: oklch(0.42 0.24 293);
-  --sidebar-primary-foreground: oklch(0.98 0.005 293);
-  --sidebar-accent: oklch(0.94 0.03 293);
-  --sidebar-accent-foreground: oklch(0.35 0.02 260);
-  --sidebar-border: oklch(0.91 0.005 260);
-  --sidebar-ring: oklch(0.42 0.24 293);
+  --sidebar: oklch(0.975 0.006 293);
+  --sidebar-foreground: oklch(0.32 0.02 260);
+  --sidebar-primary: oklch(0.42 0.23 293);
+  --sidebar-primary-foreground: oklch(0.985 0.005 293);
+  --sidebar-accent: oklch(0.93 0.035 293);
+  --sidebar-accent-foreground: oklch(0.30 0.025 260);
+  --sidebar-border: oklch(0.90 0.008 293);
+  --sidebar-ring: oklch(0.42 0.23 293);
 
-  /* Motion tokens — consumed via @theme inline defaults below and
-     duration-(--duration-*) utilities in components (Round-2 token wiring) */
+  /* Motion tokens */
   --duration-instant: 100ms;
   --duration-fast: 150ms;
-  --duration-normal: 250ms;
-  --duration-slow: 400ms;
-  --duration-entrance: 500ms;
+  --duration-normal: 240ms;
+  --duration-slow: 360ms;
+  --duration-entrance: 420ms;
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-in-quart: cubic-bezier(0.5, 0, 0.75, 0);
 
-  /* Font-weight tokens — Tailwind v4 compiles font-medium/semibold/bold to
-     font-weight: var(--font-weight-*), so these are consumed by every weight
-     utility. The .dark block overrides them (light-on-dark renders heavier,
-     so weights drop one step). Keep the .dark block AFTER this definition. */
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
   --font-weight-bold: 700;
@@ -83,56 +81,55 @@
 .dark {
   color-scheme: dark;
 
-  --background: oklch(0.18 0.01 260);
-  --foreground: oklch(0.93 0.005 260);
-  --card: oklch(0.22 0.01 260);
-  --card-foreground: oklch(0.93 0.005 260);
-  --popover: oklch(0.22 0.01 260);
-  --popover-foreground: oklch(0.93 0.005 260);
-  --primary: oklch(0.65 0.2 293);
-  /* Dark text on the elevated violet: ~5.9:1 (was light-on-light ~3.1:1 AA fail) */
-  --primary-foreground: oklch(0.16 0.02 260);
-  --secondary: oklch(0.28 0.015 260);
-  --secondary-foreground: oklch(0.93 0.005 260);
-  --muted: oklch(0.28 0.01 260);
-  --muted-foreground: oklch(0.65 0.01 260);
-  --accent: oklch(0.3 0.03 293);
-  --accent-foreground: oklch(0.93 0.005 260);
-  --destructive: oklch(0.55 0.22 25);
-  --destructive-foreground: oklch(0.98 0.005 293);
-  /* WCAG 1.4.11: 0.55 vs card 0.22 / bg 0.18 -> ~3.6-3.9:1 (was 0.32 -> ~1.4:1 fail) */
-  --border: oklch(0.55 0.012 260);
-  --input: oklch(0.55 0.012 260);
-  --ring: oklch(0.65 0.2 293);
+  --background: oklch(0.17 0.012 260);
+  --foreground: oklch(0.94 0.006 260);
+  --card: oklch(0.215 0.012 260);
+  --card-foreground: oklch(0.94 0.006 260);
+  --popover: oklch(0.235 0.014 260);
+  --popover-foreground: oklch(0.94 0.006 260);
+  --primary: oklch(0.73 0.16 293);
+  --primary-foreground: oklch(0.15 0.02 260);
+  --secondary: oklch(0.275 0.015 260);
+  --secondary-foreground: oklch(0.94 0.006 260);
+  --muted: oklch(0.27 0.012 260);
+  --muted-foreground: oklch(0.72 0.01 260);
+  --accent: oklch(0.30 0.032 293);
+  --accent-foreground: oklch(0.94 0.006 260);
+  --destructive: oklch(0.68 0.19 25);
+  --destructive-foreground: oklch(0.14 0.02 25);
+  --border: oklch(0.32 0.012 260);
+  --input: oklch(0.56 0.015 260);
+  --ring: oklch(0.73 0.16 293);
+  --shadow-card: 0 1px 2px oklch(0.05 0.01 260 / 0.35), 0 6px 16px oklch(0.05 0.01 260 / 0.24);
 
-  --success: oklch(0.75 0.14 155);
-  --warning: oklch(0.80 0.12 85);
-  --error: oklch(0.72 0.17 25);
-  --info: oklch(0.75 0.11 250);
+  --success: oklch(0.76 0.14 155);
+  --warning: oklch(0.82 0.12 85);
+  --error: oklch(0.73 0.17 25);
+  --info: oklch(0.76 0.11 250);
 
-  --badge-success-bg: oklch(0.3 0.06 155);
-  --badge-success-fg: oklch(0.75 0.15 155);
-  --badge-danger-bg: oklch(0.3 0.06 25);
-  --badge-danger-fg: oklch(0.75 0.15 25);
-  --badge-warning-bg: oklch(0.3 0.05 85);
-  --badge-warning-fg: oklch(0.8 0.12 85);
-  --badge-info-bg: oklch(0.3 0.05 250);
-  --badge-info-fg: oklch(0.75 0.12 250);
-  --badge-muted-bg: oklch(0.28 0.01 260);
-  --badge-muted-fg: oklch(0.70 0.01 260); /* was 0.60 -> 3.7:1 fail; 0.70 -> ~5.4:1 */
-  --risk-flag-bg: oklch(0.3 0.05 55);
-  --risk-flag-fg: oklch(0.75 0.15 55);
+  --badge-success-bg: oklch(0.30 0.06 155);
+  --badge-success-fg: oklch(0.78 0.14 155);
+  --badge-danger-bg: oklch(0.30 0.06 25);
+  --badge-danger-fg: oklch(0.78 0.15 25);
+  --badge-warning-bg: oklch(0.30 0.05 85);
+  --badge-warning-fg: oklch(0.82 0.12 85);
+  --badge-info-bg: oklch(0.30 0.05 250);
+  --badge-info-fg: oklch(0.78 0.12 250);
+  --badge-muted-bg: oklch(0.28 0.012 260);
+  --badge-muted-fg: oklch(0.74 0.01 260);
+  --risk-flag-bg: oklch(0.30 0.05 55);
+  --risk-flag-fg: oklch(0.78 0.14 55);
 
-  --sidebar: oklch(0.2 0.01 260);
-  --sidebar-foreground: oklch(0.93 0.005 260);
-  --sidebar-primary: oklch(0.65 0.2 293);
-  --sidebar-primary-foreground: oklch(0.16 0.02 260);
-  --sidebar-accent: oklch(0.3 0.03 293);
-  --sidebar-accent-foreground: oklch(0.93 0.005 260);
-  --sidebar-border: oklch(0.32 0.01 260);
-  --sidebar-ring: oklch(0.65 0.2 293);
+  --sidebar: oklch(0.195 0.012 260);
+  --sidebar-foreground: oklch(0.93 0.006 260);
+  --sidebar-primary: oklch(0.73 0.16 293);
+  --sidebar-primary-foreground: oklch(0.15 0.02 260);
+  --sidebar-accent: oklch(0.29 0.032 293);
+  --sidebar-accent-foreground: oklch(0.94 0.006 260);
+  --sidebar-border: oklch(0.30 0.012 260);
+  --sidebar-ring: oklch(0.73 0.16 293);
 
-  /* Dark-mode font-weight reduction (light text on dark reads heavier) */
+  /* Dark-mode font-weight reduction */
   --font-weight-medium: 400;
   --font-weight-semibold: 500;
   --font-weight-bold: 600;
@@ -142,79 +139,70 @@
 .sepia {
   color-scheme: light;
 
-  --background: oklch(0.96 0.01 80);
-  --foreground: oklch(0.32 0.03 60);
-  --card: oklch(0.98 0.008 80);
-  --card-foreground: oklch(0.32 0.03 60);
-  --popover: oklch(0.98 0.008 80);
-  --popover-foreground: oklch(0.32 0.03 60);
-  --primary: oklch(0.45 0.15 35);
-  --primary-foreground: oklch(0.98 0.005 80);
-  --secondary: oklch(0.93 0.015 80);
-  --secondary-foreground: oklch(0.35 0.03 60);
-  --muted: oklch(0.93 0.01 80);
-  --muted-foreground: oklch(0.55 0.03 60);
-  --accent: oklch(0.92 0.02 80);
-  --accent-foreground: oklch(0.35 0.03 60);
-  --destructive: oklch(0.55 0.22 25);
-  --destructive-foreground: oklch(0.98 0.005 80);
-  /* WCAG 1.4.11: 0.60 vs card 0.98 / bg 0.96 -> ~3.7-4.0:1 (was 0.88 -> ~1.3:1 fail) */
-  --border: oklch(0.60 0.015 80);
-  --input: oklch(0.60 0.015 80);
-  --ring: oklch(0.45 0.15 35);
+  --background: oklch(0.955 0.014 78);
+  --foreground: oklch(0.29 0.032 58);
+  --card: oklch(0.982 0.010 78);
+  --card-foreground: oklch(0.29 0.032 58);
+  --popover: oklch(0.985 0.009 78);
+  --popover-foreground: oklch(0.29 0.032 58);
+  --primary: oklch(0.43 0.15 35);
+  --primary-foreground: oklch(0.985 0.006 78);
+  --secondary: oklch(0.925 0.018 78);
+  --secondary-foreground: oklch(0.32 0.032 58);
+  --muted: oklch(0.925 0.014 78);
+  --muted-foreground: oklch(0.46 0.028 60);
+  --accent: oklch(0.90 0.028 72);
+  --accent-foreground: oklch(0.30 0.035 58);
+  --destructive: oklch(0.50 0.20 25);
+  --destructive-foreground: oklch(0.985 0.006 78);
+  --border: oklch(0.86 0.018 78);
+  --input: oklch(0.56 0.022 68);
+  --ring: oklch(0.43 0.15 35);
+  --shadow-card: 0 1px 2px oklch(0.32 0.04 60 / 0.06), 0 4px 12px oklch(0.32 0.04 60 / 0.05);
 
-  --success: oklch(0.50 0.11 150);
-  --warning: oklch(0.50 0.11 70);
-  --error: oklch(0.50 0.16 25);
-  --info: oklch(0.50 0.10 250);
+  --success: oklch(0.44 0.11 150);
+  --warning: oklch(0.45 0.12 70);
+  --error: oklch(0.46 0.17 25);
+  --info: oklch(0.44 0.11 250);
 
-  /* Badge tokens — unified OKLCH (were hex), AA-compliant, warm-tinted for sepia */
-  --badge-success-bg: oklch(0.96 0.02 150);
-  --badge-success-fg: oklch(0.50 0.11 150);
-  --badge-danger-bg: oklch(0.95 0.02 25);
-  --badge-danger-fg: oklch(0.50 0.16 25);
-  --badge-warning-bg: oklch(0.96 0.03 80);
-  --badge-warning-fg: oklch(0.50 0.11 70);
-  --badge-info-bg: oklch(0.96 0.015 250);
-  --badge-info-fg: oklch(0.50 0.10 250);
-  --badge-muted-bg: oklch(0.93 0.01 80);
-  --badge-muted-fg: oklch(0.50 0.02 60); /* was 0.60 -> ~3.4:1 fail; 0.50 -> ~4.9:1 */
-  --risk-flag-bg: oklch(0.96 0.025 70);
-  --risk-flag-fg: oklch(0.50 0.12 45);
+  --badge-success-bg: oklch(0.94 0.028 150);
+  --badge-success-fg: oklch(0.41 0.11 150);
+  --badge-danger-bg: oklch(0.94 0.028 25);
+  --badge-danger-fg: oklch(0.44 0.16 25);
+  --badge-warning-bg: oklch(0.94 0.04 80);
+  --badge-warning-fg: oklch(0.43 0.12 70);
+  --badge-info-bg: oklch(0.94 0.022 250);
+  --badge-info-fg: oklch(0.42 0.11 250);
+  --badge-muted-bg: oklch(0.92 0.014 78);
+  --badge-muted-fg: oklch(0.44 0.025 60);
+  --risk-flag-bg: oklch(0.945 0.035 70);
+  --risk-flag-fg: oklch(0.44 0.13 45);
 
-  --sidebar: oklch(0.95 0.012 80);
-  --sidebar-foreground: oklch(0.35 0.03 60);
-  --sidebar-primary: oklch(0.45 0.15 35);
-  --sidebar-primary-foreground: oklch(0.98 0.005 80);
-  --sidebar-accent: oklch(0.92 0.02 80);
-  --sidebar-accent-foreground: oklch(0.35 0.03 60);
-  --sidebar-border: oklch(0.88 0.015 80);
-  --sidebar-ring: oklch(0.45 0.15 35);
+  --sidebar: oklch(0.945 0.016 78);
+  --sidebar-foreground: oklch(0.32 0.032 58);
+  --sidebar-primary: oklch(0.43 0.15 35);
+  --sidebar-primary-foreground: oklch(0.985 0.006 78);
+  --sidebar-accent: oklch(0.89 0.032 68);
+  --sidebar-accent-foreground: oklch(0.28 0.038 55);
+  --sidebar-border: oklch(0.85 0.018 78);
+  --sidebar-ring: oklch(0.43 0.15 35);
 }
 
 @theme inline {
-  /* Typography: distinctive stacks (Plus Jakarta Sans body / Space Grotesk display).
-     *Fallback faces are metric-adjusted local fonts (see index.html) to limit CLS. */
   --font-sans: 'Plus Jakarta Sans', 'Plus Jakarta Sans Fallback', -apple-system,
     BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', 'Noto Sans SC', sans-serif;
-  --font-display: 'Space Grotesk', 'Space Grotesk Fallback', 'Plus Jakarta Sans',
+  --font-display: 'Plus Jakarta Sans', 'Plus Jakarta Sans Fallback',
     'PingFang SC', 'Microsoft YaHei', sans-serif;
 
-  /* Fluid display sizes (clamp) — h1 uses text-2xl across pages.
-     text-2xl max 3rem (48px) gives h1:body (16px) a 3:1 ratio at wide
-     viewports (was 28-36px, 1.75-2.25:1 — below major-level standard). */
-  --text-xl: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
-  --text-xl--line-height: 1.4;
-  --text-2xl: clamp(2rem, 1.4rem + 2vw, 3rem);
-  --text-2xl--line-height: 1.2;
-  --text-3xl: clamp(2rem, 1.6rem + 1.5vw, 2.75rem);
+  /* Strictly monotonic fluid display scale: xl < 2xl < 3xl at all viewports */
+  --text-xl: clamp(1.1875rem, 1.1rem + 0.35vw, 1.375rem);
+  --text-xl--line-height: 1.38;
+  --text-2xl: clamp(1.5rem, 1.25rem + 0.8vw, 2rem);
+  --text-2xl--line-height: 1.22;
+  --text-3xl: clamp(1.875rem, 1.6rem + 1vw, 2.375rem);
   --text-3xl--line-height: 1.15;
 
-  /* Motion token wiring: every bare transition-* utility (transition-colors,
-     transition-[...], etc.) now consumes the runtime duration/easing tokens
-     instead of Tailwind's static 150ms ease default. Components override with
-     duration-(--duration-*) where a different scale is needed. */
   --default-transition-duration: var(--duration-fast);
   --default-transition-timing-function: var(--ease-out-quart);
 
@@ -250,13 +238,11 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
 
-  /* Semantic status colors (fixes silent no-op of text-success) */
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-error: var(--error);
   --color-info: var(--info);
 
-  /* Badge / risk-flag tokens exposed as utilities (bg-badge-*-bg, text-badge-*-fg, ...) */
   --color-badge-success-bg: var(--badge-success-bg);
   --color-badge-success-fg: var(--badge-success-fg);
   --color-badge-danger-bg: var(--badge-danger-bg);
@@ -275,21 +261,30 @@
   * {
     @apply border-border outline-ring/50;
   }
+  html {
+    scrollbar-color: var(--input) transparent;
+  }
   body {
     @apply bg-background text-foreground antialiased;
     font-family: var(--font-sans);
-    font-size: 1rem; /* 16px body (was 14px — below readable minimum) */
+    font-size: 1rem;
     line-height: 1.5;
+    caret-color: var(--primary);
+  }
+  ::selection {
+    background-color: color-mix(in oklch, var(--primary) 20%, transparent);
+    color: var(--foreground);
+  }
+  a {
+    text-underline-offset: 3px;
   }
   h1, h2, h3 {
     font-family: var(--font-display);
     line-height: 1.2;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
   }
 }
 
-/* === Motion governance ===
-   Required reduced-motion guard (tw-animate-css does not ship one). */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

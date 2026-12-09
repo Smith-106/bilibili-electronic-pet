@@ -79,4 +79,33 @@ describe('admin static route coverage', () => {
 
     await app.close();
   });
+
+  it('serves admin slash, SPA deep-link fallback, and extended static MIME types', async () => {
+    writePublicFile('admin/index.html', '<div id="root">Admin SPA</div>');
+    writePublicFile('admin/assets/icon.svg', '<svg></svg>');
+    writePublicFile('admin/assets/font.woff2', 'woff2-bytes');
+    writePublicFile('admin/assets/manifest.json', '{"name":"admin"}');
+
+    const app = Fastify();
+    registerAdminStaticRoutes(app);
+
+    const adminSlash = await app.inject({ method: 'GET', url: '/admin/' });
+    const adminDeepLink = await app.inject({ method: 'GET', url: '/admin/jobs' });
+    const svgAsset = await app.inject({ method: 'GET', url: '/admin/assets/icon.svg' });
+    const fontAsset = await app.inject({ method: 'GET', url: '/admin/assets/font.woff2' });
+    const jsonAsset = await app.inject({ method: 'GET', url: '/admin/assets/manifest.json' });
+
+    expect(adminSlash.statusCode).toBe(200);
+    expect(adminSlash.headers['content-type']).toContain('text/html');
+    expect(adminDeepLink.statusCode).toBe(200);
+    expect(adminDeepLink.body).toContain('Admin SPA');
+    expect(svgAsset.statusCode).toBe(200);
+    expect(svgAsset.headers['content-type']).toContain('image/svg+xml');
+    expect(fontAsset.statusCode).toBe(200);
+    expect(fontAsset.headers['content-type']).toContain('font/woff2');
+    expect(jsonAsset.statusCode).toBe(200);
+    expect(jsonAsset.headers['content-type']).toContain('application/json');
+
+    await app.close();
+  });
 });

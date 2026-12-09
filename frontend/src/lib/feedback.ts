@@ -19,6 +19,7 @@ const ERROR_TEXT: Record<string, string> = {
   forbidden: '权限不足，无法执行此操作',
   validation_error: '输入内容不符合要求，请检查后重试',
   conflict: '操作冲突，目标状态已被其他操作变更',
+  unexpected_html_response: '接口返回了非预期页面，请检查后端服务状态',
 }
 
 /** 将 sanitizeErrorDetail 输出的机器码转为人类可读文案（保留中文上下文） */

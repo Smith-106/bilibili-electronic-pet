@@ -1,5 +1,14 @@
-import { createContext, useCallback, useContext, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { requestJson } from '@/lib/api-client'
+
+const AUTH_EXPIRED_EVENT = 'bili-pet:auth-expired'
+
+export function notifySessionExpired() {
+  clearCredentials()
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT))
+  }
+}
 
 interface AuthContextValue {
   isAuthenticated: boolean
@@ -90,6 +99,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(() => {
     clearCredentials()
     setIsAuthenticated(false)
+  }, [])
+
+  useEffect(() => {
+    const onExpired = () => {
+      clearCredentials()
+      setIsAuthenticated(false)
+    }
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired)
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
   }, [])
 
   return (

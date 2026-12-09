@@ -188,56 +188,69 @@ const adminFixtures = {
   },
 };
 
-async function installAdminRoutes(page) {
-  await page.addInitScript(() => {
-    window.sessionStorage.setItem('admin_session_token', 'ui-smoke-session');
-  });
+async function installAdminRoutes(page, { authenticated = true } = {}) {
+  if (authenticated) {
+    await page.addInitScript(() => {
+      window.sessionStorage.setItem('admin_session_token', 'ui-smoke-session');
+    });
+  }
 
   await page.route('**/*', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const path = url.pathname;
+    const pathname = url.pathname;
 
-    if (path === '/api/admin/overview') return fulfillJson(route, adminFixtures.overview);
-    if (path === '/api/admin/jobs') return fulfillJson(route, adminFixtures.jobs);
-    if (path === '/api/admin/gateway/logs') return fulfillJson(route, adminFixtures.gatewayLogs);
-    if (path === '/api/admin/audit/summary') return fulfillJson(route, adminFixtures.auditSummary);
-    if (path === '/api/admin/metrics/overview') return fulfillJson(route, adminFixtures.metricsOverview);
-    if (path === '/api/admin/observability/summary') return fulfillJson(route, adminFixtures.observabilitySummary);
-    if (path === '/readiness') return fulfillJson(route, adminFixtures.readiness);
-    if (path === '/api/admin/bilibili/status') return fulfillJson(route, adminFixtures.bilibiliStatus);
-    if (path === '/api/admin/bilibili/videos') return fulfillJson(route, adminFixtures.bilibiliVideos);
-    if (path === '/api/admin/bilibili/credentials') return fulfillJson(route, adminFixtures.bilibiliCredentials);
-    if (path === '/api/admin/pet/overview') return fulfillJson(route, adminFixtures.petOverview);
-    if (path === '/api/admin/pet/actions') return fulfillJson(route, { ok: true });
+    if (pathname === '/api/admin/overview') return fulfillJson(route, adminFixtures.overview);
+    if (pathname === '/api/admin/jobs') return fulfillJson(route, adminFixtures.jobs);
+    if (pathname === '/api/admin/gateway/logs') return fulfillJson(route, adminFixtures.gatewayLogs);
+    if (pathname === '/api/admin/audit/summary') return fulfillJson(route, adminFixtures.auditSummary);
+    if (pathname === '/api/admin/metrics/overview') return fulfillJson(route, adminFixtures.metricsOverview);
+    if (pathname === '/api/admin/observability/summary') return fulfillJson(route, adminFixtures.observabilitySummary);
+    if (pathname === '/readiness') return fulfillJson(route, adminFixtures.readiness);
+    if (pathname === '/api/admin/bilibili/status') return fulfillJson(route, adminFixtures.bilibiliStatus);
+    if (pathname === '/api/admin/bilibili/videos') return fulfillJson(route, adminFixtures.bilibiliVideos);
+    if (pathname === '/api/admin/bilibili/credentials') return fulfillJson(route, adminFixtures.bilibiliCredentials);
+    if (pathname === '/api/admin/pet/overview') return fulfillJson(route, adminFixtures.petOverview);
+    if (pathname === '/api/admin/pet/actions') return fulfillJson(route, { ok: true });
 
     return route.continue();
   });
 }
 
-test.beforeEach(async ({ page }) => {
-  await installAdminRoutes(page);
+test('admin login page renders cleanly when unauthenticated', async ({ page }) => {
+  await installAdminRoutes(page, { authenticated: false });
+  await page.goto('/');
+
+  await expect(page.getByRole('heading', { level: 1, name: 'Bili Pet 管理面板' })).toBeVisible();
+  await expect(page.getByLabel('API Key')).toBeVisible();
+  await expect(page.getByRole('button', { name: '登录' })).toBeDisabled();
 });
 
 test('admin dashboard and primary navigation render in a real browser', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await installAdminRoutes(page, { authenticated: true });
   await page.goto('/');
 
-  await expect(page.locator('#login-overlay')).toBeHidden();
-  await expect(page.locator('#page-container')).toContainText('12');
-  await expect(page.locator('#page-container')).toContainText('Browser smoke comment');
+  const main = page.locator('#main-content');
+  await expect(main).toBeVisible();
+  await expect(main).toContainText('12');
+  await expect(main).toContainText('Browser smoke comment');
 
-  await page.getByRole('button', { name: /任务|浠诲姟/ }).click();
-  await expect(page.locator('#page-container')).toContainText('Browser smoke reply');
+  await page.getByRole('link', { name: /任务管理/ }).click();
+  await expect(main).toContainText('Browser smoke reply');
 
-  await page.getByRole('button', { name: /Bilibili|B绔|B/ }).click();
-  await expect(page.locator('#page-container')).toContainText('BV1BrowserSmoke');
-  await expect(page.locator('#page-container')).toContainText('Browser smoke credential');
+  await page.getByRole('link', { name: /B站集成/ }).click();
+  await expect(main).toContainText('BV1BrowserSmoke');
+  await expect(main).toContainText('Browser smoke credential');
 
-  await page.getByRole('button', { name: /Pet|宠物|瀹犵墿/ }).click();
-  await expect(page.locator('#page-container')).toContainText('Mochi');
-  await expect(page.locator('#page-container')).toContainText('Browser smoke companion status');
+  await page.getByRole('link', { name: /宠物核心/ }).click();
+  await expect(main).toContainText('Mochi');
+  await expect(main).toContainText('Browser smoke companion status');
 
-  const pageBox = await page.locator('#page-container').boundingBox();
-  expect(pageBox?.width ?? 0).toBeGreaterThan(300);
-  expect(pageBox?.height ?? 0).toBeGreaterThan(200);
+  const mainBox = await main.boundingBox();
+  expect(mainBox?.width ?? 0).toBeGreaterThan(300);
+  expect(mainBox?.height ?? 0).toBeGreaterThan(200);
+  expect(pageErrors).toEqual([]);
 });

@@ -43,8 +43,13 @@ export function App() {
     )
   }
 
+  const routerBasename =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')
+      ? '/admin'
+      : undefined
+
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={routerBasename}>
       <ErrorBoundary>
         <Suspense fallback={<PageFallback />}>
           <Routes>
