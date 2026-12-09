@@ -27,6 +27,25 @@ function resolvePollVideoBatchSize(): number {
     : DEFAULT_POLL_VIDEO_BATCH_SIZE;
 }
 
+class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`HTTP ${status}`);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
+}
+
+function isPrismaUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'P2002'
+  );
+}
+
 export interface BilibiliComment {
   rpid: number;
   mid: number;
@@ -95,7 +114,7 @@ export async function fetchCommentsPage(
     clearTimeout(timeoutId);
 
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+      throw new HttpStatusError(response.status);
     }
 
     const data = (await response.json()) as Record<string, unknown>;
@@ -103,13 +122,24 @@ export async function fetchCommentsPage(
 
     if (!Array.isArray(replies)) return [];
 
-    return replies.map((r: Record<string, unknown>) => ({
-      rpid: Number(r.rpid),
-      mid: Number(r.mid),
-      content: String((r.content as Record<string, unknown>)?.message ?? ''),
-      parent_rpid: Number(r.parent ?? 0),
-      ctime: Number(r.ctime ?? 0),
-    }));
+    const parsed: BilibiliComment[] = [];
+    for (const r of replies as Array<Record<string, unknown>>) {
+      const rpid = Number(r.rpid);
+      if (!Number.isFinite(rpid) || rpid <= 0) {
+        continue;
+      }
+      const mid = Number(r.mid);
+      const parentRpid = Number(r.parent ?? 0);
+      const ctime = Number(r.ctime ?? 0);
+      parsed.push({
+        rpid,
+        mid: Number.isFinite(mid) ? mid : 0,
+        content: String((r.content as Record<string, unknown>)?.message ?? ''),
+        parent_rpid: Number.isFinite(parentRpid) ? parentRpid : 0,
+        ctime: Number.isFinite(ctime) ? ctime : 0,
+      });
+    }
+    return parsed;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -133,8 +163,13 @@ async function fetchCommentsWithRetry(
       console.warn(
         `[bilibili-poller] Retry ${attempt + 1}/${MAX_RETRY_ATTEMPTS} for aid=${aid} page=${page}: ${lastError.message}`,
       );
+      // Non-retryable client errors (4xx except 429 rate-limit) fail fast
+      if (error instanceof HttpStatusError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+        break;
+      }
       if (attempt < MAX_RETRY_ATTEMPTS - 1) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        const jitterMs = Math.floor(Math.random() * 1000);
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS + jitterMs));
       }
     }
   }
@@ -226,7 +261,7 @@ async function pollVideoComments(
   }
 
   const lastRpid = video.last_rpid;
-  const allComments: BilibiliComment[] = [];
+  const commentByRpid = new Map<number, BilibiliComment>();
   let hasMore = true;
   let page = 1;
 
@@ -249,7 +284,11 @@ async function pollVideoComments(
     if (lastRpid > 0) {
       const newOnes = comments.filter((c) => c.rpid > lastRpid);
       if (newOnes.length > 0) {
-        allComments.push(...newOnes);
+        for (const comment of newOnes) {
+          if (!commentByRpid.has(comment.rpid)) {
+            commentByRpid.set(comment.rpid, comment);
+          }
+        }
       } else {
         hasMore = false;
         break;
@@ -260,39 +299,20 @@ async function pollVideoComments(
         hasMore = false;
       }
     } else {
-      allComments.push(...comments);
+      for (const comment of comments) {
+        if (!commentByRpid.has(comment.rpid)) {
+          commentByRpid.set(comment.rpid, comment);
+        }
+      }
     }
 
     page++;
   }
 
-  // Update poll status
-  if (allComments.length > 0) {
-    const maxRpid = Math.max(...allComments.map((c) => c.rpid));
-    await prisma.bilibiliVideo.update({
-      where: { id: video.id },
-      data: {
-        last_rpid: maxRpid,
-        last_polled_at: new Date(),
-        last_poll_status: 'ok',
-        last_poll_error: null,
-      },
-    });
-  } else {
-    const current = await prisma.bilibiliVideo.findUnique({ where: { id: video.id } });
-    if (current?.last_poll_status !== 'error') {
-      await prisma.bilibiliVideo.update({
-        where: { id: video.id },
-        data: { last_polled_at: new Date(), last_poll_status: 'no_new', last_poll_error: null },
-      });
-    }
-  }
+  const allComments = Array.from(commentByRpid.values());
 
-  // Inject new comments into the pipeline
-  // H1 fix: 原 per-comment serial prisma.comment.create (N INSERT+fsync/poll) 改批量 createMany.
-  // 注意: libsql/SQLite Prisma adapter 的 createMany 不支持 skipDuplicates (CommentCreateManyArgs
-  // 仅含 data 字段), 故先 findMany 已存在的 canonical_comment_id 预过滤, 再对纯新 comment 批量
-  // createMany — canonical_comment_id @unique 保证去重, 预过滤消除 TOCTOU (单进程 poller 串行).
+  // Inject new comments into the pipeline BEFORE advancing last_rpid watermark so a
+  // transient DB write error cannot silently skip comments on the next poll (IMP-H05).
   let injected = 0;
   if (allComments.length > 0) {
     const candidateIds = allComments.map((c) => `bilibili:${c.rpid}`);
@@ -313,13 +333,49 @@ async function pollVideoComments(
         parent_id: c.parent_rpid ? String(c.parent_rpid) : null,
       }));
     if (newComments.length > 0) {
-      const result = await prisma.comment.createMany({ data: newComments });
-      injected = result.count;
+      try {
+        const result = await prisma.comment.createMany({ data: newComments });
+        injected = result.count;
+      } catch (error) {
+        if (!isPrismaUniqueViolation(error)) {
+          throw error;
+        }
+        // Concurrent insert raced past pre-filter: fall back to per-row insert ignoring P2002.
+        for (const row of newComments) {
+          try {
+            await prisma.comment.create({ data: row });
+            injected += 1;
+          } catch (rowError) {
+            if (!isPrismaUniqueViolation(rowError)) {
+              throw rowError;
+            }
+          }
+        }
+      }
     }
-    const skipped = allComments.length - newComments.length;
+    const skipped = allComments.length - injected;
     console.info(
       `[bilibili-poller] bvid=${video.bvid} total=${allComments.length} injected=${injected} duplicates_skipped=${skipped}`,
     );
+
+    const maxRpid = Math.max(...allComments.map((c) => c.rpid));
+    await prisma.bilibiliVideo.update({
+      where: { id: video.id },
+      data: {
+        last_rpid: maxRpid,
+        last_polled_at: new Date(),
+        last_poll_status: 'ok',
+        last_poll_error: null,
+      },
+    });
+  } else {
+    const current = await prisma.bilibiliVideo.findUnique({ where: { id: video.id } });
+    if (current?.last_poll_status !== 'error') {
+      await prisma.bilibiliVideo.update({
+        where: { id: video.id },
+        data: { last_polled_at: new Date(), last_poll_status: 'no_new', last_poll_error: null },
+      });
+    }
   }
 
   return { status: 'success', new_comments: injected };
@@ -336,73 +392,74 @@ export async function pollAllVideos(): Promise<PollResult> {
     return emptyPollResult('disabled');
   }
 
-  // PERF-002: 游标分批拉取全部 enabled 视频 (仍覆盖全量, 仅将内存驻留限制在一个批次).
+  // PERF-002 + IMP-H05: 游标分批拉取并流式处理每批 enabled 视频, 不把全表缓存在内存数组.
   const batchSize = resolvePollVideoBatchSize();
-  const videos: Awaited<ReturnType<typeof prisma.bilibiliVideo.findMany>> = [];
   let cursorId: number | undefined;
+  let totalVideos = 0;
+  let totalComments = 0;
+  let totalEvents = 0;
+  const details: PollResult['details'] = [];
+
   for (;;) {
     const batch = await prisma.bilibiliVideo.findMany({
       where: { poll_enabled: true, ...(cursorId !== undefined ? { id: { gt: cursorId } } : {}) },
+      select: { id: true, bvid: true, aid: true, last_rpid: true },
       orderBy: { id: 'asc' },
       take: batchSize,
     });
-    videos.push(...batch);
+    totalVideos += batch.length;
+
+    for (const video of batch) {
+      try {
+        const result = await pollVideoComments(
+          prisma,
+          { id: video.id, bvid: video.bvid, aid: video.aid, last_rpid: video.last_rpid },
+          config,
+        );
+        totalComments += result.new_comments;
+        totalEvents += result.new_comments;
+
+        details.push({
+          bvid: video.bvid,
+          comments: result.new_comments,
+          status: result.status,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const errorClass = error instanceof Error ? error.name : typeof error;
+        console.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
+        void recordObservabilityEvent({
+          event_type: 'poll_video_failed',
+          trace_id: ensureTraceId(),
+          status: 'failed',
+          metadata: { bvid: video.bvid, error_class: errorClass },
+        }).catch((err: unknown) => {
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              message: 'poll_video_failed_event_record_failed',
+              bvid: video.bvid,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        });
+        details.push({ bvid: video.bvid, comments: 0, status: 'error', error: 'poll_failed' });
+      }
+    }
+
     if (batch.length < batchSize) {
       break;
     }
     cursorId = batch[batch.length - 1].id;
   }
 
-  if (videos.length === 0) {
+  if (totalVideos === 0) {
     return emptyPollResult('no_videos');
-  }
-
-  let totalComments = 0;
-  let totalEvents = 0;
-  const details: PollResult['details'] = [];
-
-  for (const video of videos) {
-    try {
-      const result = await pollVideoComments(
-        prisma,
-        { id: video.id, bvid: video.bvid, aid: video.aid, last_rpid: video.last_rpid },
-        config,
-      );
-      totalComments += result.new_comments;
-      totalEvents += result.new_comments;
-
-      details.push({
-        bvid: video.bvid,
-        comments: result.new_comments,
-        status: result.status,
-      });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      console.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
-      // syntax P1 sibling: 单视频轮询失败原仅 console + 进 details 响应数组, 非 observability 流
-      // (与已修 :134 retry-exhausted 同族). 补 fire-and-forget event 使运营可从统一流追踪.
-      void recordObservabilityEvent({
-        event_type: 'poll_video_failed',
-        trace_id: ensureTraceId(),
-        status: 'failed',
-        metadata: { bvid: video.bvid, error: msg },
-      }).catch((err: unknown) => {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            message: 'poll_video_failed_event_record_failed',
-            bvid: video.bvid,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      });
-      details.push({ bvid: video.bvid, comments: 0, status: 'error', error: msg });
-    }
   }
 
   return {
     status: 'completed',
-    videos: videos.length,
+    videos: totalVideos,
     comments: totalComments,
     events_injected: totalEvents,
     details,
@@ -446,6 +503,7 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    const errorClass = error instanceof Error ? error.name : typeof error;
     console.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
     // syntax P1 sibling: pollSingleVideo 失败原仅 console + 进返回值, 非 observability 流
     // (与已修 :134 retry-exhausted + :355 pollAllVideos 循环 catch 同族). 补 fire-and-forget event.
@@ -453,7 +511,7 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
       event_type: 'poll_video_failed',
       trace_id: ensureTraceId(),
       status: 'failed',
-      metadata: { bvid: video.bvid, scope: 'poll_single', error: msg },
+      metadata: { bvid: video.bvid, scope: 'poll_single', error_class: errorClass },
     }).catch((err: unknown) => {
       console.warn(
         JSON.stringify({
@@ -474,7 +532,7 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
           bvid: video.bvid,
           comments: 0,
           status: 'error',
-          error: msg,
+          error: 'poll_failed',
         },
       ],
     };

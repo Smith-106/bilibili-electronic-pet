@@ -110,6 +110,7 @@ describe('pollAllVideos runtime config integration', () => {
     // (was an unbounded findMany). First batch still uses where:{poll_enabled:true}.
     expect(mockPrisma.bilibiliVideo.findMany).toHaveBeenCalledWith({
       where: { poll_enabled: true },
+      select: { id: true, bvid: true, aid: true, last_rpid: true },
       orderBy: { id: 'asc' },
       take: 200,
     });
@@ -164,11 +165,11 @@ describe('pollAllVideos runtime config integration', () => {
           bvid: 'BV-error',
           comments: 0,
           status: 'error',
-          error: 'update failed',
+          error: 'poll_failed',
         },
       ],
     });
-    expect(errorSpy).toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('update failed'));
     errorSpy.mockRestore();
   });
 
@@ -208,7 +209,7 @@ describe('pollAllVideos runtime config integration', () => {
         bvid: 'BV-plain-error',
         comments: 0,
         status: 'error',
-        error: 'plain update failure',
+        error: 'poll_failed',
       },
     ]);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('plain update failure'));
@@ -857,11 +858,11 @@ describe('pollVideoById', () => {
           bvid: 'BV-throw',
           comments: 0,
           status: 'error',
-          error: 'db write failed',
+          error: 'poll_failed',
         },
       ],
     });
-    expect(errorSpy).toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('db write failed'));
     errorSpy.mockRestore();
   });
 
@@ -894,7 +895,7 @@ describe('pollVideoById', () => {
           bvid: 'BV-plain-throw',
           comments: 0,
           status: 'error',
-          error: 'plain db failure',
+          error: 'poll_failed',
         },
       ],
     });
@@ -1034,5 +1035,117 @@ describe('pollVideoById', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('plain network down'));
     warnSpy.mockRestore();
     errorSpy.mockRestore();
+  });
+
+  it('skips retries on non-retryable HTTP 4xx errors (IMP-H05)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    loadBilibiliRuntimeConfig.mockResolvedValue(runtimeConfig);
+    mockPrisma.bilibiliVideo.findUnique
+      .mockResolvedValueOnce({ id: 60, bvid: 'BV-404', aid: 1060, last_rpid: 0 })
+      .mockResolvedValueOnce({ id: 60, bvid: 'BV-404', aid: 1060, last_rpid: 0, last_poll_status: 'error' });
+    mockPrisma.bilibiliVideo.update.mockResolvedValue(undefined);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+
+    await pollVideoById(60);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('deduplicates cross-page rpids, ignores invalid rpids, and does not advance last_rpid if createMany fails (IMP-H05)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    loadBilibiliRuntimeConfig.mockResolvedValue(runtimeConfig);
+    mockPrisma.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      id: 61,
+      bvid: 'BV-order',
+      aid: 1061,
+      last_rpid: 100,
+    });
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: {
+            replies: [
+              { rpid: 'not-a-number', mid: 1, content: { message: 'bad' }, parent: 0, ctime: 1 },
+              { rpid: 200, mid: 2, content: { message: 'first' }, parent: 0, ctime: 2 },
+            ],
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: {
+            replies: [
+              { rpid: 200, mid: 2, content: { message: 'dup-across-page' }, parent: 0, ctime: 2 },
+              { rpid: 100, mid: 3, content: { message: 'old' }, parent: 0, ctime: 1 },
+            ],
+          },
+        }),
+      });
+    mockPrisma.comment.createMany.mockRejectedValueOnce(new Error('sqlite busy'));
+
+    const result = await pollVideoById(61);
+
+    expect(result.status).toBe('error');
+    expect(result.details[0]?.error).toBe('poll_failed');
+    expect(mockPrisma.comment.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          canonical_comment_id: 'bilibili:200',
+          comment_id: '200',
+        }),
+      ],
+    });
+    // Watermark must NOT be advanced when comment persistence fails!
+    expect(mockPrisma.bilibiliVideo.update).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('falls back to per-row create on createMany P2002 race (IMP-H05)', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    loadBilibiliRuntimeConfig.mockResolvedValue(runtimeConfig);
+    mockPrisma.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      id: 62,
+      bvid: 'BV-p2002',
+      aid: 1062,
+      last_rpid: 0,
+    });
+    mockPrisma.bilibiliVideo.update.mockResolvedValue(undefined);
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: {
+            replies: [
+              { rpid: 301, mid: 1, content: { message: 'a' }, parent: 0, ctime: 1 },
+              { rpid: 302, mid: 2, content: { message: 'b' }, parent: 0, ctime: 2 },
+            ],
+          },
+        }),
+      })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: { replies: [] } }) });
+
+    const p2002 = Object.assign(new Error('Unique constraint'), { code: 'P2002' });
+    mockPrisma.comment.createMany.mockRejectedValueOnce(p2002);
+    mockPrisma.comment.create
+      .mockRejectedValueOnce(p2002)
+      .mockResolvedValueOnce({ id: 2 });
+
+    const result = await pollVideoById(62);
+
+    expect(result.status).toBe('completed');
+    expect(result.comments).toBe(1);
+    expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 62 },
+        data: expect.objectContaining({ last_rpid: 302, last_poll_status: 'ok' }),
+      }),
+    );
+    infoSpy.mockRestore();
   });
 });
