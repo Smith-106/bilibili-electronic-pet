@@ -195,24 +195,16 @@ describe('admin reporting route registration', () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(mockPrisma.operationAuditLog.count).toHaveBeenCalledWith({
-      where: {
-        action: 'approve',
-        ok: true,
-        target_id: 42,
-        trace_id: 'trace-1',
-      },
-    });
+    expect(mockPrisma.operationAuditLog.count).not.toHaveBeenCalled();
     expect(mockPrisma.operationAuditLog.findMany).toHaveBeenCalledWith({
       where: {
         action: 'approve',
         ok: true,
         target_id: 42,
-        trace_id: 'trace-1',
+        payload: { contains: 'trace-1' },
       },
       orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      skip: 0,
-      take: 5000,
+      take: 5500,
     });
     expect(response.json()).toEqual({
       ok: true,
@@ -360,6 +352,43 @@ describe('admin reporting route registration', () => {
     });
     expect(response.body).toContain('4,plain,,9,true,,,{');
     expect(response.body).toContain('5,null_payload,reply_job,,true,,,{}');
+
+    await app.close();
+  });
+
+  it('filters /audit-logs and /export/audit-logs.csv by exact payload trace_id without substring false positives (IMP-H10)', async () => {
+    const rows = [
+      {
+        id: 11,
+        action: 'approve',
+        target_type: 'reply_job',
+        target_id: 1,
+        ok: true,
+        payload: JSON.stringify({ status: 'published', trace_id: 'trace-1' }),
+        created_at: new Date('2026-06-08T02:00:00.000Z'),
+      },
+      {
+        id: 12,
+        action: 'approve',
+        target_type: 'reply_job',
+        target_id: 2,
+        ok: true,
+        payload: JSON.stringify({ status: 'published', trace_id: 'trace-10' }),
+        created_at: new Date('2026-06-08T02:01:00.000Z'),
+      },
+    ];
+    mockPrisma.operationAuditLog.findMany.mockResolvedValue(rows);
+    const app = buildApp();
+
+    const listRes = await app.inject({ method: 'GET', url: '/audit-logs?trace_id=trace-1' });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().summary.total).toBe(1);
+    expect(listRes.json().items.map((item: { id: number }) => item.id)).toEqual([11]);
+
+    const csvRes = await app.inject({ method: 'GET', url: '/export/audit-logs.csv?trace_id=trace-1' });
+    expect(csvRes.statusCode).toBe(200);
+    expect(csvRes.body).toContain('trace-1');
+    expect(csvRes.body).not.toContain('trace-10');
 
     await app.close();
   });

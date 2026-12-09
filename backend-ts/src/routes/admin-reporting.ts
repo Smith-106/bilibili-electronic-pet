@@ -81,15 +81,32 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     if (action) where.action = action;
     if (okFilter !== undefined) where.ok = okFilter;
     if (targetId >= 0) where.target_id = targetId;
-    if (traceId) where.trace_id = traceId;
 
     const limit = deps.parseAdminLimit(query.limit, 200, 1, 5000);
     const offset = deps.parseAdminOffset(query.offset, 0, 0, 100000);
 
-    const [total, items] = await Promise.all([
-      countAuditLogs(where),
-      listAuditLogs(where, { offset, take: limit }),
-    ]);
+    let total: number;
+    let items: Awaited<ReturnType<typeof listAuditLogs>>;
+
+    if (traceId) {
+      // IMP-H10: OperationAuditLog has no top-level trace_id column (trace_id is stored
+      // inside serialized JSON payload). Filter via Prisma-valid `payload.contains` and
+      // exact-match post-filter on parsed payload.trace_id to prevent Prisma 500 errors
+      // and avoid substring false positives (e.g. trace-1 matching trace-10).
+      where.payload = { contains: traceId };
+      const candidates = await listAuditLogs(where, { take: Math.min(offset + limit + 500, 10000) });
+      const matched = candidates.filter((item) => {
+        const payload = deps.parseJsonRecord(item.payload);
+        return String(payload.trace_id ?? '').trim() === traceId;
+      });
+      total = matched.length;
+      items = matched.slice(offset, offset + limit);
+    } else {
+      [total, items] = await Promise.all([
+        countAuditLogs(where),
+        listAuditLogs(where, { offset, take: limit }),
+      ]);
+    }
 
     return reply.send({
       ok: true,
@@ -125,16 +142,21 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     const action = deps.parseAdminString(query.action);
     const okFilter = deps.parseAdminBoolean(query.ok);
     const targetId = deps.parseAdminLimit(query.target_id, -1, 0, Number.MAX_SAFE_INTEGER);
+    const traceId = deps.parseAdminString(query.trace_id);
     if (action) where.action = action;
     if (okFilter !== undefined) where.ok = okFilter;
     if (targetId >= 0) where.target_id = targetId;
+    if (traceId) where.payload = { contains: traceId };
 
     const limit = deps.parseAdminLimit(query.limit, 1000, 1, 5000);
-    const items = await listAuditLogs(where, { take: limit });
+    const rawItems = await listAuditLogs(where, { take: limit });
+    const items = traceId
+      ? rawItems.filter((item) => String(deps.parseJsonRecord(item.payload).trace_id ?? '').trim() === traceId)
+      : rawItems;
 
     const header = 'id,action,target_type,target_id,ok,status,trace_id,payload,created_at';
     const rows = items.map((item) => {
-      const payload = typeof item.payload === 'string' ? JSON.parse(item.payload) : (item.payload ?? {});
+      const payload = deps.parseJsonRecord(item.payload);
       return [
         item.id,
         deps.csvEscape(item.action),
@@ -182,7 +204,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
 
     for (const item of items) {
       byAction[item.action] = (byAction[item.action] ?? 0) + 1;
-      const payload = typeof item.payload === 'string' ? JSON.parse(item.payload) : (item.payload ?? {});
+      const payload = deps.parseJsonRecord(item.payload);
       const statusValue = String(payload.status ?? '').trim();
       if (statusValue) byStatus[statusValue] = (byStatus[statusValue] ?? 0) + 1;
       if (item.ok) byResult.ok++;
