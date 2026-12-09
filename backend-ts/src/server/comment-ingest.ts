@@ -139,24 +139,38 @@ function emitCommentEnqueueFailed(payload: Record<string, unknown>, reason: stri
   });
 }
 
+let sharedCommentEventQueue: ReturnType<typeof createCommentEventQueue> | null = null;
+
+function getSharedCommentEventQueue(): ReturnType<typeof createCommentEventQueue> {
+  if (!sharedCommentEventQueue) {
+    sharedCommentEventQueue = createCommentEventQueue('comment-event');
+  }
+  return sharedCommentEventQueue;
+}
+
+export async function closeCommentEventQueue(): Promise<void> {
+  const queue = sharedCommentEventQueue;
+  sharedCommentEventQueue = null;
+  if (!queue) {
+    return;
+  }
+  await queue.close().catch(() => undefined);
+}
+
 async function enqueueCommentEventJob(payload: Record<string, unknown>): Promise<CommentQueueJobResult> {
   try {
-    const queue = createCommentEventQueue('comment-event');
-    try {
-      const jobId = `comment-event:${String(payload.platform ?? 'bilibili')}:${String(payload.comment_id ?? '')}`;
-      const result = await tryEnqueueTask(queue, payload as never, jobId, {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 5000 },
-      });
-      if (!result.queued) {
-        // IMP-H11: tryEnqueueTask catches internally and returns { queued: false },
-        // so emit comment_enqueue_failed on the returned failure path as well.
-        emitCommentEnqueueFailed(payload, result.error ?? 'queue_unavailable');
-      }
-      return result;
-    } finally {
-      await queue.close().catch(() => undefined);
+    const queue = getSharedCommentEventQueue();
+    const jobId = `comment-event:${String(payload.platform ?? 'bilibili')}:${String(payload.comment_id ?? '')}`;
+    const result = await tryEnqueueTask(queue, payload as never, jobId, {
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 5000 },
+    });
+    if (!result.queued) {
+      // IMP-H11: tryEnqueueTask catches internally and returns { queued: false },
+      // so emit comment_enqueue_failed on the returned failure path as well.
+      emitCommentEnqueueFailed(payload, result.error ?? 'queue_unavailable');
     }
+    return result;
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'queue_unavailable';
     emitCommentEnqueueFailed(payload, reason);

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { createCommentEventQueueMock, tryEnqueueTaskMock, getActivePersonaNameMock, recordObservabilityEventMock } =
   vi.hoisted(() => ({
@@ -24,7 +24,11 @@ vi.mock('../src/services/observability.js', () => ({
   recordObservabilityEvent: recordObservabilityEventMock,
 }));
 
-import { createCommentIngestHelpers, isPassiveResponseEligible } from '../src/server/comment-ingest.js';
+import {
+  closeCommentEventQueue,
+  createCommentIngestHelpers,
+  isPassiveResponseEligible,
+} from '../src/server/comment-ingest.js';
 import type { InteractionEvent } from '../src/server/contracts.js';
 
 type FakePrisma = ReturnType<typeof buildPrisma>;
@@ -80,7 +84,8 @@ function buildDeps(prisma: FakePrisma, overrides: Record<string, unknown> = {}) 
 }
 
 describe('comment ingest helper coverage', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await closeCommentEventQueue();
     vi.clearAllMocks();
     // The coverage suite exercises queue / backlog mechanics, NOT the passive-response
     // gate (TASK-003). Disable the gate so the default 'hello' content still enqueues,
@@ -98,6 +103,10 @@ describe('comment ingest helper coverage', () => {
     tryEnqueueTaskMock.mockResolvedValue({ queued: true });
     getActivePersonaNameMock.mockResolvedValue(null);
     recordObservabilityEventMock.mockResolvedValue(undefined);
+  });
+
+  afterEach(async () => {
+    await closeCommentEventQueue();
   });
 
   it('returns duplicate_ignored when duplicate insert has no pending backlog', async () => {
@@ -477,7 +486,7 @@ describe('comment ingest helper coverage', () => {
     expect(tryEnqueueTaskMock).not.toHaveBeenCalled();
   });
 
-  it('enqueues raw payloads with fallback job id fields and ignores queue close failures', async () => {
+  it('enqueues raw payloads with fallback job id fields and ignores queue close failures on shutdown', async () => {
     const closeMock = vi.fn(async () => {
       throw new Error('close failed');
     });
@@ -502,7 +511,32 @@ describe('comment ingest helper coverage', () => {
         backoff: { type: 'exponential', delay: 5000 },
       },
     );
-    expect(closeMock).toHaveBeenCalled();
+    expect(closeMock).not.toHaveBeenCalled();
+
+    await expect(closeCommentEventQueue()).resolves.toBeUndefined();
+    expect(closeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses a single comment-event BullMQ queue instance across enqueue calls until closed (IMP-H17)', async () => {
+    const closeMock = vi.fn(async () => undefined);
+    createCommentEventQueueMock.mockReturnValue({
+      name: 'comment-event',
+      close: closeMock,
+    });
+    tryEnqueueTaskMock.mockResolvedValue({ queued: true });
+    const helpers = createCommentIngestHelpers(buildDeps(buildPrisma()));
+
+    await helpers.enqueueCommentEventJob({ comment_id: 'c-1', platform: 'bilibili' });
+    await helpers.enqueueCommentEventJob({ comment_id: 'c-2', platform: 'bilibili' });
+
+    expect(createCommentEventQueueMock).toHaveBeenCalledTimes(1);
+    expect(closeMock).not.toHaveBeenCalled();
+
+    await closeCommentEventQueue();
+    expect(closeMock).toHaveBeenCalledTimes(1);
+
+    await helpers.enqueueCommentEventJob({ comment_id: 'c-3', platform: 'bilibili' });
+    expect(createCommentEventQueueMock).toHaveBeenCalledTimes(2);
   });
 
   it('returns queue_unavailable when raw enqueue setup throws a non-error value', async () => {
@@ -579,7 +613,8 @@ describe('comment ingest helper coverage', () => {
 });
 
 describe('passive response gate (TASK-003)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await closeCommentEventQueue();
     vi.clearAllMocks();
     process.env.PASSIVE_RESPONSE_GATE_ENABLED = 'true';
     // TASK-003/G3: clear COMPLIANCE_MODE so a 'passive' value leaked from another suite
@@ -593,6 +628,10 @@ describe('passive response gate (TASK-003)', () => {
     tryEnqueueTaskMock.mockResolvedValue({ queued: true });
     getActivePersonaNameMock.mockResolvedValue(null);
     recordObservabilityEventMock.mockResolvedValue(undefined);
+  });
+
+  afterEach(async () => {
+    await closeCommentEventQueue();
   });
 
   it('enqueues when content @mentions the active persona (@self)', async () => {

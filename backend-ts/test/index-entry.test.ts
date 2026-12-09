@@ -5,6 +5,7 @@ const createServerMock = vi.fn(() => ({
   listen: listenMock,
 }));
 const disconnectPrismaMock = vi.fn(async () => undefined);
+const closeCommentEventQueueMock = vi.fn(async () => undefined);
 const isEncryptionAvailableMock = vi.fn(() => true);
 
 vi.mock('../src/main.js', () => ({
@@ -32,12 +33,17 @@ vi.mock('../src/services/probe-scheduler.js', () => ({
   probeBilibiliAuthScheduler: () => Promise.resolve(),
 }));
 
+vi.mock('../src/server/comment-ingest.js', () => ({
+  closeCommentEventQueue: () => closeCommentEventQueueMock(),
+}));
+
 describe('backend entrypoint', () => {
   beforeEach(() => {
     vi.resetModules();
     listenMock.mockReset();
     createServerMock.mockClear();
     disconnectPrismaMock.mockReset();
+    closeCommentEventQueueMock.mockReset();
     isEncryptionAvailableMock.mockReset();
     isEncryptionAvailableMock.mockReturnValue(true);
   });
@@ -160,9 +166,9 @@ describe('backend entrypoint', () => {
 
     process.emit('SIGTERM');
     // Allow async gracefulShutdown to run
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
 
+    expect(closeCommentEventQueueMock).toHaveBeenCalled();
     expect(disconnectPrismaMock).toHaveBeenCalled();
     expect(logSpy).toHaveBeenCalledWith('[server] Received SIGTERM, shutting down gracefully...');
     expect(logSpy).toHaveBeenCalledWith('[server] Prisma disconnected successfully');
@@ -181,9 +187,9 @@ describe('backend entrypoint', () => {
     await import('../src/index.js');
 
     process.emit('SIGINT');
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
 
+    expect(closeCommentEventQueueMock).toHaveBeenCalled();
     expect(disconnectPrismaMock).toHaveBeenCalled();
     expect(exitMock).toHaveBeenCalledWith(0);
 
@@ -201,8 +207,7 @@ describe('backend entrypoint', () => {
     await import('../src/index.js');
 
     process.emit('SIGTERM');
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
 
     expect(errorSpy).toHaveBeenCalledWith('[server] Error disconnecting Prisma:', expect.any(Error));
     expect(exitMock).toHaveBeenCalledWith(0);
@@ -219,13 +224,11 @@ describe('backend entrypoint', () => {
     await import('../src/index.js');
 
     process.emit('SIGTERM');
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
 
     const callCount = disconnectPrismaMock.mock.calls.length;
     process.emit('SIGTERM');
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
 
     // Second SIGTERM should be ignored (shuttingDown guard)
     expect(disconnectPrismaMock.mock.calls.length).toBe(callCount);

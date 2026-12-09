@@ -5,6 +5,7 @@ import { isEncryptionAvailable } from './services/credential-crypto.js';
 import { rebuildBackoffFromDb } from './services/backoff-decision.js';
 import { drainObservabilityBuffer } from './services/observability.js';
 import { probeBilibiliAuthScheduler } from './services/probe-scheduler.js';
+import { closeCommentEventQueue } from './server/comment-ingest.js';
 
 // ── 全局错误防护：防止未捕获异常导致进程静默崩溃 ──
 process.on('unhandledRejection', (reason) => {
@@ -34,6 +35,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     } catch (error) {
       console.error('[server] Error closing Fastify server:', error);
     }
+  }
+  try {
+    await closeCommentEventQueue();
+  } catch (error) {
+    console.error('[server] Error closing comment event queue:', error);
   }
   try {
     await drainObservabilityBuffer();
