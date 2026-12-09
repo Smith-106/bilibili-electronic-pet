@@ -28,6 +28,7 @@ export function syncComposerContextDom(ctx) {
     refs,
     selectedTimelineFilter,
     pendingTemplateValue,
+    isBusy = false,
     shouldRebuild,
     clearPendingTemplateAction,
     applyTemplateToDraft,
@@ -73,7 +74,7 @@ export function syncComposerContextDom(ctx) {
     actionNoteStatusDetail.textContent = composerStatus.detail;
   }
   if (actionNoteClear) {
-    actionNoteClear.disabled = !hasDraft;
+    actionNoteClear.disabled = isBusy || !hasDraft;
   }
 
   // The template/merge/guide DOM block only changes when the filter or pending
@@ -116,6 +117,8 @@ export function syncComposerContextDom(ctx) {
             if (existingValue && existingValue !== nextTemplateValue) {
               ctx.setPendingTemplateValue(nextTemplateValue);
               ctx.syncComposerContext();
+              ctx.syncLinkedActionButtons?.();
+              composerTemplateActions?.querySelector('[data-merge-mode="replace"]')?.focus();
               announce('Template selected. Choose Replace, Append, or Cancel.');
               return;
             }
@@ -165,6 +168,7 @@ export function syncComposerContextDom(ctx) {
           }
           clearPendingTemplateAction();
           ctx.syncComposerContext();
+          ctx.syncLinkedActionButtons?.();
           announce('Template merge cancelled.');
         });
       });

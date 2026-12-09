@@ -1016,5 +1016,34 @@ describe('pet companion surface', () => {
     expect(adapter.getCompanionState).toHaveBeenCalledTimes(1);
     expect(noteInput.value).toBe('keep this note');
     expect(container.textContent).toContain('action_failed');
+    // Non-destructive recovery: stage state stays intact while alert banner renders
+    expect(container.textContent).toContain('Companion timeline');
+    const errorBanner = container.querySelector('[data-role="action-error"]');
+    expect(errorBanner?.hasAttribute('hidden')).toBe(false);
+    expect(errorBanner?.getAttribute('role')).toBe('alert');
+
+    container.querySelector('[data-role="action-error-dismiss"]')?.click();
+    expect(errorBanner?.hasAttribute('hidden')).toBe(true);
+  });
+
+  it('keeps shortcut dialog semantics, skip link, and avatar quick-pat interactive', async () => {
+    const container = createPageContainer();
+    const adapter = {
+      getCompanionState: vi.fn().mockResolvedValue(createState()),
+      performAction: vi.fn().mockResolvedValue({ ok: true }),
+    };
+
+    await renderPetCompanion(container, { adapter });
+
+    expect(container.querySelector('.skip-link')?.getAttribute('href')).toBe('#companion-stage');
+    const helpDialog = container.querySelector('[data-role="shortcut-help"]');
+    expect(helpDialog?.getAttribute('role')).toBe('dialog');
+    expect(helpDialog?.getAttribute('aria-modal')).toBe('true');
+
+    container.querySelector('[data-role="avatar-pat"]')?.click();
+    await flushPromises();
+
+    expect(adapter.performAction).toHaveBeenCalledWith('pat', undefined);
+    expect(container.querySelector('[data-role="pet-reaction"]')?.textContent).toBe('Happy purr!');
   });
 });

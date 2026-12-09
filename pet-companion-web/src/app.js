@@ -16,6 +16,7 @@ import {
 import { composerSignature, syncComposerContextDom } from './app/composer.js';
 import { normalizeBackendStatus, normalizeState } from './app/state.js';
 import {
+  createActionErrorMarkup,
   createErrorMarkup,
   createStateMarkup,
   createShellMarkup,
@@ -25,6 +26,11 @@ import {
 } from './app/markup.js';
 
 const RENDER_CLEANUP = Symbol('petCompanionCleanup');
+const REACTION_LABELS = {
+  pat: 'Happy purr!',
+  feed: 'Snack enjoyed!',
+  wake: 'Perked right up!',
+};
 
 export async function renderPetCompanion(target, { adapter = createLocalPetAdapter() } = {}) {
   if (!target) {
@@ -39,6 +45,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
   const ownerDocument = target.ownerDocument;
   const content = target.querySelector('[data-role="content"]');
+  const actionError = target.querySelector('[data-role="action-error"]');
   const refreshButton = target.querySelector('[data-action="refresh"]');
   const adapterStatus = target.querySelector('[data-role="adapter-status"]');
   const shortcutHelpToggle = target.querySelector('[data-role="shortcut-help-toggle"]');
@@ -62,8 +69,9 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   let pendingTemplateValue = null;
   let showShortcutHelp = false;
   let lastAnnouncement = '';
-  // innerHTML 优化: composer 模板/guide 内容只由 (filter, pendingTemplateValue) 决定,
-  // 缓存上次渲染签名 — 输入打字 (input → syncComposerContext) 不再重复重建 DOM + 重挂监听.
+  let isBusy = false;
+  let activeReaction = null;
+  let reactionTimer = null;
   let lastComposerSignature = null;
 
   function setAdapterStatus(message, { degraded = false } = {}) {
@@ -72,6 +80,30 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     }
     adapterStatus.textContent = message;
     adapterStatus.classList.toggle('is-degraded', degraded);
+  }
+
+  function clearActionError() {
+    if (!actionError) {
+      return;
+    }
+    actionError.innerHTML = '';
+    actionError.hidden = true;
+  }
+
+  function showActionError(action, error) {
+    if (!actionError || !latestState) {
+      content.innerHTML = createErrorMarkup(error);
+      return;
+    }
+    actionError.innerHTML = createActionErrorMarkup(getInteractionKindLabel(action), error);
+    actionError.hidden = false;
+    actionError.querySelector('[data-role="action-error-retry"]')?.addEventListener('click', () => {
+      void triggerAction(action);
+    });
+    actionError.querySelector('[data-role="action-error-dismiss"]')?.addEventListener('click', () => {
+      clearActionError();
+      actionNote?.focus();
+    });
   }
 
   function isEditableTarget(node) {
@@ -94,11 +126,18 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   }
 
   function syncLinkedActionButtons() {
+    const mergeBlocked = Boolean(pendingTemplateValue);
     actionButtons.forEach((button) => {
       const action = button.getAttribute('data-action');
       const linked = action === selectedTimelineFilter;
       button.classList.toggle('is-linked', linked);
+      button.classList.toggle('is-merge-blocked', mergeBlocked);
       button.setAttribute('data-filter-linked', linked ? 'true' : 'false');
+      if (mergeBlocked) {
+        button.setAttribute('aria-disabled', 'true');
+      } else {
+        button.removeAttribute('aria-disabled');
+      }
     });
   }
 
@@ -147,6 +186,25 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     return Boolean(node && (shortcutHelp?.contains(node) || shortcutHelpToggle?.contains(node)));
   }
 
+  function syncTimelineInPlace() {
+    const interactionList = content?.querySelector('[data-role="interaction-list"]');
+    const filterBar = content?.querySelector('[data-role="timeline-filter-bar"]');
+    if (!latestState || !interactionList || !filterBar) {
+      return false;
+    }
+
+    const filterButtons = [...filterBar.querySelectorAll('[data-role="timeline-filter"]')];
+    filterButtons.forEach((button) => {
+      const active = button.getAttribute('data-filter-kind') === selectedTimelineFilter;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    interactionList.innerHTML = renderInteractions(latestState.recentInteractions, selectedTimelineFilter);
+    syncLinkedActionButtons();
+    syncComposerContext();
+    return true;
+  }
+
   function setTimelineFilter(nextFilter, { announcement } = {}) {
     const normalized = normalizeInteractionFilter(nextFilter);
     if (normalized === selectedTimelineFilter) {
@@ -154,7 +212,9 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     }
     clearPendingTemplateAction();
     selectedTimelineFilter = normalized;
-    renderCurrentState();
+    if (!syncTimelineInPlace()) {
+      renderCurrentState();
+    }
     announce(announcement);
   }
 
@@ -166,6 +226,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     actionNote.value = '';
     actionNote.focus();
     clearPendingTemplateAction();
+    syncLinkedActionButtons();
     syncComposerContext();
     announce('Draft cleared.');
   }
@@ -184,6 +245,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
     actionNote.focus();
     clearPendingTemplateAction();
+    syncLinkedActionButtons();
     syncComposerContext();
     announce(
       `${getInteractionKindLabel(selectedTimelineFilter)} template ${mode === 'append' ? 'appended to' : 'replaced'} draft.`,
@@ -208,9 +270,6 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   };
 
   function syncComposerContext(force = true) {
-    // Text/status updates run every call (cheap). The innerHTML rebuild is forced for
-    // infrequent paths (clicks, filter changes, actions) and only signature-gated for
-    // the high-frequency typing path — see syncComposerContextFromInput below.
     const signature = composerSignature(selectedTimelineFilter, pendingTemplateValue);
     const shouldRebuild = force || signature !== lastComposerSignature;
     lastComposerSignature = signature;
@@ -218,17 +277,20 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       refs: composerRefs,
       selectedTimelineFilter,
       pendingTemplateValue,
+      isBusy,
       shouldRebuild,
       clearPendingTemplateAction,
       applyTemplateToDraft,
       setPendingTemplateValue,
       setTimelineFilter,
+      syncLinkedActionButtons,
       announce,
       syncComposerContext,
     });
   }
 
   function setControlsDisabled(disabled) {
+    isBusy = disabled;
     refreshButton.disabled = disabled;
     actionButtons.forEach((button) => {
       button.disabled = disabled;
@@ -236,14 +298,35 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     if (actionNote) {
       actionNote.disabled = disabled;
     }
+    if (actionNoteClear) {
+      actionNoteClear.disabled = disabled || (!actionNote?.value.trim() && !pendingTemplateValue);
+    }
+    const secondaryControls = target.querySelectorAll(
+      '[data-role="composer-template"], [data-role="template-merge-action"], [data-role="composer-shortcut"], [data-role="timeline-filter"], [data-role="avatar-pat"]',
+    );
+    secondaryControls.forEach((control) => {
+      control.disabled = disabled;
+    });
+  }
+
+  function pulseReaction(action) {
+    if (reactionTimer) {
+      clearTimeout(reactionTimer);
+    }
+    activeReaction = { action, label: REACTION_LABELS[action] || 'Noted!' };
+    reactionTimer = setTimeout(() => {
+      activeReaction = null;
+      reactionTimer = null;
+      content?.querySelector('[data-role="avatar-pat"]')?.classList.remove('is-reacting', `is-reacting-${action}`);
+      content?.querySelector('[data-role="pet-reaction"]')?.remove();
+    }, 2400);
   }
 
   actionNote?.addEventListener('input', () => {
     if (pendingTemplateValue) {
       clearPendingTemplateAction();
+      syncLinkedActionButtons();
     }
-    // Typing path: gate the innerHTML rebuild by signature so each keystroke does not
-    // rebuild the composer DOM or re-attach listeners (the prior per-keystroke abuse).
     syncComposerContext(false);
   });
 
@@ -277,6 +360,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     if (event.key === 'Escape' && pendingTemplateValue) {
       event.preventDefault();
       clearPendingTemplateAction();
+      syncLinkedActionButtons();
       syncComposerContext();
       announce('Template merge cancelled.');
       return;
@@ -299,11 +383,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
       if (currentIndex === -1) {
         event.preventDefault();
-        if (event.shiftKey) {
-          focusShortcutHelpBoundary(true);
-        } else {
-          focusShortcutHelpBoundary();
-        }
+        focusShortcutHelpBoundary(event.shiftKey);
         return;
       }
 
@@ -347,6 +427,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
     if (pendingTemplateValue) {
       announce('Resolve template merge before sending.');
+      composerTemplateActions?.querySelector('[data-merge-mode="replace"]')?.focus();
       return;
     }
 
@@ -358,6 +439,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
     const note = typeof actionNote?.value === 'string' ? actionNote.value.trim() : '';
 
+    clearActionError();
     setControlsDisabled(true);
     setAdapterStatus(`Adapter: sending ${action}`);
     announce(`Sending ${getInteractionKindLabel(action)} action.`);
@@ -369,10 +451,11 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       if (actionNote) {
         actionNote.value = '';
       }
+      pulseReaction(action);
       await loadState();
       announce(`${getInteractionKindLabel(action)} action sent.`);
     } catch (error) {
-      content.innerHTML = createErrorMarkup(error);
+      showActionError(action, error);
       setAdapterStatus('Adapter: action failed', { degraded: true });
       setControlsDisabled(false);
       announce(`${getInteractionKindLabel(action)} action failed.`);
@@ -383,6 +466,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     if (event.key === 'Escape' && pendingTemplateValue) {
       event.preventDefault();
       clearPendingTemplateAction();
+      syncLinkedActionButtons();
       syncComposerContext();
       announce('Template merge cancelled.');
       return;
@@ -407,7 +491,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       return;
     }
 
-    content.innerHTML = createStateMarkup(latestState, selectedTimelineFilter);
+    content.innerHTML = createStateMarkup(latestState, selectedTimelineFilter, activeReaction);
     syncLinkedActionButtons();
     syncComposerContext();
     const filterButtons = [...content.querySelectorAll('[data-role="timeline-filter"]')];
@@ -417,13 +501,16 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
         setTimelineFilter(nextFilter, { announcement: `Timeline filter set to ${getInteractionKindLabel(nextFilter)}.` });
       });
     });
+    content.querySelector('[data-role="avatar-pat"]')?.addEventListener('click', () => {
+      void triggerAction('pat');
+    });
   }
 
   async function loadState() {
+    clearActionError();
     setControlsDisabled(true);
     refreshButton.textContent = 'Refreshing...';
     setAdapterStatus('Adapter: syncing companion state');
-    announce();
 
     try {
       const state = await adapter.getCompanionState();
@@ -435,6 +522,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       latestState = null;
       content.innerHTML = createErrorMarkup(error);
       setAdapterStatus('Adapter: degraded', { degraded: true });
+      announce('Companion state unavailable.');
     } finally {
       setControlsDisabled(false);
       refreshButton.textContent = 'Refresh mood';
@@ -453,6 +541,10 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   });
 
   function destroy() {
+    if (reactionTimer) {
+      clearTimeout(reactionTimer);
+      reactionTimer = null;
+    }
     ownerDocument.removeEventListener('click', handleDocumentClick);
     ownerDocument.removeEventListener('keydown', handleDocumentKeydown);
     delete target[RENDER_CLEANUP];

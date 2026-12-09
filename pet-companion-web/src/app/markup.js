@@ -1,6 +1,6 @@
 /**
  * Pure markup-string builders for the pet companion surface.
- * Extracted from app.js (pure extraction, no behavior change).
+ * Extracted from app.js to keep state/DOM logic concise and testable.
  */
 
 import { escapeHtml, formatInteractionTimestamp } from './format.js';
@@ -13,16 +13,51 @@ import {
 } from './interaction.js';
 import { normalizeState } from './state.js';
 
+function parsePercentValue(value) {
+  const match = String(value ?? '').trim().match(/^(\d{1,3})%$/);
+  if (!match) {
+    return null;
+  }
+  const num = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  return Math.max(0, Math.min(100, num));
+}
+
+function resolveMoodSlug(moodLabel) {
+  const label = String(moodLabel ?? '').trim().toLowerCase();
+  if (label.includes('play') || label.includes('joy') || label.includes('happy') || label.includes('bright')) {
+    return 'playful';
+  }
+  if (label.includes('calm') || label.includes('cozy') || label.includes('rest') || label.includes('settl')) {
+    return 'calm';
+  }
+  if (label.includes('sleep') || label.includes('tired') || label.includes('low')) {
+    return 'sleepy';
+  }
+  return 'curious';
+}
+
 export function renderMetrics(vitals) {
   return vitals
-    .map(
-      (entry) => `
+    .map((entry) => {
+      const label = entry.label || 'State';
+      const value = entry.value || 'Unknown';
+      const pct = parsePercentValue(value);
+      const meter =
+        pct !== null
+          ? `<div class="metric-meter" aria-hidden="true"><span class="metric-meter-fill" style="width:${pct}%"></span></div>`
+          : '';
+
+      return `
         <article class="metric-card">
-          <span class="metric-label">${escapeHtml(entry.label || 'State')}</span>
-          <strong class="metric-value">${escapeHtml(entry.value || 'Unknown')}</strong>
+          <span class="metric-label">${escapeHtml(label)}</span>
+          <strong class="metric-value">${escapeHtml(value)}</strong>
+          ${meter}
         </article>
-      `,
-    )
+      `;
+    })
     .join('');
 }
 
@@ -93,9 +128,13 @@ export function renderInteractions(interactions, selectedFilter) {
       : interactions.filter((interaction) => interaction.kind === normalizedFilter);
 
   if (filteredInteractions.length === 0) {
+    const kindLower = getInteractionKindLabel(normalizedFilter).toLowerCase();
     return `
       <div class="timeline-empty" data-role="timeline-empty">
-        No ${escapeHtml(getInteractionKindLabel(normalizedFilter).toLowerCase())} interactions yet.
+        <p class="timeline-empty-title">No ${escapeHtml(kindLower)} interactions yet.</p>
+        <p class="timeline-empty-hint">
+          Use Pat, Feed, or Wake above—or switch back to All—to log the next companion moment.
+        </p>
       </div>
     `;
   }
@@ -108,13 +147,13 @@ export function renderInteractions(interactions, selectedFilter) {
       return `
         <article class="interaction-card interaction-card-${escapeHtml(interaction.kind)}">
           <div class="interaction-head">
-            <div>
+            <div class="interaction-body">
               <h3 class="interaction-title">${escapeHtml(interaction.title)}</h3>
               <p class="interaction-detail">${escapeHtml(interaction.detail)}</p>
             </div>
             <div class="interaction-meta">
               <span class="interaction-kind interaction-kind-${escapeHtml(interaction.kind)}">${escapeHtml(kindLabel)}</span>
-              <span class="interaction-source">${escapeHtml(interaction.source)}</span>
+              <span class="interaction-source" title="${escapeHtml(interaction.source)}">${escapeHtml(interaction.source)}</span>
             </div>
           </div>
           <time
@@ -136,7 +175,7 @@ export function renderDegradedPanel(state) {
   const attemptedEndpoints = [state.backendStatus.endpoint, state.backendStatus.legacyEndpoint].filter(Boolean).join(' -> ');
 
   return `
-    <section class="panel panel-degraded" aria-live="polite">
+    <section class="panel panel-degraded" role="status">
       <p class="section-label">Degraded mode</p>
       <h2>Backend companion state unavailable</h2>
       <p class="panel-copy">
@@ -166,9 +205,14 @@ export function renderHighlightCards(cards) {
     .join('');
 }
 
-export function createStateMarkup(rawState, selectedFilter = 'all') {
+export function createStateMarkup(rawState, selectedFilter = 'all', reaction = null) {
   const state = normalizeState(rawState);
   const normalizedFilter = normalizeInteractionFilter(selectedFilter);
+  const moodSlug = resolveMoodSlug(state.mood.label);
+  const reactionClass = reaction?.action ? ` is-reacting is-reacting-${escapeHtml(reaction.action)}` : '';
+  const reactionBadge = reaction?.label
+    ? `<span class="pet-reaction-badge" data-role="pet-reaction">${escapeHtml(reaction.label)}</span>`
+    : '';
 
   return `
     ${renderDegradedPanel(state)}
@@ -187,8 +231,31 @@ export function createStateMarkup(rawState, selectedFilter = 'all') {
       </section>
 
       <section class="panel panel-pet" aria-labelledby="companion-name">
-        <div class="pet-avatar" aria-hidden="true">
-          <span class="pet-core"></span>
+        <div class="pet-avatar-stage">
+          <button
+            class="pet-avatar${reactionClass}"
+            type="button"
+            data-role="avatar-pat"
+            data-mood="${escapeHtml(moodSlug)}"
+            data-degraded="${state.degraded ? 'true' : 'false'}"
+            aria-label="Send a quick pat to ${escapeHtml(state.petName)}"
+            title="Click to pat ${escapeHtml(state.petName)}"
+          >
+            <span class="pet-core" aria-hidden="true">
+              <span class="pet-face">
+                <span class="pet-eyes">
+                  <span class="pet-eye"></span>
+                  <span class="pet-eye"></span>
+                </span>
+                <span class="pet-cheeks">
+                  <span class="pet-cheek"></span>
+                  <span class="pet-cheek"></span>
+                </span>
+                <span class="pet-mouth"></span>
+              </span>
+            </span>
+          </button>
+          ${reactionBadge}
         </div>
         <div class="panel-copy-stack">
           <p class="section-label">Companion</p>
@@ -217,14 +284,14 @@ export function createStateMarkup(rawState, selectedFilter = 'all') {
         </div>
       </section>
 
-      <section class="panel" aria-labelledby="mood-heading">
+      <section class="panel panel-mood" aria-labelledby="mood-heading">
         <p class="section-label">Mood</p>
         <h2 id="mood-heading">${escapeHtml(state.mood.label)}</h2>
         <p class="panel-copy">${escapeHtml(state.mood.note)}</p>
         <p class="hint-text">${escapeHtml(state.loopHint)}</p>
       </section>
 
-      <section class="panel" aria-labelledby="arc-heading">
+      <section class="panel panel-arc" aria-labelledby="arc-heading">
         <p class="section-label">Pet arc</p>
         <h2 id="arc-heading">${escapeHtml(state.relationship.level)}</h2>
         <p class="panel-copy">${escapeHtml(state.relationship.note)}</p>
@@ -249,7 +316,7 @@ export function createStateMarkup(rawState, selectedFilter = 'all') {
         </ul>
       </section>
 
-      <section class="panel" aria-labelledby="ritual-heading">
+      <section class="panel panel-rituals" aria-labelledby="ritual-heading">
         <p class="section-label">Active rituals</p>
         <h2 id="ritual-heading">Proactive signals</h2>
         <ul class="signal-list">
@@ -263,7 +330,7 @@ export function createStateMarkup(rawState, selectedFilter = 'all') {
         <div class="timeline-filter-bar" data-role="timeline-filter-bar">
           ${renderInteractionFilters(state.recentInteractions, normalizedFilter)}
         </div>
-        <div class="interaction-list">
+        <div class="interaction-list" data-role="interaction-list">
           ${renderInteractions(state.recentInteractions, normalizedFilter)}
         </div>
       </section>
@@ -279,11 +346,30 @@ export function createStateMarkup(rawState, selectedFilter = 'all') {
   `;
 }
 
+export function createActionErrorMarkup(actionLabel, error) {
+  const message = error instanceof Error && error.message ? error.message : 'Unknown adapter error';
+  const guidance =
+    message.includes('401') || message.includes('403')
+      ? 'Sign in through the Admin console or provide a valid admin session to publish actions.'
+      : 'Your draft note was preserved so you can retry once the companion backend responds.';
+
+  return `
+    <div class="action-error-copy">
+      <p class="action-error-title">${escapeHtml(actionLabel)} action could not be sent</p>
+      <p class="action-error-detail">${escapeHtml(guidance)} <code class="action-error-code">${escapeHtml(message)}</code></p>
+    </div>
+    <div class="action-error-controls">
+      <button class="action-error-button is-primary" type="button" data-role="action-error-retry">Retry ${escapeHtml(actionLabel)}</button>
+      <button class="action-error-button" type="button" data-role="action-error-dismiss">Dismiss</button>
+    </div>
+  `;
+}
+
 export function createErrorMarkup(error) {
   const message = error instanceof Error ? error.message : 'Unknown adapter error';
 
   return `
-    <section class="panel panel-error" aria-live="polite">
+    <section class="panel panel-error" role="alert">
       <p class="section-label">Adapter state</p>
       <h2>Companion unavailable</h2>
       <p class="panel-copy">${escapeHtml(message)}</p>
@@ -292,9 +378,39 @@ export function createErrorMarkup(error) {
   `;
 }
 
+export function createLoadingSkeletonMarkup() {
+  return `
+    <div class="loading-panel" role="status" aria-label="Loading local companion state">
+      <span class="sr-only">Loading local companion state...</span>
+      <div class="skeleton-grid" aria-hidden="true">
+        <div class="skeleton-card skeleton-wide">
+          <div class="skeleton-line skeleton-short"></div>
+          <div class="skeleton-line skeleton-medium"></div>
+          <div class="skeleton-row">
+            <div class="skeleton-tile"></div>
+            <div class="skeleton-tile"></div>
+            <div class="skeleton-tile"></div>
+            <div class="skeleton-tile"></div>
+          </div>
+        </div>
+        <div class="skeleton-card skeleton-span-7">
+          <div class="skeleton-line skeleton-short"></div>
+          <div class="skeleton-line skeleton-long"></div>
+          <div class="skeleton-line skeleton-medium"></div>
+        </div>
+        <div class="skeleton-card skeleton-span-5">
+          <div class="skeleton-line skeleton-short"></div>
+          <div class="skeleton-line skeleton-long"></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function createShellMarkup() {
   return `
     <main class="companion-shell" data-surface="pet-companion">
+      <a class="skip-link" href="#companion-stage">Skip to companion state</a>
       <section class="hero-card">
         <div class="hero-copy">
           <p class="eyebrow">Pet companion surface</p>
@@ -321,11 +437,13 @@ export function createShellMarkup() {
             class="shortcut-help"
             id="shortcut-help-card"
             data-role="shortcut-help"
-            aria-live="polite"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shortcut-help-heading"
             hidden
           >
             <div class="shortcut-help-header">
-              <p class="shortcut-help-title" data-role="shortcut-help-title" tabindex="0">Keyboard shortcuts</p>
+              <p class="shortcut-help-title" id="shortcut-help-heading" data-role="shortcut-help-title" tabindex="0">Keyboard shortcuts</p>
               <button
                 class="shortcut-help-close"
                 type="button"
@@ -346,11 +464,12 @@ export function createShellMarkup() {
               data-role="action-note"
               rows="3"
               maxlength="160"
+              aria-describedby="action-note-hint action-note-status"
               placeholder="Optional note for the next pat, feed, or wake."
             ></textarea>
-            <p class="note-hint" data-role="action-note-hint">Optional context travels into the companion timeline.</p>
+            <p class="note-hint" id="action-note-hint" data-role="action-note-hint">Optional context travels into the companion timeline.</p>
             <div class="note-actions">
-              <div class="note-status" data-role="action-note-status" data-status-tone="idle">
+              <div class="note-status" id="action-note-status" data-role="action-note-status" data-status-tone="idle">
                 <span class="note-status-label" data-role="action-note-status-label">Composer idle</span>
                 <span class="note-status-detail" data-role="action-note-status-detail">
                   Select Pat, Feed, or Wake to focus the draft composer.
@@ -371,8 +490,10 @@ export function createShellMarkup() {
         </div>
       </section>
 
-      <section class="companion-stage" data-role="content" aria-live="polite">
-        <div class="loading-panel">Loading local companion state...</div>
+      <div class="action-error-banner" data-role="action-error" role="alert" hidden></div>
+
+      <section class="companion-stage" id="companion-stage" tabindex="-1" data-role="content">
+        ${createLoadingSkeletonMarkup()}
       </section>
     </main>
   `;
