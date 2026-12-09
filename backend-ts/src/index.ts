@@ -1,7 +1,9 @@
+import type { FastifyInstance } from 'fastify';
 import { createServer } from './main.js';
 import { disconnectPrisma } from './lib/prisma.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
 import { rebuildBackoffFromDb } from './services/backoff-decision.js';
+import { drainObservabilityBuffer } from './services/observability.js';
 import { probeBilibiliAuthScheduler } from './services/probe-scheduler.js';
 
 // ── 全局错误防护：防止未捕获异常导致进程静默崩溃 ──
@@ -13,12 +15,31 @@ process.on('uncaughtException', (error) => {
   process.exit(1);
 });
 
-// ── 优雅关闭：释放 Prisma 连接 ──
+// ── 优雅关闭：排空在途请求、清理定时探针、刷盘观测缓冲、释放 Prisma 连接 ──
 let shuttingDown = false;
+let activeApp: FastifyInstance | null = null;
+let probeTimer: ReturnType<typeof setInterval> | null = null;
+
 async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[server] Received ${signal}, shutting down gracefully...`);
+  if (probeTimer) {
+    clearInterval(probeTimer);
+    probeTimer = null;
+  }
+  if (activeApp && typeof activeApp.close === 'function') {
+    try {
+      await activeApp.close();
+    } catch (error) {
+      console.error('[server] Error closing Fastify server:', error);
+    }
+  }
+  try {
+    await drainObservabilityBuffer();
+  } catch (error) {
+    console.error('[server] Error flushing observability buffer:', error);
+  }
   try {
     await disconnectPrisma();
     console.log('[server] Prisma disconnected successfully');
@@ -37,7 +58,9 @@ async function start(): Promise<void> {
   }
 
   const app = createServer();
-  const port = Number.parseInt(process.env.PORT ?? '8000', 10);
+  activeApp = app;
+  const portRaw = Number.parseInt(process.env.PORT ?? '8000', 10);
+  const port = Number.isFinite(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 8000;
   const host = process.env.HOST ?? '0.0.0.0';
 
   // A 层 backoff rebuild (TASK-004, F4): fire-and-forget so a slow/unavailable DB
@@ -64,8 +87,9 @@ async function start(): Promise<void> {
   // each process maintains its own probe state. unref() keeps the timer from holding the
   // event loop open on its own.
   const probeIntervalRaw = Number.parseInt(process.env.PROBE_AUTH_INTERVAL_SECONDS || '3600', 10);
-  const probeIntervalSeconds = Number.isFinite(probeIntervalRaw) && probeIntervalRaw > 0 ? probeIntervalRaw : 3600;
-  const probeTimer = setInterval(() => {
+  const probeIntervalSeconds =
+    Number.isFinite(probeIntervalRaw) && probeIntervalRaw >= 10 && probeIntervalRaw <= 86400 ? probeIntervalRaw : 3600;
+  probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
       console.error(
         JSON.stringify({

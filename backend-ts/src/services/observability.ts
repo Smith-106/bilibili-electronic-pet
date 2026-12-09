@@ -192,6 +192,24 @@ export async function flushObservabilityBuffer(): Promise<void> {
 }
 
 /**
+ * Drain all buffered observability events during graceful shutdown.
+ * Safe no-op when buffer is empty (does not touch Prisma).
+ */
+export async function drainObservabilityBuffer(maxBatches = 32): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  for (let i = 0; i < maxBatches && eventBuffer.length > 0; i++) {
+    const before = eventBuffer.length;
+    await flushObservabilityBuffer();
+    if (eventBuffer.length >= before) {
+      break;
+    }
+  }
+}
+
+/**
  * Current dropped-event count (buffer overflow or flush failure).
  * Consumed by readiness derivation (antirisk:drop_count_threshold_exceeded blocker).
  */

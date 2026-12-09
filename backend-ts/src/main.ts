@@ -50,7 +50,7 @@ import { csvEscape, getAuditLogDetail, writeAuditLog } from './server/audit-log.
 import { checkApiKey, checkCommentIngressAuth, getHeaderValue } from './server/auth-prehandler.js';
 import { normalizePublishMode } from './server/runtime-platform.js';
 import { collectCommentEvent, type CollectorSource } from './services/collector.js';
-import { isDropCountThresholdExceeded } from './services/observability.js';
+import { ensureTraceId, isDropCountThresholdExceeded, recordObservabilityEvent } from './services/observability.js';
 import { isAuthProbeHealthy } from './services/probe-scheduler.js';
 import { isCompliancePassive } from './services/compliance-mode.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
@@ -191,7 +191,20 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     return buildCompanionStateV2FromLegacy(await getCompanionState());
   };
 
-  const app = Fastify();
+  const app = Fastify({
+    logger:
+      process.env.NODE_ENV === 'test'
+        ? false
+        : {
+            level: process.env.LOG_LEVEL || 'info',
+            redact: [
+              'req.headers.authorization',
+              'req.headers["x-api-key"]',
+              'req.headers["x-admin-session"]',
+              'req.headers["x-comment-ingress-token"]',
+            ],
+          },
+  });
 
   // security (review-odyssey ISS-002 F1, CWE-209): 默认 Fastify error handler 会把原始
   // error.message 序列化进 HTTP body — 对非 P2002 rethrow 的 Prisma error (SQLITE_BUSY/P2003/
@@ -201,6 +214,9 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   // 显式 reply.code(N).send({...}) 不经此 handler, 已有 400/409 等显式响应不受影响.
   app.setErrorHandler((error, request, reply) => {
     const statusCode = (error as { statusCode?: number }).statusCode;
+    const errorClass = error instanceof Error ? error.constructor.name : typeof error;
+    const traceId = ensureTraceId(getHeaderValue(request.headers['x-trace-id']).trim() || undefined);
+    const routePath = request.routeOptions?.url || request.url.split('?')[0];
     if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
       // SEC-007: 仅 Fastify schema 验证错 (error.validation) 回显 message (安全, 框架生成).
       // 其他 throw 带 statusCode 的 4xx (reply.reject / 自定义 throw) message 可能含内部上下文
@@ -209,10 +225,22 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
         const message = error instanceof Error ? error.message : String(error);
         return reply.code(statusCode).send({ detail: message });
       }
-      request.log.error({ err: error }, 'client_error');
+      request.log.error({ err: error, trace_id: traceId }, 'client_error');
+      void recordObservabilityEvent({
+        event_type: 'http_client_error',
+        trace_id: traceId,
+        status: 'failed',
+        metadata: { status_code: statusCode, method: request.method, path: routePath, error_class: errorClass },
+      }).catch(() => undefined);
       return reply.code(statusCode).send({ detail: 'client_error' });
     }
-    request.log.error({ err: error }, 'unhandled_error');
+    request.log.error({ err: error, trace_id: traceId }, 'unhandled_error');
+    void recordObservabilityEvent({
+      event_type: 'http_unhandled_error',
+      trace_id: traceId,
+      status: 'failed',
+      metadata: { status_code: 500, method: request.method, path: routePath, error_class: errorClass },
+    }).catch(() => undefined);
     return reply.code(500).send({ detail: 'internal_error' });
   });
 

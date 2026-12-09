@@ -15,7 +15,8 @@ import { buildWorkerServices } from '../services/index.js';
 import { isEncryptionAvailable } from '../services/credential-crypto.js';
 import { rebuildBackoffFromDb } from '../services/backoff-decision.js';
 import { probeBilibiliAuthScheduler } from '../services/probe-scheduler.js';
-import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
+import { pollAllVideos } from '../services/bilibili-poller.js';
+import { drainObservabilityBuffer, recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
 import { setStageReadyResolver } from '../services/publisher.js';
 import { threeLayerFlagsAllOn } from '../routes/readiness.js';
 import { createCommentEventWorker } from './tasks/comment-event.task.js';
@@ -93,7 +94,9 @@ export async function main(): Promise<void> {
   // never keeps the event loop alive on its own (worker keeps itself alive via the
   // BullMQ worker + polling scheduler below). not_logged_in → fail-closed
   // recordAntiriskSignal + readiness auth_probe_healthy gate red.
-  const probeIntervalSeconds = Number.parseInt(process.env.PROBE_AUTH_INTERVAL_SECONDS || '3600', 10);
+  const probeIntervalRaw = Number.parseInt(process.env.PROBE_AUTH_INTERVAL_SECONDS || '3600', 10);
+  const probeIntervalSeconds =
+    Number.isFinite(probeIntervalRaw) && probeIntervalRaw >= 10 && probeIntervalRaw <= 86400 ? probeIntervalRaw : 3600;
   const probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
       // OBS-002: probe scheduler wrapper catch 原仅 console (probe-scheduler 内部已发 event,
@@ -201,8 +204,10 @@ export async function main(): Promise<void> {
   const pollEnabled = bilibiliPollingRuntime.enabled;
   const pollIntervalSeconds = bilibiliPollingRuntime.intervalSeconds;
 
+  let initialPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
   if (pollEnabled) {
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let polling = false;
 
     const runPoll = async (): Promise<void> => {
@@ -212,13 +217,18 @@ export async function main(): Promise<void> {
       }
       polling = true;
       try {
-        const { pollAllVideos } = await import('../services/bilibili-poller.js');
         const result = await pollAllVideos();
         console.log(
           `[worker] Bilibili poll completed: ${result.videos} videos, ${result.events_injected} events injected`,
         );
       } catch (error) {
         console.error('[worker] Bilibili poll failed:', error);
+        void recordObservabilityEvent({
+          event_type: 'worker_poll_failed',
+          trace_id: ensureTraceId(),
+          status: 'failed',
+          metadata: { error_class: error instanceof Error ? error.constructor.name : typeof error },
+        }).catch(() => undefined);
       } finally {
         polling = false;
       }
@@ -230,73 +240,60 @@ export async function main(): Promise<void> {
       `[worker] Bilibili polling scheduled every ${pollIntervalSeconds}s (initial delay: ${initialDelayMs / 1000}s)`,
     );
 
-    setTimeout(() => {
+    initialPollTimer = setTimeout(() => {
+      initialPollTimer = null;
       // Run first poll immediately after delay
-      runPoll();
+      void runPoll();
 
       // Schedule recurring polls
       pollTimer = setInterval(runPoll, pollIntervalSeconds * 1000);
     }, initialDelayMs);
-
-    // Graceful shutdown
-    const originalShutdown = async (signal: string): Promise<void> => {
-      if (pollTimer) clearInterval(pollTimer);
-      console.log(`[worker] Received ${signal}, shutting down gracefully...`);
-
-      await closeHealthServer();
-
-      try {
-        await worker.close();
-        console.log('[worker] Worker closed successfully');
-      } catch (error) {
-        console.error('[worker] Error closing worker:', error);
-      }
-
-      try {
-        await disconnectPrisma();
-        console.log('[worker] Prisma disconnected successfully');
-      } catch (error) {
-        console.error('[worker] Error disconnecting Prisma:', error);
-      }
-
-      process.exit(0);
-    };
-
-    process.on('SIGTERM', () => originalShutdown('SIGTERM'));
-    process.on('SIGINT', () => originalShutdown('SIGINT'));
   } else {
     console.log('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)');
+  }
 
-    // Graceful shutdown without polling
-    let shuttingDown = false;
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(probeTimer);
+    if (initialPollTimer) {
+      clearTimeout(initialPollTimer);
+      initialPollTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    console.log(`[worker] Received ${signal}, shutting down gracefully...`);
 
-    async function shutdown(signal: string): Promise<void> {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      console.log(`[worker] Received ${signal}, shutting down gracefully...`);
+    await closeHealthServer();
 
-      await closeHealthServer();
-
-      try {
-        await worker.close();
-        console.log('[worker] Worker closed successfully');
-      } catch (error) {
-        console.error('[worker] Error closing worker:', error);
-      }
-
-      try {
-        await disconnectPrisma();
-        console.log('[worker] Prisma disconnected successfully');
-      } catch (error) {
-        console.error('[worker] Error disconnecting Prisma:', error);
-      }
-
-      process.exit(0);
+    try {
+      await worker.close();
+      console.log('[worker] Worker closed successfully');
+    } catch (error) {
+      console.error('[worker] Error closing worker:', error);
     }
 
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
-  }
+    try {
+      await drainObservabilityBuffer();
+    } catch (error) {
+      console.error('[worker] Error flushing observability buffer:', error);
+    }
+
+    try {
+      await disconnectPrisma();
+      console.log('[worker] Prisma disconnected successfully');
+    } catch (error) {
+      console.error('[worker] Error disconnecting Prisma:', error);
+    }
+
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   // Keep process alive
   await new Promise<void>(() => {});
