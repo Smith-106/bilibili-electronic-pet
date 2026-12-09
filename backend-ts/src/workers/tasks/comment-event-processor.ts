@@ -215,53 +215,78 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     ).catch(() => {});
   };
 
-  // Knowledge search
-  let knowledgeEntries: Array<Partial<KnowledgeEntry>> = [];
-  let knowledgeContext = '';
-  let knowledgeError: string | null = null;
-  try {
-    knowledgeEntries = await services.searchKnowledge(comment.content || '');
-    knowledgeContext = services.buildKnowledgeContext(knowledgeEntries);
-  } catch (exc) {
-    knowledgeEntries = [];
-    knowledgeContext = '';
-    knowledgeError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
-    recordDegradedStage('knowledge', exc instanceof Error ? exc.name : typeof exc);
-  }
+  // Parallelize independent context-enrichment I/O branches while preserving per-branch fail-open semantics (IMP-H18)
+  const contentQuery = comment.content || '';
+  const [knowledgeOutcome, searchOutcome, memoryOutcome, explicitCardRow, activeCardRow] = await Promise.all([
+    (async () => {
+      try {
+        const entries = await services.searchKnowledge(contentQuery);
+        return {
+          entries,
+          context: services.buildKnowledgeContext(entries),
+          error: null as string | null,
+        };
+      } catch (exc) {
+        recordDegradedStage('knowledge', exc instanceof Error ? exc.name : typeof exc);
+        return {
+          entries: [] as Array<Partial<KnowledgeEntry>>,
+          context: '',
+          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
+        };
+      }
+    })(),
+    (async () => {
+      try {
+        const searchResult = await services.searchWeb(contentQuery);
+        const items = searchResult.items;
+        const context = services.buildSearchContext(items);
+        let error: string | null = null;
+        if (searchResult.error_type) {
+          error = `${searchResult.error_type}: ${searchResult.error_message || ''}`.trim();
+          recordDegradedStage('search', searchResult.error_type);
+        }
+        return { items, context, error };
+      } catch (exc) {
+        recordDegradedStage('search', exc instanceof Error ? exc.name : typeof exc);
+        return {
+          items: [] as Array<{ source: string }>,
+          context: '',
+          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
+        };
+      }
+    })(),
+    (async () => {
+      // D3 会话记忆召回 (TASK-004 G4): recall top-K MemoryItem from memory_space_id (per-pet isolation, C-009).
+      // memory_space_id optional — absent → skip recall (single-turn backward-compat).
+      // DB 故障 fail-open (返空 memory_context + log), 不静默吞 — 复用 knowledge/search 的 try-catch + error 记录 pattern.
+      if (typeof job.data.memory_space_id !== 'number') {
+        return { context: undefined as MemoryContext | undefined, error: null as string | null };
+      }
+      try {
+        const context = await services.recallMemory(job.data.memory_space_id);
+        return { context, error: null as string | null };
+      } catch (exc) {
+        recordDegradedStage('memory_recall', exc instanceof Error ? exc.name : typeof exc);
+        return {
+          context: undefined as MemoryContext | undefined,
+          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
+        };
+      }
+    })(),
+    job.data.role_card_key ? services.getRoleCardByKey(job.data.role_card_key) : Promise.resolve(null),
+    services.getActiveRoleCard(),
+  ]);
 
-  // Web search
-  let searchItems: Array<{ source: string }> = [];
-  let searchContext = '';
-  let searchError: string | null = null;
-  try {
-    const searchResult = await services.searchWeb(comment.content || '');
-    searchItems = searchResult.items;
-    searchContext = services.buildSearchContext(searchItems);
-    if (searchResult.error_type) {
-      searchError = `${searchResult.error_type}: ${searchResult.error_message || ''}`.trim();
-      recordDegradedStage('search', searchResult.error_type);
-    }
-  } catch (exc) {
-    searchItems = [];
-    searchContext = '';
-    searchError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
-    recordDegradedStage('search', exc instanceof Error ? exc.name : typeof exc);
-  }
+  const knowledgeEntries = knowledgeOutcome.entries;
+  const knowledgeContext = knowledgeOutcome.context;
+  const knowledgeError = knowledgeOutcome.error;
 
-  // D3 会话记忆召回 (TASK-004 G4): recall top-K MemoryItem from memory_space_id (per-pet isolation, C-009).
-  // memory_space_id optional — absent → skip recall (single-turn backward-compat).
-  // DB 故障 fail-open (返空 memory_context + log), 不静默吞 — 复用 knowledge/search 的 try-catch + error 记录 pattern.
-  let memoryContext: MemoryContext | undefined;
-  let memoryRecallError: string | null = null;
-  if (typeof job.data.memory_space_id === 'number') {
-    try {
-      memoryContext = await services.recallMemory(job.data.memory_space_id);
-    } catch (exc) {
-      memoryContext = undefined;
-      memoryRecallError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
-      recordDegradedStage('memory_recall', exc instanceof Error ? exc.name : typeof exc);
-    }
-  }
+  const searchItems = searchOutcome.items;
+  const searchContext = searchOutcome.context;
+  const searchError = searchOutcome.error;
+
+  const memoryContext = memoryOutcome.context;
+  const memoryRecallError = memoryOutcome.error;
 
   // Role card resolution
   let explicitRoleCard:
@@ -273,17 +298,14 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
         constraints: RoleCardValue;
       }
     | undefined;
-  if (job.data.role_card_key) {
-    const card = await services.getRoleCardByKey(job.data.role_card_key);
-    if (card && card.enabled) {
-      explicitRoleCard = {
-        key: card.key,
-        enabled: card.enabled,
-        system_prompt: card.system_prompt,
-        tone: card.tone,
-        constraints: card.constraints,
-      };
-    }
+  if (explicitCardRow && explicitCardRow.enabled) {
+    explicitRoleCard = {
+      key: explicitCardRow.key,
+      enabled: explicitCardRow.enabled,
+      system_prompt: explicitCardRow.system_prompt,
+      tone: explicitCardRow.tone,
+      constraints: explicitCardRow.constraints,
+    };
   }
 
   let activeRoleCard:
@@ -295,14 +317,13 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
         constraints: RoleCardValue;
       }
     | undefined;
-  const active = await services.getActiveRoleCard();
-  if (active && active.enabled) {
+  if (activeCardRow && activeCardRow.enabled) {
     activeRoleCard = {
-      key: active.key,
-      enabled: active.enabled,
-      system_prompt: active.system_prompt,
-      tone: active.tone,
-      constraints: active.constraints,
+      key: activeCardRow.key,
+      enabled: activeCardRow.enabled,
+      system_prompt: activeCardRow.system_prompt,
+      tone: activeCardRow.tone,
+      constraints: activeCardRow.constraints,
     };
   }
 

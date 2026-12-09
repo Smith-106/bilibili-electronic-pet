@@ -302,14 +302,10 @@ async function searchWebWithConfig(
   searchDispatcher: (q: string, c: SearchConfig) => Promise<RawSearchItem[]> = dispatchSearch,
 ): ReturnType<SearchWebService> {
   try {
-    // Expand queries for better recall
+    // Expand queries for better recall and dispatch concurrently preserving original query order (IMP-H18)
     const queries = expandQueries(query);
-    let allItems: RawSearchItem[] = [];
-
-    for (const q of queries) {
-      const results = await searchDispatcher(q, config);
-      allItems = allItems.concat(results);
-    }
+    const resultsByQuery = await Promise.all(queries.map((q) => searchDispatcher(q, config)));
+    let allItems: RawSearchItem[] = resultsByQuery.flat();
 
     // Deduplicate across expanded queries
     allItems = dedupeItems(allItems);
