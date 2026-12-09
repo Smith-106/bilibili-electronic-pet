@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 
 import { getPrisma } from '../lib/prisma.js';
 import { decrypt } from './credential-crypto.js';
+import { ensureTraceId, recordObservabilityEvent } from './observability.js';
 
 export interface BilibiliRuntimeConfig {
   sessdata: string;
@@ -171,6 +172,15 @@ export async function loadBilibiliRuntimeConfig(
       console.error(
         `[bilibili] Active credential ${credential.id} could not be decrypted; refusing to fall back to environment variables: ${getErrorMessage(error)}`,
       );
+      void recordObservabilityEvent({
+        event_type: 'credential_decrypt_failed',
+        trace_id: ensureTraceId(),
+        status: 'failed',
+        metadata: {
+          credential_id: credential.id,
+          error_class: error instanceof Error ? error.name : typeof error,
+        },
+      }).catch(() => {});
       return null;
     }
   }
@@ -204,6 +214,14 @@ export async function getActivePersonaName(prisma: BilibiliCredentialReader = ge
     console.warn(
       `[bilibili] getActivePersonaName failed; persona_id will be null for antirisk attribution: ${getErrorMessage(error)}`,
     );
+    void recordObservabilityEvent({
+      event_type: 'persona_id_resolution_failed',
+      trace_id: ensureTraceId(),
+      status: 'failed',
+      metadata: {
+        error_class: error instanceof Error ? error.name : typeof error,
+      },
+    }).catch(() => {});
     return null;
   }
 }

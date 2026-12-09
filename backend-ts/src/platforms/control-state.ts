@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { PlatformName } from '../server/platform-contracts.js';
+import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
 
 type PlatformControlState = {
   enabled: boolean;
@@ -47,7 +48,23 @@ function loadPersistedOverrides(): void {
         updatedAt: typeof state.updatedAt === 'string' && state.updatedAt ? state.updatedAt : new Date().toISOString(),
       });
     }
-  } catch {
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        message: 'platform_control_state_load_failed',
+        file_path: filePath,
+        error_class: error instanceof Error ? error.name : typeof error,
+      }),
+    );
+    void recordObservabilityEvent({
+      event_type: 'platform_control_state_load_failed',
+      trace_id: ensureTraceId(),
+      status: 'failed',
+      metadata: {
+        error_class: error instanceof Error ? error.name : typeof error,
+      },
+    }).catch(() => {});
     overrides.clear();
   }
 

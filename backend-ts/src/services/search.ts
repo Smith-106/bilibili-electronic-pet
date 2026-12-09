@@ -7,6 +7,19 @@
  */
 
 import type { SearchWebService, BuildSearchContextService } from './interfaces.js';
+import { ensureTraceId, recordObservabilityEvent } from './observability.js';
+
+function emitSearchProviderFailed(provider: string, error: unknown): void {
+  void recordObservabilityEvent({
+    event_type: 'search_provider_failed',
+    trace_id: ensureTraceId(),
+    status: 'failed',
+    metadata: {
+      provider,
+      error_class: error instanceof Error ? error.name : typeof error,
+    },
+  }).catch(() => {});
+}
 
 // ============================================================
 // Configuration
@@ -189,6 +202,7 @@ async function searchSerpAPI(query: string, config: SearchConfig): Promise<RawSe
     }
   } catch (error) {
     console.error('[search] SerpAPI error:', error);
+    emitSearchProviderFailed('serpapi', error);
     return [];
   }
 }
@@ -221,6 +235,7 @@ async function searchBing(query: string, config: SearchConfig): Promise<RawSearc
     }
   } catch (error) {
     console.error('[search] Bing error:', error);
+    emitSearchProviderFailed('bing', error);
     return [];
   }
 }
@@ -251,6 +266,7 @@ async function searchGoogle(query: string, config: SearchConfig): Promise<RawSea
     }
   } catch (error) {
     console.error('[search] Google error:', error);
+    emitSearchProviderFailed('google', error);
     return [];
   }
 }

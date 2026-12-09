@@ -117,43 +117,52 @@ type CommentIngestDeps = {
   writeAuditLog: (prisma: PrismaClient, input: AuditLogInput) => Promise<void>;
 };
 
+function emitCommentEnqueueFailed(payload: Record<string, unknown>, reason: string): void {
+  void recordObservabilityEvent({
+    event_type: 'comment_enqueue_failed',
+    trace_id: String(payload.trace_id ?? ''),
+    status: 'failed',
+    metadata: {
+      comment_id: String(payload.comment_id ?? ''),
+      platform: String(payload.platform ?? 'bilibili'),
+      error: reason,
+    },
+  }).catch((err: unknown) => {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        message: 'comment_enqueue_failed_event_record_failed',
+        comment_id: String(payload.comment_id ?? ''),
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  });
+}
+
 async function enqueueCommentEventJob(payload: Record<string, unknown>): Promise<CommentQueueJobResult> {
   try {
     const queue = createCommentEventQueue('comment-event');
     try {
       const jobId = `comment-event:${String(payload.platform ?? 'bilibili')}:${String(payload.comment_id ?? '')}`;
-      return await tryEnqueueTask(queue, payload as never, jobId, {
+      const result = await tryEnqueueTask(queue, payload as never, jobId, {
         attempts: 3,
         backoff: { type: 'exponential', delay: 5000 },
       });
+      if (!result.queued) {
+        // IMP-H11: tryEnqueueTask catches internally and returns { queued: false },
+        // so emit comment_enqueue_failed on the returned failure path as well.
+        emitCommentEnqueueFailed(payload, result.error ?? 'queue_unavailable');
+      }
+      return result;
     } finally {
       await queue.close().catch(() => undefined);
     }
   } catch (error) {
-    // OBS-009: enqueue 失败 (Redis down/queue.add 拒绝) 原仅返回 error 给 caller,
-    // 纯 enqueue 失败 (backlog 路径前) 无流级信号. 补 fire-and-forget event 使入口失败可见.
-    void recordObservabilityEvent({
-      event_type: 'comment_enqueue_failed',
-      trace_id: String(payload.trace_id ?? ''),
-      status: 'failed',
-      metadata: {
-        comment_id: String(payload.comment_id ?? ''),
-        platform: String(payload.platform ?? 'bilibili'),
-        error: error instanceof Error ? error.message : String(error),
-      },
-    }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'comment_enqueue_failed_event_record_failed',
-          comment_id: String(payload.comment_id ?? ''),
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    });
+    const reason = error instanceof Error ? error.message : 'queue_unavailable';
+    emitCommentEnqueueFailed(payload, reason);
     return {
       queued: false,
-      error: error instanceof Error ? error.message : 'queue_unavailable',
+      error: reason,
     };
   }
 }

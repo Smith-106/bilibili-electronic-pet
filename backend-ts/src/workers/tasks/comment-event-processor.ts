@@ -203,6 +203,18 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     return { ok: true, status: 'skipped', trace_id: traceId };
   }
 
+  const recordDegradedStage = (stage: 'knowledge' | 'search' | 'memory_recall', errorClass: string) => {
+    void Promise.resolve(
+      services.recordObservabilityEvent({
+        event_type: 'context_enrichment_degraded',
+        trace_id: traceId,
+        comment_id: job.data.comment_id,
+        status: 'degraded',
+        metadata: { stage, error_class: errorClass },
+      }),
+    ).catch(() => {});
+  };
+
   // Knowledge search
   let knowledgeEntries: Array<Partial<KnowledgeEntry>> = [];
   let knowledgeContext = '';
@@ -214,6 +226,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     knowledgeEntries = [];
     knowledgeContext = '';
     knowledgeError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
+    recordDegradedStage('knowledge', exc instanceof Error ? exc.name : typeof exc);
   }
 
   // Web search
@@ -226,11 +239,13 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     searchContext = services.buildSearchContext(searchItems);
     if (searchResult.error_type) {
       searchError = `${searchResult.error_type}: ${searchResult.error_message || ''}`.trim();
+      recordDegradedStage('search', searchResult.error_type);
     }
   } catch (exc) {
     searchItems = [];
     searchContext = '';
     searchError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
+    recordDegradedStage('search', exc instanceof Error ? exc.name : typeof exc);
   }
 
   // D3 会话记忆召回 (TASK-004 G4): recall top-K MemoryItem from memory_space_id (per-pet isolation, C-009).
@@ -244,6 +259,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     } catch (exc) {
       memoryContext = undefined;
       memoryRecallError = `${(exc as Error).constructor.name}: ${(exc as Error).message}`;
+      recordDegradedStage('memory_recall', exc instanceof Error ? exc.name : typeof exc);
     }
   }
 
