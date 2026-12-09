@@ -59,6 +59,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   clearBackoffEnv();
   __resetBackoffMapForTest();
@@ -175,13 +176,15 @@ describe('backoff-decision applyBackoff', () => {
 
 describe('backoff-decision isPersonaInBackoff', () => {
   it('returns true during backoff and false after expiry', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
     process.env.ANTIRISK_BACKOFF_CAP_RATE_LIMIT = '1'; // 1s for fast test
     await applyBackoff('persona-E', 'rate_limit', 'trace-6');
 
     expect(isPersonaInBackoff('persona-E')).toBe(true);
 
-    // Wait past expiry.
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    // Advance virtual clock past expiry without sleeping in real time (IMP-H19).
+    vi.advanceTimersByTime(1200);
     expect(isPersonaInBackoff('persona-E')).toBe(false);
     // Expired entry is evicted from the map.
     expect(__getBackoffStateForTest('persona-E')).toBeUndefined();

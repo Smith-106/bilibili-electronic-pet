@@ -84,9 +84,14 @@ function buildDeps(prisma: FakePrisma, overrides: Record<string, unknown> = {}) 
 }
 
 describe('comment ingest helper coverage', () => {
+  let previousPassiveGate: string | undefined;
+  let previousComplianceMode: string | undefined;
+
   beforeEach(async () => {
     await closeCommentEventQueue();
     vi.clearAllMocks();
+    previousPassiveGate = process.env.PASSIVE_RESPONSE_GATE_ENABLED;
+    previousComplianceMode = process.env.COMPLIANCE_MODE;
     // The coverage suite exercises queue / backlog mechanics, NOT the passive-response
     // gate (TASK-003). Disable the gate so the default 'hello' content still enqueues,
     // keeping these tests focused on their original assertions. The gate itself is
@@ -107,6 +112,16 @@ describe('comment ingest helper coverage', () => {
 
   afterEach(async () => {
     await closeCommentEventQueue();
+    if (previousPassiveGate === undefined) {
+      delete process.env.PASSIVE_RESPONSE_GATE_ENABLED;
+    } else {
+      process.env.PASSIVE_RESPONSE_GATE_ENABLED = previousPassiveGate;
+    }
+    if (previousComplianceMode === undefined) {
+      delete process.env.COMPLIANCE_MODE;
+    } else {
+      process.env.COMPLIANCE_MODE = previousComplianceMode;
+    }
   });
 
   it('returns duplicate_ignored when duplicate insert has no pending backlog', async () => {
@@ -613,9 +628,14 @@ describe('comment ingest helper coverage', () => {
 });
 
 describe('passive response gate (TASK-003)', () => {
+  let previousPassiveGate: string | undefined;
+  let previousComplianceMode: string | undefined;
+
   beforeEach(async () => {
     await closeCommentEventQueue();
     vi.clearAllMocks();
+    previousPassiveGate = process.env.PASSIVE_RESPONSE_GATE_ENABLED;
+    previousComplianceMode = process.env.COMPLIANCE_MODE;
     process.env.PASSIVE_RESPONSE_GATE_ENABLED = 'true';
     // TASK-003/G3: clear COMPLIANCE_MODE so a 'passive' value leaked from another suite
     // cannot force the gate on and break the PASSIVE_RESPONSE_GATE_ENABLED=false rollback
@@ -632,6 +652,16 @@ describe('passive response gate (TASK-003)', () => {
 
   afterEach(async () => {
     await closeCommentEventQueue();
+    if (previousPassiveGate === undefined) {
+      delete process.env.PASSIVE_RESPONSE_GATE_ENABLED;
+    } else {
+      process.env.PASSIVE_RESPONSE_GATE_ENABLED = previousPassiveGate;
+    }
+    if (previousComplianceMode === undefined) {
+      delete process.env.COMPLIANCE_MODE;
+    } else {
+      process.env.COMPLIANCE_MODE = previousComplianceMode;
+    }
   });
 
   it('enqueues when content @mentions the active persona (@self)', async () => {

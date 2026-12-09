@@ -117,31 +117,33 @@ describe('worker config', () => {
     const originalRetryBackoff = process.env.WORKER_RETRY_BACKOFF;
     const originalRetryJitter = process.env.WORKER_RETRY_JITTER;
 
-    process.env.WORKER_MAX_RETRIES = '5';
-    process.env.WORKER_RETRY_BACKOFF = '3';
-    process.env.WORKER_RETRY_JITTER = 'false';
+    try {
+      process.env.WORKER_MAX_RETRIES = '5';
+      process.env.WORKER_RETRY_BACKOFF = '3';
+      process.env.WORKER_RETRY_JITTER = 'false';
 
-    const config = buildDefaultWorkerRetryConfig();
+      const config = buildDefaultWorkerRetryConfig();
 
-    expect(config.maxRetries).toBe(5);
-    expect(config.retryBackoff).toBe(3);
-    expect(config.retryJitter).toBe(false);
-
-    // Restore
-    if (originalMaxRetries !== undefined) {
-      process.env.WORKER_MAX_RETRIES = originalMaxRetries;
-    } else {
-      delete process.env.WORKER_MAX_RETRIES;
-    }
-    if (originalRetryBackoff !== undefined) {
-      process.env.WORKER_RETRY_BACKOFF = originalRetryBackoff;
-    } else {
-      delete process.env.WORKER_RETRY_BACKOFF;
-    }
-    if (originalRetryJitter !== undefined) {
-      process.env.WORKER_RETRY_JITTER = originalRetryJitter;
-    } else {
-      delete process.env.WORKER_RETRY_JITTER;
+      expect(config.maxRetries).toBe(5);
+      expect(config.retryBackoff).toBe(3);
+      expect(config.retryJitter).toBe(false);
+    } finally {
+      // Restore
+      if (originalMaxRetries !== undefined) {
+        process.env.WORKER_MAX_RETRIES = originalMaxRetries;
+      } else {
+        delete process.env.WORKER_MAX_RETRIES;
+      }
+      if (originalRetryBackoff !== undefined) {
+        process.env.WORKER_RETRY_BACKOFF = originalRetryBackoff;
+      } else {
+        delete process.env.WORKER_RETRY_BACKOFF;
+      }
+      if (originalRetryJitter !== undefined) {
+        process.env.WORKER_RETRY_JITTER = originalRetryJitter;
+      } else {
+        delete process.env.WORKER_RETRY_JITTER;
+      }
     }
   });
 });
