@@ -1,4 +1,4 @@
-import { requestJson } from './api-client'
+import { downloadFile, requestJson } from './api-client'
 import type {
   Job,
   MemorySpaceView as MemorySpace,
@@ -75,46 +75,17 @@ export function createAdminApi() {
         body: JSON.stringify(body),
       })
     },
-    deleteJob(jobId: string) {
-      return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' })
-    },
-    exportJobs(filters = {}) {
-      return requestJson<Blob>('/api/admin/jobs/export', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(filters),
-      })
-    },
     getGatewayLogs({ limit }: { limit?: number } = {}) {
-      return requestJson(`/api/admin/gateway/logs${qs({ limit })}`)
-    },
-    resetGatewayCounter() {
-      return requestJson('/api/admin/gateway/reset', { method: 'POST' })
+      return requestJson<{ items?: unknown[]; total?: number }>(`/api/admin/gateway/logs${qs({ limit })}`)
     },
     getAuditSummary({ days }: { days?: number } = {}) {
       return requestJson<Record<string, unknown>>(`/api/admin/audit/summary${qs({ days })}`)
-    },
-    listAuditLogs({ page, size }: { page?: number; size?: number } = {}) {
-      return requestJson(`/api/admin/audit/logs${qs({ page, size })}`)
-    },
-    downloadAuditLog({ days }: { days?: number } = {}) {
-      return requestJson<Blob>(`/api/admin/audit/download${qs({ days })}`, { method: 'GET' })
-    },
-    getBilibiliSettings() {
-      return requestJson('/api/admin/pet/bilibili/settings')
-    },
-    saveBilibiliSettings(settings: unknown) {
-      return requestJson('/api/admin/pet/bilibili/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings),
-      })
     },
     getMemorySpaces() {
       return requestJson<{ items: MemorySpace[] }>('/api/admin/memory/spaces')
     },
     getMemorySpaceItems(spaceId: number) {
-      return requestJson<{ items: MemoryItem[] }>(`/api/admin/memory/spaces/${encodeURIComponent(spaceId)}/items`)
+      return requestJson<{ items: MemoryItem[] }>(`/api/admin/memory/items${qs({ space_id: spaceId })}`)
     },
     createMemorySpace(data: { space_key: string; space_type: string; title: string; summary?: string }) {
       return requestJson('/api/admin/memory/spaces', {
@@ -154,17 +125,18 @@ export function createAdminApi() {
       })
     },
     toggleBilibiliVideoPoll(videoId: number | string, enabled?: boolean) {
-      return requestJson(`/api/admin/bilibili/videos/${videoId}/poll`, {
+      const body = enabled === undefined ? {} : { poll_enabled: enabled }
+      return requestJson(`/api/admin/bilibili/videos/${encodeURIComponent(videoId)}/toggle-poll`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: enabled ?? true }),
+        body: JSON.stringify(body),
       })
     },
     syncBilibiliVideo(videoId: number | string) {
-      return requestJson(`/api/admin/bilibili/videos/${videoId}/sync`, { method: 'POST' })
+      return requestJson(`/api/admin/bilibili/videos/${encodeURIComponent(videoId)}/sync`, { method: 'POST' })
     },
     deleteBilibiliVideo(videoId: number | string) {
-      return requestJson(`/api/admin/bilibili/videos/${videoId}`, { method: 'DELETE' })
+      return requestJson(`/api/admin/bilibili/videos/${encodeURIComponent(videoId)}`, { method: 'DELETE' })
     },
     triggerBilibiliPoll() {
       return requestJson('/api/admin/bilibili/poll', { method: 'POST' })
@@ -177,10 +149,10 @@ export function createAdminApi() {
       })
     },
     activateBilibiliCredential(credentialId: number | string) {
-      return requestJson(`/api/admin/bilibili/credentials/${credentialId}/activate`, { method: 'POST' })
+      return requestJson(`/api/admin/bilibili/credentials/${encodeURIComponent(credentialId)}/activate`, { method: 'POST' })
     },
     deleteBilibiliCredential(credentialId: number | string) {
-      return requestJson(`/api/admin/bilibili/credentials/${credentialId}`, { method: 'DELETE' })
+      return requestJson(`/api/admin/bilibili/credentials/${encodeURIComponent(credentialId)}`, { method: 'DELETE' })
     },
     // Role Cards APIs
     getRoleCards(params?: { limit?: number }) {
@@ -193,40 +165,36 @@ export function createAdminApi() {
         body: JSON.stringify(data),
       })
     },
-    updateRoleCard(cardId: number | string, data: Record<string, unknown>) {
-      return requestJson(`/api/admin/role-cards/${cardId}`, {
-        method: 'PUT',
+    updateRoleCard(cardKey: number | string, data: Record<string, unknown>) {
+      return requestJson(`/api/admin/role-cards/${encodeURIComponent(cardKey)}`, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       })
     },
-    activateRoleCard(cardId: number | string) {
-      return requestJson(`/api/admin/role-cards/${cardId}/activate`, { method: 'POST' })
+    activateRoleCard(cardKey: number | string) {
+      return requestJson(`/api/admin/role-cards/${encodeURIComponent(cardKey)}/activate`, { method: 'POST' })
     },
-    disableRoleCard(cardId: number | string) {
-      return requestJson(`/api/admin/role-cards/${cardId}/disable`, { method: 'POST' })
+    disableRoleCard(cardKey: number | string) {
+      return requestJson(`/api/admin/role-cards/${encodeURIComponent(cardKey)}/disable`, { method: 'POST' })
     },
     // Jobs batch operations
     batchApprove(jobIds: string[]) {
-      return requestJson('/api/admin/jobs/batch-approve', {
+      return requestJson('/api/jobs/approve-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ job_ids: jobIds }),
       })
     },
     batchRetry(jobIds: string[]) {
-      return requestJson('/api/admin/jobs/batch-retry', {
+      return requestJson('/api/jobs/retry-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ job_ids: jobIds }),
       })
     },
-    exportJobsCsv(filters = {}) {
-      return requestJson<Blob>('/api/admin/jobs/export', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(filters),
-      })
+    exportJobsCsv(filters: { status?: string; limit?: number } = {}) {
+      return downloadFile(`/export/jobs.csv${qs(filters)}`, 'jobs.csv')
     },
     // Readiness
     getReadinessStatus() {
