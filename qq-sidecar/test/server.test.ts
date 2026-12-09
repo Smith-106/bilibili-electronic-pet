@@ -619,4 +619,56 @@ describe('qq sidecar server', () => {
     expect(response.json()).toEqual({ published: false, reason: 'onebot_http_error' });
     await app.close();
   });
+
+  it('fails closed in production when QQ_SIDECAR_TOKEN is missing', async () => {
+    const app = createServer({ NODE_ENV: 'production' });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-qq-prod-1',
+      },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ published: false, reason: 'sidecar_auth_unconfigured' });
+    await app.close();
+  });
+
+  it('rejects wrong-length bearer tokens and propagates x-trace-id header', async () => {
+    const app = createServer({ QQ_SIDECAR_TOKEN: 'secret-token' });
+    const badResponse = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer x' },
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-qq-1',
+      },
+    });
+    expect(badResponse.statusCode).toBe(401);
+
+    const okResponse = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer secret-token' },
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-qq-2',
+      },
+    });
+    expect(okResponse.statusCode).toBe(200);
+    expect(okResponse.headers['x-trace-id']).toBe('trace-qq-2');
+    await app.close();
+  });
 });

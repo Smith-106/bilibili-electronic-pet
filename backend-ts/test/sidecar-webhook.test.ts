@@ -209,4 +209,56 @@ describe('sidecar-webhook helpers', () => {
       reason: 'sidecar_webhook_failed',
     });
   });
+
+  it('propagates X-Trace-Id header and maps allowlisted non-2xx sidecar reasons safely', async () => {
+    process.env.PLATFORM_DOUYIN_WEBHOOK_URL = 'https://sidecar.example.test/publish';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        json: async () => ({ published: false, reason: 'sidecar_auth_unconfigured' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        json: async () => ({ published: false, reason: 'raw internal stack leak' }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      publishViaSidecarWebhook({
+        platform: 'douyin',
+        commentId: 'comment-allow',
+        replyText: 'reply text',
+        forcePublish: false,
+        traceId: 'trace-allow-1',
+      }),
+    ).resolves.toEqual({
+      published: false,
+      reason: 'sidecar_auth_unconfigured',
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://sidecar.example.test/publish',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'X-Trace-Id': 'trace-allow-1',
+        }),
+      }),
+    );
+
+    await expect(
+      publishViaSidecarWebhook({
+        platform: 'douyin',
+        commentId: 'comment-unknown',
+        replyText: 'reply text',
+        forcePublish: false,
+        traceId: 'trace-allow-2',
+      }),
+    ).resolves.toEqual({
+      published: false,
+      reason: 'sidecar_http_502',
+    });
+  });
 });

@@ -329,4 +329,56 @@ describe('douyin sidecar server', () => {
     expect(response.json()).toEqual({ published: false, reason: 'upstream_error' });
     await app.close();
   });
+
+  it('fails closed in production when DOUYIN_SIDECAR_TOKEN is missing', async () => {
+    const app = createServer({ NODE_ENV: 'production' });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'douyin',
+        comment_id: 'comment-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-prod-1',
+      },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ published: false, reason: 'sidecar_auth_unconfigured' });
+    await app.close();
+  });
+
+  it('rejects wrong-length bearer tokens and propagates x-trace-id header', async () => {
+    const app = createServer({ DOUYIN_SIDECAR_TOKEN: 'secret-token' });
+    const badResponse = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer short' },
+      payload: {
+        platform: 'douyin',
+        comment_id: 'comment-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-auth-1',
+      },
+    });
+    expect(badResponse.statusCode).toBe(401);
+
+    const okResponse = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer secret-token' },
+      payload: {
+        platform: 'douyin',
+        comment_id: 'comment-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-auth-2',
+      },
+    });
+    expect(okResponse.statusCode).toBe(200);
+    expect(okResponse.headers['x-trace-id']).toBe('trace-auth-2');
+    await app.close();
+  });
 });
