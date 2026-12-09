@@ -10,6 +10,9 @@ import { prisma as getPrisma } from './db-queries.js';
 import { getActivePersonaName } from './bilibili-runtime-config.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { isPublishLogStorageError } from './publisher-failure.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('publisher-store');
 
 export async function safeCreatePublishLog(data: {
   platform: string;
@@ -42,14 +45,10 @@ export async function safeCreatePublishLog(data: {
           intended_status: data.status,
         },
       }).catch((recordError: unknown) => {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            message: 'publish_log_duplicate_event_record_failed',
-            comment_id: data.comment_id,
-            error: recordError instanceof Error ? recordError.message : String(recordError),
-          }),
-        );
+        log.warn('publish_log_duplicate_event_record_failed', {
+          comment_id: data.comment_id,
+          error: recordError instanceof Error ? recordError.message : String(recordError),
+        });
       });
       return;
     }
@@ -113,21 +112,13 @@ export async function resolveActivePersonaId(): Promise<string | null> {
       status: 'failed',
       metadata: { error: msg },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'persona_id_resolution_failed_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('persona_id_resolution_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'persona_id_resolution_failed',
-        error: msg,
-      }),
-    );
+    log.warn('persona_id_resolution_failed', {
+      error: msg,
+    });
     return null;
   }
 }

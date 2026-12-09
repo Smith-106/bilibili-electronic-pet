@@ -13,8 +13,11 @@
 
 import { randomUUID } from 'node:crypto';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger, emitStructuredLog } from '../lib/logger.js';
 import type { EnsureTraceIdService, RecordObservabilityEventService, BuildLogContextService } from './interfaces.js';
 import { prisma as getPrisma } from './db-queries.js';
+
+const log = createLogger('observability');
 
 /**
  * Memory-bounded buffer capacity for observability events.
@@ -101,13 +104,9 @@ function scheduleBackgroundFlush(): void {
   flushTimer = setInterval(() => {
     void flushObservabilityBuffer().catch((error: unknown) => {
       dropCount += 1;
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'observability_background_flush_failed',
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('observability_background_flush_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
   }, OBSERVABILITY_FLUSH_INTERVAL_MS);
   // unref so the timer never keeps the event loop alive on its own
@@ -146,13 +145,9 @@ function scheduleDropCountAlert(): void {
       // Last-resort: even the structured-log landing point of recordObservabilityEvent
       // could throw (e.g. JSON.stringify on a thrown proxy). Never unhandledRejection.
       dropCount += 1;
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'observability_drop_count_alert_failed',
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('observability_drop_count_alert_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
   }, DROP_COUNT_ALERT_INTERVAL_MS);
   if (typeof dropCountAlertTimer.unref === 'function') {
@@ -184,14 +179,10 @@ export async function flushObservabilityBuffer(): Promise<void> {
     // Entire batch lost — count every event so drop_count reflects real loss.
     dropCount += batch.length;
     scheduleDropCountAlert();
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'observability_flush_failed',
-        dropped: batch.length,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('observability_flush_failed', {
+      dropped: batch.length,
+      error: error instanceof Error ? error.message : String(error),
+    });
   } finally {
     flushInFlight = false;
   }
@@ -266,13 +257,9 @@ function pushToBuffer(event: BufferedObservabilityEvent): void {
   void flushObservabilityBuffer().catch((error: unknown) => {
     dropCount += 1;
     scheduleDropCountAlert();
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'observability_flush_unexpected_error',
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('observability_flush_unexpected_error', {
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
   scheduleBackgroundFlush();
 }
@@ -288,9 +275,9 @@ function pushToBuffer(event: BufferedObservabilityEvent): void {
  */
 export const recordObservabilityEvent: RecordObservabilityEventService = async (event) => {
   // First landing point: structured log for immediate operator visibility
-  console.log(
-    JSON.stringify({
-      level: 'info',
+  emitStructuredLog(
+    'info',
+    {
       message: `observability_event_${event.event_type}`,
       trace_id: event.trace_id,
       comment_id: event.comment_id || null,
@@ -298,8 +285,8 @@ export const recordObservabilityEvent: RecordObservabilityEventService = async (
       status: event.status || null,
       duration_ms: event.duration_ms || null,
       metadata: event.metadata || {},
-      timestamp: new Date().toISOString(),
-    }),
+    },
+    'log',
   );
 
   pushToBuffer({
@@ -361,9 +348,9 @@ export type RecordAntiriskSignalInput = {
  */
 export const recordAntiriskSignal = async (event: RecordAntiriskSignalInput): Promise<void> => {
   // First landing point: structured log for immediate operator visibility
-  console.log(
-    JSON.stringify({
-      level: 'warn',
+  emitStructuredLog(
+    'warn',
+    {
       message: `antirisk_signal_${event.event_type}`,
       trace_id: event.trace_id,
       comment_id: event.comment_id || null,
@@ -373,8 +360,8 @@ export const recordAntiriskSignal = async (event: RecordAntiriskSignalInput): Pr
       error_subclass: event.error_subclass,
       persona_id: event.persona_id || null,
       metadata: event.metadata || {},
-      timestamp: new Date().toISOString(),
-    }),
+    },
+    'log',
   );
 
   const prisma = getPrisma();
@@ -399,17 +386,12 @@ export const recordAntiriskSignal = async (event: RecordAntiriskSignalInput): Pr
     // flags red, and the structured error log gives operators an immediate trail.
     dropCount += 1;
     scheduleDropCountAlert();
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'antirisk_signal_persist_failed',
-        event_type: event.event_type,
-        trace_id: event.trace_id,
-        error_subclass: event.error_subclass,
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('antirisk_signal_persist_failed', {
+      event_type: event.event_type,
+      trace_id: event.trace_id,
+      error_subclass: event.error_subclass,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 };
 

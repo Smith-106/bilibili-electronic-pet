@@ -51,7 +51,8 @@ describe('knowledge service coverage', () => {
 
     await expect(searchKnowledge('known')).resolves.toEqual([{ answer: 'Known answer' }]);
     await expect(searchKnowledge('broken')).resolves.toEqual([]);
-    expect(console.error).toHaveBeenCalledWith('Error searching knowledge:', expect.any(Error));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Error searching knowledge'));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('db_down'));
   });
 
   it('builds mixed knowledge context entries and ignores unsupported entries', () => {

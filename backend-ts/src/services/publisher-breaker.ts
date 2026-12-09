@@ -5,6 +5,9 @@
 
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('publisher-breaker');
 
 interface CircuitBreaker {
   failureCount: number;
@@ -53,17 +56,14 @@ export function recordFailure(platform: string): void {
         failure_count: breaker.failureCount,
       },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'circuit_breaker_open_event_record_failed',
-          platform,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('circuit_breaker_open_event_record_failed', {
+        platform,
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
-    console.warn(
+    log.warn(
       `[publisher] Circuit breaker OPEN for platform=${platform} for ${openSeconds}s after ${breaker.failureCount} failures`,
+      { platform, open_seconds: openSeconds, failure_count: breaker.failureCount },
     );
   }
 }
@@ -80,14 +80,10 @@ export function recordSuccess(platform: string): void {
       status: 'closed',
       metadata: { platform },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'circuit_breaker_closed_event_record_failed',
-          platform,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('circuit_breaker_closed_event_record_failed', {
+        platform,
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
   }
 }

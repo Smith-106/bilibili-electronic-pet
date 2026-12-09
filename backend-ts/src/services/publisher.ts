@@ -56,6 +56,9 @@ import {
   publishWebhook,
   publishReal,
 } from './publisher-modes.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('publisher');
 
 // ── Public re-exports (backward compatibility) ─────────────
 export { setStageReadyResolver, __resetStageReadyResolverForTest, type PublisherMode };
@@ -122,25 +125,16 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
         persona_id: backoffPersonaId,
       },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'publish_blocked_by_backoff_event_record_failed',
-          comment_id: commentId,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    });
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'publish_blocked_by_backoff',
-        persona_id: backoffPersonaId,
+      log.warn('publish_blocked_by_backoff_event_record_failed', {
         comment_id: commentId,
-        trace_id: intent.traceId ?? canonicalCommentId,
-        timestamp: new Date().toISOString(),
-      }),
-    );
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    log.warn('publish_blocked_by_backoff', {
+      persona_id: backoffPersonaId,
+      comment_id: commentId,
+      trace_id: intent.traceId ?? canonicalCommentId,
+    });
     return [false, 'backoff_active', new Date(), null];
   }
 
@@ -165,25 +159,16 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
         drop_count: getObservabilityDropCount(),
       },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'publish_blocked_by_stage_gate_event_record_failed',
-          comment_id: commentId,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    });
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'publish_blocked_by_stage_gate',
-        drop_count: getObservabilityDropCount(),
+      log.warn('publish_blocked_by_stage_gate_event_record_failed', {
         comment_id: commentId,
-        trace_id: intent.traceId ?? canonicalCommentId,
-        timestamp: new Date().toISOString(),
-      }),
-    );
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    log.warn('publish_blocked_by_stage_gate', {
+      drop_count: getObservabilityDropCount(),
+      comment_id: commentId,
+      trace_id: intent.traceId ?? canonicalCommentId,
+    });
     return [false, 'stage_gate_blocked', new Date(), null];
   }
 
@@ -211,7 +196,9 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     }
 
     if (existing) {
-      console.log(`[publisher] Duplicate reply for comment ${commentId}, skipping`);
+      log.info(`[publisher] Duplicate reply for comment ${commentId}, skipping`, {
+        comment_id: commentId,
+      });
       return [true, 'duplicate_reply', existing.published_at, { rpid: String(existing.id) }];
     }
 
@@ -264,7 +251,7 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     return result;
   } catch (error) {
     // console.error logs the raw error object (operator-only, never persisted) for diagnosis.
-    console.error(`[publisher] Publish failed for comment ${commentId}:`, error);
+    log.error(`[publisher] Publish failed for comment ${commentId}`, error);
 
     const publishedAt = new Date();
     // BUG-006 + F3: store the normalized enum, not the raw error message (which can contain
@@ -299,16 +286,12 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
           db_error: dbError instanceof Error ? dbError.message : String(dbError),
         },
       }).catch((recordError: unknown) => {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            message: 'publish_log_record_failed_event_record_failed',
-            comment_id: commentId,
-            error: recordError instanceof Error ? recordError.message : String(recordError),
-          }),
-        );
+        log.warn('publish_log_record_failed_event_record_failed', {
+          comment_id: commentId,
+          error: recordError instanceof Error ? recordError.message : String(recordError),
+        });
       });
-      console.error('[publisher] Failed to record publish log:', dbError);
+      log.error('[publisher] Failed to record publish log', dbError);
     }
 
     // BUG-003: a NotConfiguredError (credentials unconfigured / decryption failure) is an

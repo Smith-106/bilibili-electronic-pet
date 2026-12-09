@@ -17,6 +17,9 @@ import {
   buildPublishIntent,
   type CommentEventPayload,
 } from './comment-event-task-helpers.js';
+import { createLogger } from '../../lib/logger.js';
+
+const log = createLogger('comment-event-processor');
 
 export async function processCommentEventJob(job: Job<CommentEventPayload>, services: WorkerServices) {
   const startedAt = Date.now();
@@ -65,30 +68,22 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
             error: error instanceof Error ? error.message : String(error),
           },
         })
-        .catch((err) => console.warn('[recordObservabilityEvent] failed:', err));
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'worker_companion_signal_failed',
-          trace_id: traceId,
-          comment_id: job.data.comment_id,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+        .catch((err) => log.warn('[recordObservabilityEvent] failed', err));
+      log.warn('worker_companion_signal_failed', {
+        trace_id: traceId,
+        comment_id: job.data.comment_id,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
   // Kill-switch check
   if (services.killSwitch) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'worker_kill_switch_enabled',
-        trace_id: traceId,
-        comment_id: job.data.comment_id,
-        status: 'kill_switch_enabled',
-      }),
-    );
+    log.warn('worker_kill_switch_enabled', {
+      trace_id: traceId,
+      comment_id: job.data.comment_id,
+      status: 'kill_switch_enabled',
+    });
     finishObservability('kill_switch_enabled');
     return { ok: false, reason: 'kill_switch_enabled', trace_id: traceId };
   }
@@ -105,28 +100,20 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   // Query comment
   const comment = await services.getCommentByCanonicalId(canonicalCommentId);
   if (!comment) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'worker_comment_not_found',
-        trace_id: traceId,
-        comment_id: job.data.comment_id,
-        status: 'comment_not_found',
-      }),
-    );
+    log.warn('worker_comment_not_found', {
+      trace_id: traceId,
+      comment_id: job.data.comment_id,
+      status: 'comment_not_found',
+    });
     finishObservability('comment_not_found');
     return { ok: false, reason: 'comment_not_found', trace_id: traceId };
   }
 
-  console.info(
-    JSON.stringify({
-      level: 'info',
-      message: 'worker_process_started',
-      trace_id: traceId,
-      comment_id: comment.comment_id,
-      status: 'processing',
-    }),
-  );
+  log.info('worker_process_started', {
+    trace_id: traceId,
+    comment_id: comment.comment_id,
+    status: 'processing',
+  });
 
   services.recordObservabilityEvent({
     event_type: 'job_started',
@@ -172,18 +159,14 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       published_at: null,
     });
 
-    console.info(
-      JSON.stringify({
-        level: 'info',
-        message: 'worker_job_finished',
-        trace_id: traceId,
-        comment_id: comment.comment_id,
-        job_id: jobId,
-        status: 'skipped',
-        style_mode: styleMode,
-        length_mode: lengthMode,
-      }),
-    );
+    log.info('worker_job_finished', {
+      trace_id: traceId,
+      comment_id: comment.comment_id,
+      job_id: jobId,
+      status: 'skipped',
+      style_mode: styleMode,
+      length_mode: lengthMode,
+    });
 
     finishObservability('skipped', {
       jobId,
@@ -386,18 +369,14 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       published_at: null,
     });
 
-    console.info(
-      JSON.stringify({
-        level: 'info',
-        message: 'worker_job_finished',
-        trace_id: traceId,
-        comment_id: comment.comment_id,
-        job_id: jobId,
-        status: 'dedupe_skipped',
-        style_mode: styleMode,
-        length_mode: lengthMode,
-      }),
-    );
+    log.info('worker_job_finished', {
+      trace_id: traceId,
+      comment_id: comment.comment_id,
+      job_id: jobId,
+      status: 'dedupe_skipped',
+      style_mode: styleMode,
+      length_mode: lengthMode,
+    });
 
     finishObservability('dedupe_skipped', {
       jobId,
@@ -438,18 +417,14 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       published_at: null,
     });
 
-    console.info(
-      JSON.stringify({
-        level: 'info',
-        message: 'worker_job_finished',
-        trace_id: traceId,
-        comment_id: comment.comment_id,
-        job_id: jobId,
-        status: safetyAction,
-        style_mode: styleMode,
-        length_mode: lengthMode,
-      }),
-    );
+    log.info('worker_job_finished', {
+      trace_id: traceId,
+      comment_id: comment.comment_id,
+      job_id: jobId,
+      status: safetyAction,
+      style_mode: styleMode,
+      length_mode: lengthMode,
+    });
 
     finishObservability(safetyAction, {
       jobId,
@@ -508,17 +483,13 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   const rateLimitPersonaId = await resolvePersonaIdForRateLimit(job.data.persona_id);
   const rateLimitDecision = checkPersonaRateLimit(rateLimitPersonaId);
   if (!rateLimitDecision.allowed) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'worker_persona_rate_limited',
-        trace_id: traceId,
-        comment_id: comment.comment_id,
-        persona_id: rateLimitPersonaId,
-        reason: rateLimitDecision.reason,
-        status: 'rate_limited_retryable',
-      }),
-    );
+    log.warn('worker_persona_rate_limited', {
+      trace_id: traceId,
+      comment_id: comment.comment_id,
+      persona_id: rateLimitPersonaId,
+      reason: rateLimitDecision.reason,
+      status: 'rate_limited_retryable',
+    });
 
     finishObservability('rate_limited_retryable', {
       metadata: {
@@ -582,19 +553,15 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     published_at: publishedAt,
   });
 
-  console.info(
-    JSON.stringify({
-      level: 'info',
-      message: 'worker_job_finished',
-      trace_id: traceId,
-      comment_id: comment.comment_id,
-      job_id: jobId,
-      status,
-      style_mode: styleMode,
-      length_mode: lengthMode,
-      publish_reason: publishReason,
-    }),
-  );
+  log.info('worker_job_finished', {
+    trace_id: traceId,
+    comment_id: comment.comment_id,
+    job_id: jobId,
+    status,
+    style_mode: styleMode,
+    length_mode: lengthMode,
+    publish_reason: publishReason,
+  });
 
   finishObservability(status, {
     jobId,

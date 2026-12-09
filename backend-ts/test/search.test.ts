@@ -255,8 +255,8 @@ describe('search service', () => {
     fetchMock.mockRejectedValueOnce(new Error('google network down'));
     await expect(searchWeb('google error')).resolves.toEqual({ items: [] });
 
-    expect(errorSpy).toHaveBeenCalledWith('[search] Bing error:', expect.any(Error));
-    expect(errorSpy).toHaveBeenCalledWith('[search] Google error:', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Bing error'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Google error'));
     errorSpy.mockRestore();
   });
 
@@ -295,9 +295,9 @@ describe('search service', () => {
     await expect(searchWeb('google parse')).resolves.toEqual({ items: [] });
 
     expect(clearTimeoutSpy).toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith('[search] SerpAPI error:', expect.any(Error));
-    expect(errorSpy).toHaveBeenCalledWith('[search] Bing error:', expect.any(Error));
-    expect(errorSpy).toHaveBeenCalledWith('[search] Google error:', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] SerpAPI error'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Bing error'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Google error'));
   });
 
   it('builds search context text only from items with a title or snippet', () => {
@@ -370,7 +370,8 @@ describe('search service', () => {
         timeout: 10,
       }),
     ).resolves.toEqual([]);
-    expect(errorSpy).toHaveBeenCalledWith('[search] SerpAPI error:', 'plain serp failure');
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] SerpAPI error'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('plain serp failure'));
   });
 
   it('returns structured errors when the search orchestration fails outside providers', async () => {
@@ -447,7 +448,7 @@ describe('search service', () => {
     await vi.advanceTimersByTimeAsync(5);
     await expect(google).resolves.toEqual([]);
 
-    expect(errorSpy).toHaveBeenCalledWith('[search] Bing error:', expect.any(DOMException));
-    expect(errorSpy).toHaveBeenCalledWith('[search] Google error:', expect.any(DOMException));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Bing error'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Google error'));
   });
 });

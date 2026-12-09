@@ -90,7 +90,7 @@ describe('task queue infrastructure', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     workerInstances.splice(0);
-    consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    consoleLogSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   });
@@ -209,11 +209,11 @@ describe('task queue infrastructure', () => {
     handlers.failed(undefined, new Error('unexpected'));
     handlers.error(new Error('worker down'));
 
-    expect(consoleLogSpy).toHaveBeenCalledWith('[Worker] Job job-1 completed:', { ok: true });
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[Worker] Job job-2 failed (non-retryable):', 'bad input');
-    expect(consoleWarnSpy).toHaveBeenCalledWith('[Worker] Job job-3 failed (will retry):', 'retry me');
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[Worker] Job undefined failed (unexpected):', expect.any(Error));
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[Worker] Worker error:', expect.any(Error));
+    expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('[Worker] Job job-1 completed'));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[Worker] Job job-2 failed (non-retryable)'));
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('[Worker] Job job-3 failed (will retry)'));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[Worker] Job undefined failed (unexpected)'));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[Worker] Worker error'));
   });
 
   it('enqueues tasks with optional job id', async () => {

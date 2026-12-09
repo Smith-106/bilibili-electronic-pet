@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 
 import { disconnectPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { resolvePlatformPollingRuntime } from '../platforms/registry.js';
 import { buildWorkerServices } from '../services/index.js';
 import { isEncryptionAvailable } from '../services/credential-crypto.js';
@@ -21,6 +22,8 @@ import { drainObservabilityBuffer, recordObservabilityEvent, ensureTraceId } fro
 import { setStageReadyResolver } from '../services/publisher.js';
 import { threeLayerFlagsAllOn } from '../routes/readiness.js';
 import { createCommentEventWorker } from './tasks/comment-event.task.js';
+
+const log = createLogger('worker');
 
 const QUEUE_NAME = 'comment-event';
 
@@ -43,21 +46,21 @@ export function parseInteger(value: string | undefined, defaultValue: number): n
 export async function main(): Promise<void> {
   // ── boot guard：凭据加密 key 缺失则拒启动（fail-closed） ──
   if (!isEncryptionAvailable()) {
-    console.error('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
+    log.error('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
     process.exit(1);
   }
 
   // ── 全局错误防护：防止未捕获异常导致进程静默崩溃 ──
   process.on('unhandledRejection', (reason) => {
-    console.error('[worker] Unhandled rejection:', reason);
+    log.error('[worker] Unhandled rejection', reason);
   });
   process.on('uncaughtException', (error) => {
-    console.error('[worker] Uncaught exception:', error);
+    log.error('[worker] Uncaught exception', error);
     // uncaughtException 后进程状态不可靠，安全退出
     process.exit(1);
   });
 
-  console.log('[worker] Starting worker process...');
+  log.info('[worker] Starting worker process...');
 
   // A 层 backoff rebuild (TASK-004, F4): fire-and-forget so a slow/unavailable DB
   // does not block boot. The in-memory backoffMap starts empty and rebuilds
@@ -72,22 +75,11 @@ export async function main(): Promise<void> {
       status: 'failed',
       metadata: { error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'worker_boot_backoff_rebuild_failed_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('worker_boot_backoff_rebuild_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'worker_backoff_rebuild_at_boot_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('worker_backoff_rebuild_at_boot_failed', error);
   });
 
   // L8/SC5: probeBilibiliAuth 周期调度 — 14 天观察期账号存活 observable。
@@ -106,22 +98,11 @@ export async function main(): Promise<void> {
         status: 'failed',
         metadata: { error: error instanceof Error ? error.message : String(error) },
       }).catch((err: unknown) => {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            message: 'worker_probe_scheduler_failed_event_record_failed',
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
+        log.warn('worker_probe_scheduler_failed_event_record_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
       });
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          message: 'probe_scheduler_failed',
-          error: error instanceof Error ? error.message : String(error),
-          timestamp: new Date().toISOString(),
-        }),
-      );
+      log.error('probe_scheduler_failed', error);
     });
   }, probeIntervalSeconds * 1000);
   probeTimer.unref();
@@ -145,7 +126,7 @@ export async function main(): Promise<void> {
 
   // Start the comment-event worker (Redis config handled internally)
   const worker = createCommentEventWorker(QUEUE_NAME, services);
-  console.log(`[worker] Comment-event worker started (queue: ${QUEUE_NAME})`);
+  log.info(`[worker] Comment-event worker started (queue: ${QUEUE_NAME})`, { queue: QUEUE_NAME });
 
   // L6/F3: functional healthcheck. Replaces the previous pgrep-based docker healthcheck
   // (which only verified the process existed, not that it was actually processing jobs).
@@ -193,9 +174,9 @@ export async function main(): Promise<void> {
     res.end(JSON.stringify(body));
   });
   healthServer.on('error', (error) => {
-    console.error('[worker] Health server error:', error);
+    log.error('[worker] Health server error', error);
   });
-  console.log(`[worker] Health server listening on :${HEALTH_PORT}/healthz`);
+  log.info(`[worker] Health server listening on :${HEALTH_PORT}/healthz`, { port: HEALTH_PORT });
   healthServer.listen(HEALTH_PORT);
 
   const closeHealthServer = async (): Promise<void> => {
@@ -217,17 +198,18 @@ export async function main(): Promise<void> {
 
     const runPoll = async (): Promise<void> => {
       if (polling) {
-        console.log('[worker] Bilibili poll already in progress, skipping');
+        log.info('[worker] Bilibili poll already in progress, skipping');
         return;
       }
       polling = true;
       try {
         const result = await pollAllVideos();
-        console.log(
+        log.info(
           `[worker] Bilibili poll completed: ${result.videos} videos, ${result.events_injected} events injected`,
+          { videos: result.videos, events_injected: result.events_injected },
         );
       } catch (error) {
-        console.error('[worker] Bilibili poll failed:', error);
+        log.error('[worker] Bilibili poll failed', error);
         void recordObservabilityEvent({
           event_type: 'worker_poll_failed',
           trace_id: ensureTraceId(),
@@ -241,8 +223,9 @@ export async function main(): Promise<void> {
 
     // Initial delay of 10s to let worker warm up
     const initialDelayMs = 10_000;
-    console.log(
+    log.info(
       `[worker] Bilibili polling scheduled every ${pollIntervalSeconds}s (initial delay: ${initialDelayMs / 1000}s)`,
+      { interval_seconds: pollIntervalSeconds },
     );
 
     initialPollTimer = setTimeout(() => {
@@ -254,7 +237,7 @@ export async function main(): Promise<void> {
       pollTimer = setInterval(runPoll, pollIntervalSeconds * 1000);
     }, initialDelayMs);
   } else {
-    console.log('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)');
+    log.info('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)');
   }
 
   let shuttingDown = false;
@@ -270,28 +253,28 @@ export async function main(): Promise<void> {
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    console.log(`[worker] Received ${signal}, shutting down gracefully...`);
+    log.info(`[worker] Received ${signal}, shutting down gracefully...`, { signal });
 
     await closeHealthServer();
 
     try {
       await worker.close();
-      console.log('[worker] Worker closed successfully');
+      log.info('[worker] Worker closed successfully');
     } catch (error) {
-      console.error('[worker] Error closing worker:', error);
+      log.error('[worker] Error closing worker', error);
     }
 
     try {
       await drainObservabilityBuffer();
     } catch (error) {
-      console.error('[worker] Error flushing observability buffer:', error);
+      log.error('[worker] Error flushing observability buffer', error);
     }
 
     try {
       await disconnectPrisma();
-      console.log('[worker] Prisma disconnected successfully');
+      log.info('[worker] Prisma disconnected successfully');
     } catch (error) {
-      console.error('[worker] Error disconnecting Prisma:', error);
+      log.error('[worker] Error disconnecting Prisma', error);
     }
 
     process.exit(0);
@@ -308,7 +291,7 @@ const isDirectRun = Boolean(process.argv[1]) && import.meta.url === pathToFileUR
 
 if (isDirectRun) {
   main().catch((error) => {
-    console.error('[worker] Fatal error:', error);
+    log.error('[worker] Fatal error', error);
     process.exit(1);
   });
 }

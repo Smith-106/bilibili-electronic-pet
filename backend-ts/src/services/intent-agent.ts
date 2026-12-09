@@ -14,6 +14,9 @@
 import { buildReplyIntentSystemPrompt, parseReplyIntent, type ReplyIntent } from '../domain/reply-intent.js';
 import { __llmClientTesting } from './llm-client.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('intent-agent');
 
 export function isLlmReviewGateEnabled(): boolean {
   return process.env.LLM_REVIEW_GATE_ENABLED === 'true';
@@ -46,16 +49,12 @@ export async function classifyReplyIntent(userComment: string): Promise<ReplyInt
       status: 'failed',
       metadata: { error_class: error instanceof Error ? error.name : typeof error },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'intent_classification_failed_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('intent_classification_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     // fail-open: LLM 失败不阻断, 规则决策生效 (意图是加严非安全门).
-    console.warn('[intent-agent] LLM intent classification failed, fail-open to rule:', error);
+    log.warn('[intent-agent] LLM intent classification failed, fail-open to rule', error);
     return null;
   }
 }

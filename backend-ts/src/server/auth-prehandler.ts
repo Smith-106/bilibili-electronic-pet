@@ -4,7 +4,10 @@ import { verifyAdminSessionToken } from './admin-auth.js';
 import type { RuntimeSettings } from './contracts.js';
 import { isProductionRuntime } from './normalizers.js';
 import { timingSafeStringCompare } from '../lib/timing-safe-compare.js';
+import { createLogger } from '../lib/logger.js';
 import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
+
+const log = createLogger('auth-prehandler');
 
 function getHeaderValue(value: string | string[] | undefined): string {
   if (Array.isArray(value)) {
@@ -26,14 +29,10 @@ function recordAuthUnconfigured(gate: 'admin_auth' | 'comment_ingress_auth'): vo
     status: 'failed',
     metadata: { gate, runtime: 'production' },
   }).catch((error: unknown) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'auth_unconfigured_event_record_failed',
-        gate,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('auth_unconfigured_event_record_failed', {
+      gate,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
 }
 

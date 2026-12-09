@@ -25,6 +25,9 @@
 
 import type { CoreTraits } from './three-layer-persona.js';
 import { __llmClientTesting } from './llm-client.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('consistency-metrics');
 
 // ============================================================
 // 公共类型
@@ -140,7 +143,7 @@ export function promptToLineConsistency(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[consistency-metrics] promptToLineConsistency error: ${msg}`);
+    log.warn(`[consistency-metrics] promptToLineConsistency error: ${msg}`);
     return {
       name: 'prompt-to-line',
       score: 0,
@@ -224,7 +227,7 @@ export function lineToLineConsistency(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[consistency-metrics] lineToLineConsistency error: ${msg}`);
+    log.warn(`[consistency-metrics] lineToLineConsistency error: ${msg}`);
     return {
       name: 'line-to-line',
       score: 0,
@@ -277,7 +280,7 @@ export function qaConsistency(qaPairs: QaPair[]): ConsistencyMetric {
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[consistency-metrics] qaConsistency error: ${msg}`);
+    log.warn(`[consistency-metrics] qaConsistency error: ${msg}`);
     return {
       name: 'q&a',
       score: 0,
@@ -398,7 +401,7 @@ export async function llmJudgeConsistency(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[consistency-metrics] llmJudgeConsistency error: ${msg}`);
+    log.warn(`[consistency-metrics] llmJudgeConsistency error: ${msg}`);
     return { name, score: 0, details: `error: ${msg}` };
   }
 }

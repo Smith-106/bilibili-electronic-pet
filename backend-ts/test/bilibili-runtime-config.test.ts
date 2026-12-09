@@ -205,7 +205,7 @@ describe('loadBilibiliRuntimeConfig', () => {
       buvid: 'env-buvid',
     });
     expect(warnSpy).toHaveBeenCalledWith(
-      '[bilibili] Active credential 9 is incomplete; falling back to environment variables',
+      expect.stringContaining('[bilibili] Active credential 9 is incomplete; falling back to environment variables'),
     );
     warnSpy.mockRestore();
   });

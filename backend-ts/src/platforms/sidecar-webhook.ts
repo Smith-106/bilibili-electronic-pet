@@ -1,7 +1,10 @@
 import type { PlatformName, PublishExecutionResult } from '../server/contracts.js';
 import type { PublishTargetKind, PublishTargetRoute } from '../domain/publish/types.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { recordObservabilityEvent } from '../services/observability.js';
+
+const log = createLogger('sidecar-webhook');
 
 const SAFE_SIDECAR_ERROR_REASONS = new Set([
   'auth',
@@ -146,16 +149,12 @@ export async function publishViaSidecarWebhook(input: {
     // — reason 经 gateway-publish normalizePublishFailureReason 归一化后写入 PublishLog.failure_reason
     // 与 HTTP body reason, 会泄露内部网络/上游细节给客户端. 收敛为固定 enum.
     const errorClass = error instanceof Error ? error.name : typeof error;
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'sidecar_webhook_failed',
-        platform: input.platform,
-        comment_id: input.commentId,
-        trace_id: input.traceId,
-        error_class: errorClass,
-      }),
-    );
+    log.warn('sidecar_webhook_failed', {
+      platform: input.platform,
+      comment_id: input.commentId,
+      trace_id: input.traceId,
+      error_class: errorClass,
+    });
     void recordObservabilityEvent({
       event_type: 'sidecar_webhook_failed',
       trace_id: input.traceId,

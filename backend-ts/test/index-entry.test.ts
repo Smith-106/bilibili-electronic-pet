@@ -97,7 +97,7 @@ describe('backend entrypoint', () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(errorMock).toHaveBeenCalledWith('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
+      expect(errorMock).toHaveBeenCalledWith(expect.stringContaining('[boot] CREDENTIAL_ENCRYPTION_KEY not configured'));
       expect(exitMock).toHaveBeenCalledWith(1);
       expect(createServerMock).not.toHaveBeenCalled();
     } finally {
@@ -121,7 +121,7 @@ describe('backend entrypoint', () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(errorMock).toHaveBeenCalledWith(expect.any(Error));
+      expect(errorMock).toHaveBeenCalledWith(expect.stringContaining('listen_failed'));
       expect(exitMock).toHaveBeenCalledWith(1);
     } finally {
       process.exit = previousExit;
@@ -135,7 +135,8 @@ describe('backend entrypoint', () => {
     await import('../src/index.js');
 
     process.emit('unhandledRejection', new Error('test rejection'));
-    expect(errorSpy).toHaveBeenCalledWith('[server] Unhandled rejection:', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[server] Unhandled rejection'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('test rejection'));
 
     errorSpy.mockRestore();
   });
@@ -149,7 +150,8 @@ describe('backend entrypoint', () => {
     await import('../src/index.js');
 
     process.emit('uncaughtException', new Error('fatal crash'));
-    expect(errorSpy).toHaveBeenCalledWith('[server] Uncaught exception:', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[server] Uncaught exception'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('fatal crash'));
     expect(exitMock).toHaveBeenCalledWith(1);
 
     process.exit = originalExit;
@@ -157,7 +159,7 @@ describe('backend entrypoint', () => {
   });
 
   it('disconnects Prisma on SIGTERM and exits', async () => {
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const exitMock = vi.fn();
     const originalExit = process.exit;
     process.exit = exitMock as unknown as typeof process.exit;
@@ -170,16 +172,16 @@ describe('backend entrypoint', () => {
 
     expect(closeCommentEventQueueMock).toHaveBeenCalled();
     expect(disconnectPrismaMock).toHaveBeenCalled();
-    expect(logSpy).toHaveBeenCalledWith('[server] Received SIGTERM, shutting down gracefully...');
-    expect(logSpy).toHaveBeenCalledWith('[server] Prisma disconnected successfully');
+    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('[server] Received SIGTERM, shutting down gracefully...'));
+    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('[server] Prisma disconnected successfully'));
     expect(exitMock).toHaveBeenCalledWith(0);
 
     process.exit = originalExit;
-    logSpy.mockRestore();
+    infoSpy.mockRestore();
   });
 
   it('disconnects Prisma on SIGINT and exits', async () => {
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const exitMock = vi.fn();
     const originalExit = process.exit;
     process.exit = exitMock as unknown as typeof process.exit;
@@ -194,7 +196,7 @@ describe('backend entrypoint', () => {
     expect(exitMock).toHaveBeenCalledWith(0);
 
     process.exit = originalExit;
-    logSpy.mockRestore();
+    infoSpy.mockRestore();
   });
 
   it('handles Prisma disconnection errors gracefully during shutdown', async () => {
@@ -209,7 +211,8 @@ describe('backend entrypoint', () => {
     process.emit('SIGTERM');
     await new Promise((resolve) => setImmediate(resolve));
 
-    expect(errorSpy).toHaveBeenCalledWith('[server] Error disconnecting Prisma:', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[server] Error disconnecting Prisma'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('disconnect failed'));
     expect(exitMock).toHaveBeenCalledWith(0);
 
     process.exit = originalExit;

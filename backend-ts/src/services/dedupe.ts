@@ -6,6 +6,9 @@
 import type { IsRecentDuplicateService, RememberReplyPhraseService } from './interfaces.js';
 import { getUserState, updateUserState } from './db-queries.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('dedupe');
 
 /**
  * Check if phrase is recent duplicate
@@ -50,16 +53,12 @@ export const isRecentDuplicate: IsRecentDuplicateService = async (userId, replyT
       status: 'failed',
       metadata: { user_id: userId, error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'dedupe_check_failed_event_record_failed',
-          user_id: userId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('dedupe_check_failed_event_record_failed', {
+        user_id: userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.error('Error checking recent duplicate:', error);
+    log.error('Error checking recent duplicate', error);
     return false;
   }
 };
@@ -99,16 +98,12 @@ export const rememberReplyPhrase: RememberReplyPhraseService = async (userId, re
       status: 'failed',
       metadata: { user_id: userId, error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'dedupe_phrase_remember_failed_event_record_failed',
-          user_id: userId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('dedupe_phrase_remember_failed_event_record_failed', {
+        user_id: userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.error('Error remembering reply phrase:', error);
+    log.error('Error remembering reply phrase', error);
   }
 };
 

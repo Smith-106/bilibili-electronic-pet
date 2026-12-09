@@ -10,6 +10,9 @@ import type {
 import { isAdminRequestAuthenticated } from '../server/auth-prehandler.js';
 import { isCompliancePassive } from '../services/compliance-mode.js';
 import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('readiness');
 
 type DeliveryCapabilityMatrix = {
   blockers: string[];
@@ -432,13 +435,9 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
     // signal). Emitted once per readiness probe so the mode switch stays observable in the
     // observability stream for online eval / audit. Status 'passive' | 'off'.
     void recordComplianceModeCheck(compliancePassive).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'compliance_mode_check_record_failed',
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('compliance_mode_check_record_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
 
     const productReady = foundationReady && deliveryReady && productBlockers.length === 0;

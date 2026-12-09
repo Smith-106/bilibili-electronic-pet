@@ -1,7 +1,10 @@
 import { getPrisma } from '../../lib/prisma.js';
 import { parseEnvInt } from '../../lib/env-parse.js';
+import { createLogger } from '../../lib/logger.js';
 import { ensureTraceId, getObservabilityDropCount, recordObservabilityEvent } from '../../services/observability.js';
 import { getGroupCount } from '../normalizers.js';
+
+const log = createLogger('observability-gates');
 
 export async function defaultGetObservabilitySummary(input: { windowMinutes: number }): Promise<{
   ok: boolean;
@@ -84,15 +87,10 @@ export async function defaultIsBackoffActiveRateExceeded(): Promise<boolean> {
     // can pass while these observability/publishLog queries fail (schema drift, row lock,
     // query timeout) — treating that as "no antirisk pressure" (green) masks real -352/-429
     // pressure. Mirror defaultIsBehaviorAnomalyCountZero: a query-level failure MUST flip red.
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'backoff_active_rate_derivation_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
-    // observability fix: readiness-gate DB 查询失败翻红 (fail-closed true) 但仅 console.warn 镜像,
+    log.warn('backoff_active_rate_derivation_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    // observability fix: readiness-gate DB 查询失败翻红 (fail-closed true) 但仅 log.warn 镜像,
     // 无 ObservabilityEvent — 运营无法从统一 observability 流追踪门控翻红原因. 补 fire-and-forget
     // event (readiness-red-without-event 反模式, H9 pattern). 非阻塞, 不影响 fail-closed 返回值.
     void recordObservabilityEvent({
@@ -104,14 +102,10 @@ export async function defaultIsBackoffActiveRateExceeded(): Promise<boolean> {
         error: error instanceof Error ? error.message : String(error),
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'readiness_gate_error_event_record_failed',
-          gate: 'backoff_active_rate',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('readiness_gate_error_event_record_failed', {
+        gate: 'backoff_active_rate',
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return true;
   }
@@ -137,14 +131,9 @@ export async function defaultIsPassiveResponseViolationExceeded(): Promise<boole
     return rejectedCount >= PASSIVE_RESPONSE_VIOLATION_THRESHOLD;
   } catch (error) {
     // BUG-003: fail-closed on DB query error (mirrors backoff_active_rate + behavior_anomaly).
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'passive_response_violation_derivation_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.warn('passive_response_violation_derivation_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
     void recordObservabilityEvent({
       event_type: 'readiness_gate_error',
       trace_id: ensureTraceId(),
@@ -154,14 +143,10 @@ export async function defaultIsPassiveResponseViolationExceeded(): Promise<boole
         error: error instanceof Error ? error.message : String(error),
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'readiness_gate_error_event_record_failed',
-          gate: 'passive_response_violation',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('readiness_gate_error_event_record_failed', {
+        gate: 'passive_response_violation',
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return true;
   }
@@ -196,14 +181,9 @@ export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
     });
     return count === 0;
   } catch (error) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'behavior_anomaly_count_query_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.warn('behavior_anomaly_count_query_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
     // observability fix: SC4 硬门 (real_publish barrier) DB 查询失败翻红 (fail-closed false) 但无
     // ObservabilityEvent — 最严重遗漏: DB blip 翻红阻止 real_publish 但运营无法从 observability 流
     // 追踪原因. 补 fire-and-forget event (readiness-red-without-event 反模式, H9 pattern).
@@ -216,14 +196,10 @@ export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
         error: error instanceof Error ? error.message : String(error),
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'readiness_gate_error_event_record_failed',
-          gate: 'behavior_anomaly_count',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('readiness_gate_error_event_record_failed', {
+        gate: 'behavior_anomaly_count',
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return false;
   }
@@ -256,14 +232,9 @@ export async function defaultIsReplyVisibilityHealthy(): Promise<boolean> {
     });
     return count === 0;
   } catch (error) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'reply_visibility_count_query_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.warn('reply_visibility_count_query_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
     // observability fix: reply_visibility gate DB 查询失败翻红 (fail-closed false) 但无 ObservabilityEvent
     // (readiness-red-without-event 反模式, H9 pattern). 注意: 此处 message 名与 publisher.ts 已修的
     // 'reply_visibility_check' record_failed 不同 — 此处是 isReplyVisibilityHealthy 门控 DB 查询 catch
@@ -277,14 +248,10 @@ export async function defaultIsReplyVisibilityHealthy(): Promise<boolean> {
         error: error instanceof Error ? error.message : String(error),
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'readiness_gate_error_event_record_failed',
-          gate: 'reply_visibility_count',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('readiness_gate_error_event_record_failed', {
+        gate: 'reply_visibility_count',
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return false;
   }

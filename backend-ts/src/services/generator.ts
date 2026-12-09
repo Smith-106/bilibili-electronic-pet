@@ -9,7 +9,10 @@
 import type { GenerateReplyService } from './interfaces.js';
 import { generateWithLLM } from './llm-client.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { createLogger } from '../lib/logger.js';
 import { classifyReplyIntent, shouldSkipByRuleAndIntent } from './intent-agent.js';
+
+const log = createLogger('generator');
 import {
   parseThreeLayerPersona,
   renderThreeLayerPersonaSegment,
@@ -260,7 +263,7 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
       };
     }
   } catch (error) {
-    console.warn('[generator] LLM failed, using Doro mock fallback:', error);
+    log.warn('[generator] LLM failed, using Doro mock fallback', error);
     // OBS: LLM 生成降级到 mock 模板回复, 原仅 console.warn 不可追踪. 补 fire-and-forget
     // event 使 mock fallback 频率/原因可从统一观测流统计 (不 await 不阻塞回复).
     void recordObservabilityEvent({
@@ -274,13 +277,9 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
         error_class: error instanceof Error ? error.name : typeof error,
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'llm_mock_fallback_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('llm_mock_fallback_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
   }
 

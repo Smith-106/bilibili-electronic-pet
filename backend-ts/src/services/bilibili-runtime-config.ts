@@ -2,8 +2,11 @@ import type { PrismaClient } from '@prisma/client';
 
 import { getPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { decrypt } from './credential-crypto.js';
 import { ensureTraceId, recordObservabilityEvent } from './observability.js';
+
+const log = createLogger('bilibili-runtime-config');
 
 export interface BilibiliRuntimeConfig {
   sessdata: string;
@@ -147,7 +150,7 @@ export async function loadBilibiliRuntimeConfig(
   } catch (error) {
     // DB query failure (table missing, connection error): fall back to env so a transient DB
     // issue does not hard-block publishing. Signals will re-trigger readiness flags red.
-    console.warn(
+    log.warn(
       `[bilibili] Failed to load active credential from database; falling back to environment variables: ${getErrorMessage(error)}`,
     );
     return buildEnvironmentConfig();
@@ -161,7 +164,7 @@ export async function loadBilibiliRuntimeConfig(
       }
       // Decrypt succeeded but the credential is incomplete (missing required fields) — env
       // fallback is safe here (no decrypt failure is being masked).
-      console.warn(
+      log.warn(
         `[bilibili] Active credential ${credential.id} is incomplete; falling back to environment variables`,
       );
     } catch (error) {
@@ -169,7 +172,7 @@ export async function loadBilibiliRuntimeConfig(
       // env — that would mask the credential-store failure and publish with the wrong
       // persona. Return null so postReply throws NotConfiguredError and the operator sees
       // the real root cause (credential_decrypt_failed) instead of a silent env swap.
-      console.error(
+      log.error(
         `[bilibili] Active credential ${credential.id} could not be decrypted; refusing to fall back to environment variables: ${getErrorMessage(error)}`,
       );
       void recordObservabilityEvent({
@@ -211,7 +214,7 @@ export async function getActivePersonaName(prisma: BilibiliCredentialReader = ge
     });
     return credential?.name ?? null;
   } catch (error) {
-    console.warn(
+    log.warn(
       `[bilibili] getActivePersonaName failed; persona_id will be null for antirisk attribution: ${getErrorMessage(error)}`,
     );
     void recordObservabilityEvent({

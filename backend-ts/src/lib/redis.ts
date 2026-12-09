@@ -2,6 +2,9 @@ import { Redis } from 'ioredis';
 
 import type { ConnectionStatus } from '../server/contracts.js';
 import { buildRedisConnectionConfig } from '../workers/config.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('redis');
 
 /**
  * One-shot Redis connectivity probe for readiness checks (H4 fix).
@@ -23,7 +26,7 @@ export async function checkRedisConnection(): Promise<ConnectionStatus> {
   } catch (error) {
     // SEC-003: 同 checkDatabaseConnection — raw error.message 经 readiness blocker 进 HTTP body (CWE-209).
     // 服务端 console 保留原始诊断, 返回安全固定 enum. finally disconnect 释放临时连接.
-    console.error('[checkRedisConnection] Redis probe failed:', error instanceof Error ? error.message : String(error));
+    log.error('[checkRedisConnection] Redis probe failed', error);
     return { connected: false, error: 'unavailable' };
   } finally {
     redis.disconnect();

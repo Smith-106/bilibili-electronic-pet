@@ -1,7 +1,10 @@
 import { getPlatformControlState, setPlatformControlState } from '../../platforms/control-state.js';
 import { listPlatformAdapters, resolvePlatformAdapter } from '../../platforms/registry.js';
 import { ensureTraceId, recordObservabilityEvent } from '../../services/observability.js';
+import { createLogger } from '../../lib/logger.js';
 import type { PlatformName, PlatformConnectionSnapshot, RuntimeSettings } from '../contracts.js';
+
+const log = createLogger('platform-connections');
 import { hasText } from '../normalizers.js';
 import { defaultIsPlatformEnabled } from '../runtime-platform.js';
 
@@ -112,14 +115,10 @@ export function defaultUpdatePlatformConnectionControl(
     status: input.enabled ? 'enabled' : 'disabled',
     metadata: { platform: input.platform, enabled: input.enabled },
   }).catch((error: unknown) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'platform_connection_control_changed_event_record_failed',
-        platform: input.platform,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('platform_connection_control_changed_event_record_failed', {
+      platform: input.platform,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
   const item = defaultListPlatformConnections(settings).items.find(
     (entry) => entry.platform === input.platform,

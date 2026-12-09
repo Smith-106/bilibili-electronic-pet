@@ -2,7 +2,10 @@ import type { FastifyInstance } from 'fastify';
 import { createServer } from './main.js';
 import { disconnectPrisma } from './lib/prisma.js';
 import { parseEnvInt } from './lib/env-parse.js';
+import { createLogger } from './lib/logger.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
+
+const log = createLogger('server');
 import { rebuildBackoffFromDb } from './services/backoff-decision.js';
 import { drainObservabilityBuffer } from './services/observability.js';
 import { probeBilibiliAuthScheduler } from './services/probe-scheduler.js';
@@ -10,10 +13,10 @@ import { closeCommentEventQueue } from './server/comment-ingest.js';
 
 // ── 全局错误防护：防止未捕获异常导致进程静默崩溃 ──
 process.on('unhandledRejection', (reason) => {
-  console.error('[server] Unhandled rejection:', reason);
+  log.error('[server] Unhandled rejection', reason);
 });
 process.on('uncaughtException', (error) => {
-  console.error('[server] Uncaught exception:', error);
+  log.error('[server] Uncaught exception', error);
   process.exit(1);
 });
 
@@ -25,7 +28,7 @@ let probeTimer: ReturnType<typeof setInterval> | null = null;
 async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[server] Received ${signal}, shutting down gracefully...`);
+  log.info(`[server] Received ${signal}, shutting down gracefully...`, { signal });
   if (probeTimer) {
     clearInterval(probeTimer);
     probeTimer = null;
@@ -34,24 +37,24 @@ async function gracefulShutdown(signal: string): Promise<void> {
     try {
       await activeApp.close();
     } catch (error) {
-      console.error('[server] Error closing Fastify server:', error);
+      log.error('[server] Error closing Fastify server', error);
     }
   }
   try {
     await closeCommentEventQueue();
   } catch (error) {
-    console.error('[server] Error closing comment event queue:', error);
+    log.error('[server] Error closing comment event queue', error);
   }
   try {
     await drainObservabilityBuffer();
   } catch (error) {
-    console.error('[server] Error flushing observability buffer:', error);
+    log.error('[server] Error flushing observability buffer', error);
   }
   try {
     await disconnectPrisma();
-    console.log('[server] Prisma disconnected successfully');
+    log.info('[server] Prisma disconnected successfully');
   } catch (error) {
-    console.error('[server] Error disconnecting Prisma:', error);
+    log.error('[server] Error disconnecting Prisma', error);
   }
   process.exit(0);
 }
@@ -60,7 +63,7 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 async function start(): Promise<void> {
   if (!isEncryptionAvailable()) {
-    console.error('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
+    log.error('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
     process.exit(1);
   }
 
@@ -74,14 +77,7 @@ async function start(): Promise<void> {
   // asynchronously; a brief window of no-backoff is acceptable because antirisk
   // signals will re-trigger applyBackoff at runtime (L1 risk mitigation).
   void rebuildBackoffFromDb().catch((error) => {
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'backoff_rebuild_at_boot_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('backoff_rebuild_at_boot_failed', error);
   });
 
   // BUG-001 (readiness contract): the API server process serves /readiness, but
@@ -95,14 +91,7 @@ async function start(): Promise<void> {
   const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
   probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          message: 'probe_scheduler_failed',
-          error: error instanceof Error ? error.message : String(error),
-          timestamp: new Date().toISOString(),
-        }),
-      );
+      log.error('probe_scheduler_failed', error);
     });
   }, probeIntervalSeconds * 1000);
   probeTimer.unref();
@@ -113,20 +102,13 @@ async function start(): Promise<void> {
   // already logged out. Fire one probe now (fire-and-forget, does not block app.listen) so the
   // module state reflects real account state on the first /readiness hit.
   void probeBilibiliAuthScheduler().catch((error) => {
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'probe_scheduler_initial_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('probe_scheduler_initial_failed', error);
   });
 
   await app.listen({ port, host });
 }
 
 start().catch((error) => {
-  console.error(error);
+  log.error('[server] Fatal boot error', error);
   process.exit(1);
 });

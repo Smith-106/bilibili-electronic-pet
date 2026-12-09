@@ -4,6 +4,9 @@ import { upsertCompanionFeedItem } from '../app/memory/companion-feed.js';
 import { buildCommentReplyPublishIntent } from '../domain/publish/comment-reply-intent.js';
 import { recordObservabilityEvent } from '../services/observability.js';
 import { publishIntentWithResult } from '../services/publisher.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('comment-job-actions');
 
 type AuditLogInput = {
   action: string;
@@ -234,7 +237,7 @@ async function approveJob(deps: CommentJobActionDeps, input: ApproveJobInput): P
         error_class: error instanceof Error ? error.constructor.name : 'unknown',
         user_id: comment.user_id ?? null,
       },
-    }).catch((err) => console.warn('[recordObservabilityEvent] failed:', err));
+    }).catch((err) => log.warn('[recordObservabilityEvent] failed', err));
   }
 
   await deps.writeAuditLog(prisma, {
@@ -268,7 +271,7 @@ async function approveJob(deps: CommentJobActionDeps, input: ApproveJobInput): P
       metadata: {
         error_class: error instanceof Error ? error.constructor.name : 'unknown',
       },
-    }).catch((err) => console.warn('[recordObservabilityEvent] failed:', err));
+    }).catch((err) => log.warn('[recordObservabilityEvent] failed', err));
   }
 
   return {
@@ -297,7 +300,7 @@ async function approveJobsBatch(deps: CommentJobActionDeps, input: { jobIds: num
       const hasDetail =
         typeof err === 'object' && err !== null && 'detail' in err && typeof (err as { detail?: unknown }).detail === 'string' && Boolean((err as { detail: string }).detail);
       if (!hasDetail) {
-        console.error('[approveJobsBatch] unexpected error for job', jobId, err);
+        log.error('[approveJobsBatch] unexpected error for job', { job_id: jobId, error: err instanceof Error ? err.message : String(err) });
       }
       const detail = hasDetail ? (err as { detail: string }).detail : 'approve_failed';
       results.push({ job_id: jobId, ok: false, error: detail });

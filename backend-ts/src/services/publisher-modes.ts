@@ -5,6 +5,7 @@
 
 import type { PublishReason } from '../domain/publish/types.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { postReply, verifyReplyVisible } from './bilibili-client.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
@@ -18,6 +19,8 @@ import {
   resolveActivePersonaId,
   type PublishLogContext,
 } from './publisher-store.js';
+
+const log = createLogger('publisher-modes');
 
 type PublishTuple = [boolean, PublishReason, Date | null, Record<string, unknown> | null];
 
@@ -42,7 +45,9 @@ export async function publishManualQueue(
     failure_reason: null,
   });
 
-  console.log(`[publisher] Queued for manual review: comment ${context.commentId}`);
+  log.info(`[publisher] Queued for manual review: comment ${context.commentId}`, {
+    comment_id: context.commentId,
+  });
   return [true, 'manual_queued', now, null];
 }
 
@@ -94,7 +99,9 @@ export async function publishSimulated(
     failure_reason: null,
   });
 
-  console.log(`[publisher] Simulated publish: comment ${context.commentId}`);
+  log.info(`[publisher] Simulated publish: comment ${context.commentId}`, {
+    comment_id: context.commentId,
+  });
   return [true, 'simulated', now, null];
 }
 
@@ -151,7 +158,7 @@ export async function publishWebhook(
       // 但 `webhook_http_${status}` 非 enum, queue 路径会原样持久化到 risk_flags 破坏 enum 一致性。
       // 5xx → '5xx' (STANDARD enum, 可重试 channel failure), 4xx → 'publish_failed' (client 配置错)。
       // status 保留进 metadata 供 operator 诊断, 不进 reason enum。
-      console.error(`[publisher] webhook HTTP ${response.status}`);
+      log.error(`[publisher] webhook HTTP ${response.status}`, { status: response.status });
       return [false, response.status >= 500 ? '5xx' : 'publish_failed', now, { webhook_http_status: response.status }];
     }
 
@@ -161,7 +168,7 @@ export async function publishWebhook(
     // F1 (review-odyssey 003, fix-completeness): webhook catch 走与 publishReal/publishIntentWithResult
     // catch 同一的 normalizeFailureReason 收敛为 enum, raw error.message (可含 webhook 主机名/URL 片段)
     // 仅留 console.error (operator-only), 不进 event_metadata/risk_flags durable 列 (spec S-20260711-9n3j)。
-    console.error('[publisher] webhook publish failed:', error);
+    log.error('[publisher] webhook publish failed', error);
     return [false, normalizeFailureReason(error), now, null];
   }
 }
@@ -363,15 +370,11 @@ export async function publishReal(
   }).catch((error: unknown) => {
     // Fire-and-forget failure must not break the publish tuple (mirrors recordObservabilityEvent
     // containment in observability.ts). Log only.
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'reply_visibility_check_record_failed',
-        trace_id: traceId ?? context.canonicalCommentId,
-        comment_id: context.commentId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('reply_visibility_check_record_failed', {
+      trace_id: traceId ?? context.canonicalCommentId,
+      comment_id: context.commentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
 
   if (visibilityStatus === 'probe_failed') {

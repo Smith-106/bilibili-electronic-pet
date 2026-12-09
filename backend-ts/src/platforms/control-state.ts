@@ -4,6 +4,9 @@ import { fileURLToPath } from 'node:url';
 
 import type { PlatformName } from '../server/platform-contracts.js';
 import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('platform-control-state');
 
 type PlatformControlState = {
   enabled: boolean;
@@ -49,14 +52,10 @@ function loadPersistedOverrides(): void {
       });
     }
   } catch (error) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'platform_control_state_load_failed',
-        file_path: filePath,
-        error_class: error instanceof Error ? error.name : typeof error,
-      }),
-    );
+    log.warn('platform_control_state_load_failed', {
+      file_path: filePath,
+      error_class: error instanceof Error ? error.name : typeof error,
+    });
     void recordObservabilityEvent({
       event_type: 'platform_control_state_load_failed',
       trace_id: ensureTraceId(),

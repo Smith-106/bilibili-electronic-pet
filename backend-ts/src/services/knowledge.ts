@@ -6,6 +6,9 @@
 import type { SearchKnowledgeService, BuildKnowledgeContextService } from './interfaces.js';
 import { searchKnowledge as dbSearchKnowledge } from './db-queries.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('knowledge');
 
 /**
  * Search knowledge base
@@ -24,15 +27,11 @@ export const searchKnowledge: SearchKnowledgeService = async (query) => {
       status: 'failed',
       metadata: { query, error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'knowledge_search_failed_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('knowledge_search_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.error('Error searching knowledge:', error);
+    log.error('Error searching knowledge', error);
     return [];
   }
 };

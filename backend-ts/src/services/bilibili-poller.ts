@@ -10,7 +10,10 @@ import { Prisma } from '@prisma/client';
 
 import { getPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { loadBilibiliRuntimeConfig, type BilibiliRuntimeConfig } from './bilibili-runtime-config.js';
+
+const log = createLogger('bilibili-poller');
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 
 const MAX_RETRY_ATTEMPTS = 3;
@@ -158,7 +161,7 @@ async function fetchCommentsWithRetry(
       return await fetchCommentsPage(aid, page, config);
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
-      console.warn(
+      log.warn(
         `[bilibili-poller] Retry ${attempt + 1}/${MAX_RETRY_ATTEMPTS} for aid=${aid} page=${page}: ${lastError.message}`,
       );
       // Non-retryable client errors (4xx except 429 rate-limit) fail fast
@@ -185,17 +188,13 @@ async function fetchCommentsWithRetry(
       error: lastError?.message ?? 'unknown',
     },
   }).catch((error: unknown) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'poll_retry_exhausted_event_record_failed',
-        aid,
-        page,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    log.warn('poll_retry_exhausted_event_record_failed', {
+      aid,
+      page,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
-  console.error(`[bilibili-poller] Retry exhausted for aid=${aid} page=${page}: ${lastError?.message}`);
+  log.error(`[bilibili-poller] Retry exhausted for aid=${aid} page=${page}: ${lastError?.message}`);
   return null;
 }
 
@@ -352,7 +351,7 @@ async function pollVideoComments(
       }
     }
     const skipped = allComments.length - injected;
-    console.info(
+    log.info(
       `[bilibili-poller] bvid=${video.bvid} total=${allComments.length} injected=${injected} duplicates_skipped=${skipped}`,
     );
 
@@ -425,21 +424,17 @@ export async function pollAllVideos(): Promise<PollResult> {
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         const errorClass = error instanceof Error ? error.name : typeof error;
-        console.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
+        log.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
         void recordObservabilityEvent({
           event_type: 'poll_video_failed',
           trace_id: ensureTraceId(),
           status: 'failed',
           metadata: { bvid: video.bvid, error_class: errorClass },
         }).catch((err: unknown) => {
-          console.warn(
-            JSON.stringify({
-              level: 'warn',
-              message: 'poll_video_failed_event_record_failed',
-              bvid: video.bvid,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
+          log.warn('poll_video_failed_event_record_failed', {
+            bvid: video.bvid,
+            error: err instanceof Error ? err.message : String(err),
+          });
         });
         details.push({ bvid: video.bvid, comments: 0, status: 'error', error: 'poll_failed' });
       }
@@ -502,7 +497,7 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     const errorClass = error instanceof Error ? error.name : typeof error;
-    console.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
+    log.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
     // syntax P1 sibling: pollSingleVideo 失败原仅 console + 进返回值, 非 observability 流
     // (与已修 :134 retry-exhausted + :355 pollAllVideos 循环 catch 同族). 补 fire-and-forget event.
     void recordObservabilityEvent({
@@ -511,14 +506,10 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
       status: 'failed',
       metadata: { bvid: video.bvid, scope: 'poll_single', error_class: errorClass },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'poll_video_failed_event_record_failed',
-          bvid: video.bvid,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('poll_video_failed_event_record_failed', {
+        bvid: video.bvid,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return {
       status: 'error',

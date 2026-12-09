@@ -559,6 +559,6 @@ describe('decider and search coverage gaps', () => {
     const result = await searchWeb('alpha beta gamma');
 
     expect(result).toEqual({ items: [] });
-    expect(errorSpy).toHaveBeenCalledWith('[search] SerpAPI error:', expect.any(DOMException));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] SerpAPI error'));
   });
 });

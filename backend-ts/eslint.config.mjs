@@ -89,6 +89,14 @@ export default tseslint.config(
     },
   },
   {
+    // ISS-008: 禁止在 src/**/*.ts 直接调用 console.*，统一通过 src/lib/logger.ts 输出脱敏结构化日志。
+    files: ['src/**/*.ts'],
+    ignores: ['src/lib/logger.ts'],
+    rules: {
+      'no-console': 'error',
+    },
+  },
+  {
     files: ['test/**/*.{js,ts}'],
     languageOptions: {
       globals: {

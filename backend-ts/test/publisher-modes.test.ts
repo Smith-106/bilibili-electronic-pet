@@ -736,10 +736,8 @@ describe('publisher mode coverage', () => {
     const result = await publishIntentWithResult(buildIntent());
 
     expect(result.slice(0, 2)).toEqual([false, 'publish_failed']);
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[publisher] Failed to record publish log:',
-      expect.objectContaining({ message: 'record failed' }),
-    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[publisher] Failed to record publish log'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('record failed'));
   });
 
   it('opens the circuit breaker after a failed publish when enabled', async () => {
@@ -831,7 +829,7 @@ describe('publisher mode coverage', () => {
     expect(thirdFailure.slice(0, 2)).toEqual([false, 'webhook_not_configured']);
     expect(openCircuit.slice(0, 2)).toEqual([false, 'circuit_breaker_open']);
     expect(warnSpy).toHaveBeenCalledWith(
-      '[publisher] Circuit breaker OPEN for platform=bilibili for 30s after 3 failures',
+      expect.stringContaining('[publisher] Circuit breaker OPEN for platform=bilibili for 30s after 3 failures'),
     );
   });
 

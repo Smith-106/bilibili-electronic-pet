@@ -105,7 +105,7 @@ describe('worker main runtime', () => {
     });
     resolvePlatformPollingRuntimeMock.mockReturnValue({ enabled: false, intervalSeconds: 60 });
     pollAllVideosMock.mockResolvedValue({ videos: 2, events_injected: 3 });
-    consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    consoleLogSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     processOnSpy = vi.spyOn(process, 'on').mockImplementation((event, listener) => {
       callbacks[event] = listener as EventCallback;
@@ -156,14 +156,16 @@ describe('worker main runtime', () => {
     });
     expect(createCommentEventWorkerMock).toHaveBeenCalledWith('comment-event', { services: true });
     expect(resolvePlatformPollingRuntimeMock).toHaveBeenCalledWith('bilibili', process.env);
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)');
+    expect(consoleLogSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)'),
+    );
     expect(processOnSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
     expect(processOnSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function));
 
     await expect(callbacks.SIGTERM?.()).rejects.toThrow('process.exit:0');
     expect(workerCloseMock).toHaveBeenCalledOnce();
     expect(disconnectPrismaMock).toHaveBeenCalledOnce();
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Prisma disconnected successfully');
+    expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Prisma disconnected successfully'));
     await expect(callbacks.SIGTERM?.()).resolves.toBeUndefined();
     expect(workerCloseMock).toHaveBeenCalledOnce();
     expect(disconnectPrismaMock).toHaveBeenCalledOnce();
@@ -175,7 +177,7 @@ describe('worker main runtime', () => {
 
     await expect(callbacks.SIGINT?.()).rejects.toThrow('process.exit:0');
 
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Error closing worker:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Error closing worker'));
     expect(disconnectPrismaMock).toHaveBeenCalledOnce();
     expect(processExitSpy).toHaveBeenCalledWith(0);
   });
@@ -198,19 +200,25 @@ describe('worker main runtime', () => {
       killSwitch: false,
       roleProfileDefault: 'doro',
     });
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Bilibili polling scheduled every 5s (initial delay: 10s)');
+    expect(consoleLogSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[worker] Bilibili polling scheduled every 5s (initial delay: 10s)'),
+    );
 
     await vi.advanceTimersByTimeAsync(10_000);
     expect(pollAllVideosMock).toHaveBeenCalledOnce();
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(pollAllVideosMock).toHaveBeenCalledOnce();
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Bilibili poll already in progress, skipping');
+    expect(consoleLogSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[worker] Bilibili poll already in progress, skipping'),
+    );
 
     resolvePoll({ videos: 4, events_injected: 7 });
     await vi.runOnlyPendingTimersAsync();
     await Promise.resolve();
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Bilibili poll completed: 4 videos, 7 events injected');
+    expect(consoleLogSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[worker] Bilibili poll completed: 4 videos, 7 events injected'),
+    );
 
     await expect(callbacks.SIGINT?.()).rejects.toThrow('process.exit:0');
     expect(workerCloseMock).toHaveBeenCalledOnce();
@@ -228,9 +236,9 @@ describe('worker main runtime', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     await Promise.resolve();
 
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Bilibili poll failed:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Bilibili poll failed'));
     await expect(callbacks.SIGTERM?.()).rejects.toThrow('process.exit:0');
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Error closing worker:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Error closing worker'));
     expect(disconnectPrismaMock).toHaveBeenCalledOnce();
   });
 
@@ -247,13 +255,13 @@ describe('worker main runtime', () => {
   it('logs unhandled rejections', () => {
     main();
     callbacks['unhandledRejection'](new Error('test rejection'));
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Unhandled rejection:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Unhandled rejection'));
   });
 
   it('logs uncaught exceptions and exits with code 1', () => {
     main();
     expect(() => callbacks['uncaughtException'](new Error('fatal crash'))).toThrow('process.exit:1');
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Uncaught exception:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Uncaught exception'));
     expect(processExitSpy).toHaveBeenCalledWith(1);
   });
 
@@ -261,7 +269,7 @@ describe('worker main runtime', () => {
     disconnectPrismaMock.mockRejectedValueOnce(new Error('disconnect failed'));
     main();
     await expect(callbacks['SIGTERM']?.()).rejects.toThrow('process.exit:0');
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Error disconnecting Prisma:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Error disconnecting Prisma'));
     expect(processExitSpy).toHaveBeenCalledWith(0);
   });
 
@@ -271,7 +279,7 @@ describe('worker main runtime', () => {
     disconnectPrismaMock.mockRejectedValueOnce(new Error('disconnect failed'));
     main();
     await expect(callbacks['SIGTERM']?.()).rejects.toThrow('process.exit:0');
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Error disconnecting Prisma:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Error disconnecting Prisma'));
     expect(processExitSpy).toHaveBeenCalledWith(0);
   });
 
@@ -286,7 +294,7 @@ describe('worker main runtime', () => {
     await import('../src/workers/worker-main.js');
     await Promise.resolve();
 
-    expect(consoleErrorSpy).toHaveBeenCalledWith('[worker] Fatal error:', expect.any(Error));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Fatal error'));
     expect(processExitSpy).toHaveBeenCalledWith(1);
   });
 
@@ -296,7 +304,7 @@ describe('worker main runtime', () => {
     // L6/F3: functional healthcheck replaces pgrep — worker event hooks feed heartbeat.
     expect(createServerMock).toHaveBeenCalledTimes(1);
     expect(healthListenMock).toHaveBeenCalledWith(3100);
-    expect(consoleLogSpy).toHaveBeenCalledWith('[worker] Health server listening on :3100/healthz');
+    expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Health server listening on :3100/healthz'));
     // Reuses task-queue.ts:101 worker event hooks (additional listeners, same EventEmitter).
     const completedCall = workerOnMock.mock.calls.find((args) => args[0] === 'completed');
     const failedCall = workerOnMock.mock.calls.find((args) => args[0] === 'failed');

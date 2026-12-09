@@ -887,13 +887,12 @@ describe('generateWithLLM coverage branches', () => {
       used_fallback: true,
     });
     expect(consoleErrorSpy).toHaveBeenCalledWith(
-      '[LLM] Primary provider failed, using fallback:',
-      expect.objectContaining({ message: expect.stringContaining('LLM API error: 400 Bad Request') }),
+      expect.stringContaining('LLM API error: 400 Bad Request'),
     );
 
     vi.useFakeTimers();
     process.env.LLM_RETRIES = '2';
-    const retryLogSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const retryInfoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     fetchMock
       .mockRejectedValueOnce(new Error('temporary network down'))
       .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: 'retry success' } }] }));
@@ -915,7 +914,7 @@ describe('generateWithLLM coverage branches', () => {
     });
     // reliability fix: callLLMWithRetry 加 jitter (full jitter [0, baseDelay]) 防雷同退避尖峰,
     // 日志格式变 "Retry N/M after <jitter>ms (jittered)", delay 随机不再固定 1000ms.
-    expect(retryLogSpy).toHaveBeenCalledWith(expect.stringMatching(/\[LLM\] Retry 1\/2 after \d+ms \(jittered\)/));
+    expect(retryInfoSpy).toHaveBeenCalledWith(expect.stringMatching(/\[LLM\] Retry 1\/2 after \d+ms \(jittered\)/));
   });
 
   it('wraps non-Error provider failures before using the fallback reply', async () => {
@@ -938,10 +937,7 @@ describe('generateWithLLM coverage branches', () => {
       provider: 'fallback',
       used_fallback: true,
     });
-    expect(consoleErrorSpy).toHaveBeenCalledWith(
-      '[LLM] Primary provider failed, using fallback:',
-      expect.objectContaining({ message: expect.stringContaining('plain failure') }),
-    );
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('plain failure'));
   });
 
   it('falls back when the provider request is aborted by timeout', async () => {
@@ -976,10 +972,7 @@ describe('generateWithLLM coverage branches', () => {
       provider: 'fallback',
       used_fallback: true,
     });
-    expect(console.error).toHaveBeenCalledWith(
-      '[LLM] Primary provider failed, using fallback:',
-      expect.objectContaining({ message: expect.stringContaining('LLM timeout after 10ms') }),
-    );
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('LLM timeout after 10ms'));
   });
 
   it('rejects unsupported providers before fallback execution', async () => {

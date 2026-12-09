@@ -4,6 +4,9 @@ import { listPublishLogs } from '../services/db-queries.js';
 import { timingSafeStringCompare } from '../lib/timing-safe-compare.js';
 import { listPublishingPlatforms } from '../platforms/registry.js';
 import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('gateway-publish');
 import type {
   AdminGatewayLogsResponse,
   GatewayPublishPayload,
@@ -173,14 +176,10 @@ export function registerGatewayPublishRoutes(app: FastifyInstance, deps: Gateway
           ...(platform ? { platform } : {}),
         },
       }).catch((error: unknown) => {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            message: 'gateway_publish_failed_event_record_failed',
-            trace_id: traceId,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        log.warn('gateway_publish_failed_event_record_failed', {
+          trace_id: traceId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
       await deps.finalizePublishLog({
         reservationKey: reservation.reservationKey,

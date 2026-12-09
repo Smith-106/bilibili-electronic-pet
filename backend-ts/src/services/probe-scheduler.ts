@@ -24,7 +24,10 @@
 
 import { probeBilibiliAuth } from './bilibili-client.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
+
+const log = createLogger('probe-scheduler');
 import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { isCompliancePassive } from './compliance-mode.js';
 
@@ -117,21 +120,11 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
       trace_id: ensureTraceId(),
       status: 'no_credential',
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'probe_scheduler_no_credential_event_record_failed',
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('probe_scheduler_no_credential_event_record_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'probe_scheduler_no_credential',
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('probe_scheduler_no_credential');
     return;
   }
 
@@ -147,15 +140,10 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
     if (firstHealthyProbeAt === null) {
       firstHealthyProbeAt = now;
     }
-    console.log(
-      JSON.stringify({
-        level: 'info',
-        message: 'probe_scheduler_healthy',
-        consecutive_healthy_probes: consecutiveHealthyProbes,
-        persona_id: personaId,
-        timestamp: now.toISOString(),
-      }),
-    );
+    log.info('probe_scheduler_healthy', {
+      consecutive_healthy_probes: consecutiveHealthyProbes,
+      persona_id: personaId,
+    });
     return;
   }
 
@@ -165,14 +153,9 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
     consecutiveHealthyProbes = 0;
     // CORR-001: 连续性中断重置 14 天窗口基准.
     firstHealthyProbeAt = null;
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        message: 'probe_scheduler_not_logged_in',
-        persona_id: personaId,
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.error('probe_scheduler_not_logged_in', {
+      persona_id: personaId,
+    });
     await recordAntiriskSignal({
       event_type: 'account_alive_probe_failed',
       trace_id: ensureTraceId(),
@@ -209,24 +192,15 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
       reason: safeReason,
     },
   }).catch((error: unknown) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'probe_scheduler_failed_event_record_failed',
-        persona_id: personaId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  });
-  console.error(
-    JSON.stringify({
-      level: 'error',
-      message: 'probe_scheduler_failed',
-      reason: safeReason,
+    log.warn('probe_scheduler_failed_event_record_failed', {
       persona_id: personaId,
-      timestamp: new Date().toISOString(),
-    }),
-  );
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+  log.error('probe_scheduler_failed', {
+    reason: safeReason,
+    persona_id: personaId,
+  });
 }
 
 /**

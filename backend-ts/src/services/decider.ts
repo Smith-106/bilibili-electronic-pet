@@ -12,7 +12,10 @@ import type {
 } from './interfaces.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { parseEnvFloat, parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+
+const log = createLogger('decider');
 
 /**
  * Decision rules configuration
@@ -306,7 +309,7 @@ async function checkUserCooldown(
 
     return { inCooldown: false, remainingMinutes: 0 };
   } catch (error) {
-    console.error('[shouldReply] Error checking user cooldown:', error);
+    log.error('[shouldReply] Error checking user cooldown', error);
     // OBS-003: DB 失败时 fail-open 放行 (设计正确, 不硬阻瞬时 blip), 但原仅 console 使
     // 风控 cooldown gate-bypass 不可见. 补 fire-and-forget event 使运营可追踪风控回归.
     // (spec coding-conventions-014: 风控 safety gate fail-open 须可见)
@@ -316,14 +319,10 @@ async function checkUserCooldown(
       status: 'failed',
       metadata: { user_id: userId, error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'cooldown_check_failed_event_record_failed',
-          user_id: userId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('cooldown_check_failed_event_record_failed', {
+        user_id: userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     // On error, allow reply (fail open)
     return { inCooldown: false, remainingMinutes: 0 };
@@ -474,7 +473,9 @@ export const shouldReplyForInteraction: ShouldReplyForInteractionService = async
   if (actorUserId) {
     const cooldown = await checkUserCooldown(actorUserId, rules);
     if (cooldown.inCooldown) {
-      console.log(`[shouldReply] User in cooldown for ${cooldown.remainingMinutes} more minutes`);
+      log.info(`[shouldReply] User in cooldown for ${cooldown.remainingMinutes} more minutes`, {
+        remaining_minutes: cooldown.remainingMinutes,
+      });
       return [false, styleProfile, 'medium'];
     }
   }
@@ -484,8 +485,9 @@ export const shouldReplyForInteraction: ShouldReplyForInteractionService = async
 
   // Reject if content length invalid
   if (!contentAnalysis.valid) {
-    console.log(
+    log.info(
       `[shouldReply] Content length ${contentAnalysis.length} outside bounds [${rules.minContentLength}, ${rules.maxContentLength}]`,
+      { length: contentAnalysis.length },
     );
     return [false, styleProfile, 'medium'];
   }
@@ -517,10 +519,11 @@ export const shouldReplyForInteraction: ShouldReplyForInteractionService = async
   const lengthMode = content.length > 100 ? 'long' : 'medium';
 
   const stateLog = replyState ? `, state: ${replyState}, λ: ${poissonLambda}` : '';
-  console.log(
+  log.info(
     `[shouldReply] Decision: ${shouldReplyFlag} (probability: ${(probability * 100).toFixed(1)}%, ` +
       `quiet hours: ${isQuietHours}, trigger keywords: ${contentAnalysis.hasTriggerKeywords}, ` +
       `block keywords: ${contentAnalysis.hasBlockKeywords}${stateLog})`,
+    { should_reply: shouldReplyFlag, probability, quiet_hours: isQuietHours },
   );
 
   return [shouldReplyFlag, styleMode, lengthMode];

@@ -9,6 +9,7 @@ import { getActivePersonaName } from '../services/bilibili-runtime-config.js';
 import { TRIGGER_KEYWORDS } from '../services/decider.js';
 import { recordObservabilityEvent } from '../services/observability.js';
 import { isCompliancePassive } from '../services/compliance-mode.js';
+import { createLogger } from '../lib/logger.js';
 import {
   buildCommentEventQueuePayload,
   getPendingCommentQueueBacklog,
@@ -117,6 +118,8 @@ type CommentIngestDeps = {
   writeAuditLog: (prisma: PrismaClient, input: AuditLogInput) => Promise<void>;
 };
 
+const log = createLogger('comment-ingest');
+
 function emitCommentEnqueueFailed(payload: Record<string, unknown>, reason: string): void {
   void recordObservabilityEvent({
     event_type: 'comment_enqueue_failed',
@@ -128,14 +131,10 @@ function emitCommentEnqueueFailed(payload: Record<string, unknown>, reason: stri
       error: reason,
     },
   }).catch((err: unknown) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'comment_enqueue_failed_event_record_failed',
-        comment_id: String(payload.comment_id ?? ''),
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
+    log.warn('comment_enqueue_failed_event_record_failed', {
+      comment_id: String(payload.comment_id ?? ''),
+      error: err instanceof Error ? err.message : String(err),
+    });
   });
 }
 
@@ -319,15 +318,11 @@ async function ingestInteractionEvent(
       status: eligible ? 'passed' : 'rejected',
       metadata: { reason },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'passive_response_gate_counter_failed',
-          trace_id: traceId,
-          comment_id: commentEvent.comment_id,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('passive_response_gate_counter_failed', {
+        trace_id: traceId,
+        comment_id: commentEvent.comment_id,
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
     if (!eligible) {
       return {
@@ -351,16 +346,12 @@ async function ingestInteractionEvent(
       payload: queuePayload,
       error: queueResult.error,
     });
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'comment_event_queue_unavailable',
-        trace_id: traceId,
-        comment_id: commentEvent.comment_id,
-        error: queueResult.error,
-        backlog_id: recovery.backlog_id,
-      }),
-    );
+    log.warn('comment_event_queue_unavailable', {
+      trace_id: traceId,
+      comment_id: commentEvent.comment_id,
+      error: queueResult.error,
+      backlog_id: recovery.backlog_id,
+    });
     await deps.writeAuditLog(prisma, {
       action: 'comment_ingest',
       targetId: null,

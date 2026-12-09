@@ -8,7 +8,10 @@
 
 import type { SearchWebService, BuildSearchContextService } from './interfaces.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { ensureTraceId, recordObservabilityEvent } from './observability.js';
+
+const log = createLogger('search');
 
 function emitSearchProviderFailed(provider: string, error: unknown): void {
   void recordObservabilityEvent({
@@ -200,7 +203,7 @@ async function searchSerpAPI(query: string, config: SearchConfig): Promise<RawSe
       throw error;
     }
   } catch (error) {
-    console.error('[search] SerpAPI error:', error);
+    log.error('[search] SerpAPI error', error);
     emitSearchProviderFailed('serpapi', error);
     return [];
   }
@@ -233,7 +236,7 @@ async function searchBing(query: string, config: SearchConfig): Promise<RawSearc
       throw error;
     }
   } catch (error) {
-    console.error('[search] Bing error:', error);
+    log.error('[search] Bing error', error);
     emitSearchProviderFailed('bing', error);
     return [];
   }
@@ -264,7 +267,7 @@ async function searchGoogle(query: string, config: SearchConfig): Promise<RawSea
       throw error;
     }
   } catch (error) {
-    console.error('[search] Google error:', error);
+    log.error('[search] Google error', error);
     emitSearchProviderFailed('google', error);
     return [];
   }

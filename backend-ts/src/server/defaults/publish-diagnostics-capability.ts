@@ -1,5 +1,6 @@
 import { checkDatabaseConnection, DEFAULT_DATABASE_URL } from '../../lib/prisma.js';
 import { checkRedisConnection } from '../../lib/redis.js';
+import { createLogger } from '../../lib/logger.js';
 import {
   probeBilibiliAuth as probeBilibiliRuntimeAuth,
   type BilibiliAuthProbeResult,
@@ -9,6 +10,8 @@ import { ensureTraceId, recordObservabilityEvent } from '../../services/observab
 import type { BilibiliDiagnostics, ConnectionStatus, RuntimeSettings } from '../contracts.js';
 import { hasText, parseBoolean, parseInteger } from '../normalizers.js';
 import { normalizePublishMode } from '../runtime-platform.js';
+
+const log = createLogger('publish-diagnostics');
 
 type DeliveryCapabilityName =
   | 'llm_generation'
@@ -338,13 +341,9 @@ export async function defaultBilibiliDiagnostics(
         auth_required: authRequired,
       },
     }).catch((error: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'bilibili_auth_probe_failed_event_record_failed',
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      log.warn('bilibili_auth_probe_failed_event_record_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
   }
   const configErrors =

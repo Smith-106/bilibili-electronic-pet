@@ -7,6 +7,9 @@ import { RedisConnectionConfig, buildRedisConnectionConfig } from './config.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from './errors.js';
 import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
 import { WorkerConfig, buildDefaultWorkerConfig } from './worker-config.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('task-queue');
 
 /**
  * Base task payload
@@ -107,7 +110,7 @@ export function createTaskWorker<P extends BaseTaskPayload>(
 
   // Event handlers
   worker.on('completed', (job: Job<P>, result: Record<string, unknown>) => {
-    console.log(`[Worker] Job ${job.id} completed:`, result);
+    log.info(`[Worker] Job ${job.id} completed`, { job_id: job.id, result });
   });
 
   worker.on('failed', (job: Job<P> | undefined, error: Error) => {
@@ -132,33 +135,25 @@ export function createTaskWorker<P extends BaseTaskPayload>(
         retryable: error instanceof RetryableWorkerError,
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'worker_job_failed_event_record_failed',
-          job_id: job?.id,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('worker_job_failed_event_record_failed', {
+        job_id: job?.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     if (error instanceof NonRetryableWorkerError) {
-      console.error(`[Worker] Job ${job?.id} failed (non-retryable):`, error.message);
+      log.error(`[Worker] Job ${job?.id} failed (non-retryable)`, { job_id: job?.id, error: error.message });
     } else if (error instanceof RetryableWorkerError) {
-      console.warn(`[Worker] Job ${job?.id} failed (will retry):`, error.message);
+      log.warn(`[Worker] Job ${job?.id} failed (will retry)`, { job_id: job?.id, error: error.message });
     } else {
-      console.error(`[Worker] Job ${job?.id} failed (unexpected):`, error);
+      log.error(`[Worker] Job ${job?.id} failed (unexpected)`, error);
     }
   });
 
   worker.on('stalled', (jobId: string) => {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'worker_job_stalled',
-        queue: queueName,
-        job_id: jobId,
-      }),
-    );
+    log.warn('worker_job_stalled', {
+      queue: queueName,
+      job_id: jobId,
+    });
     void recordObservabilityEvent({
       event_type: 'worker_job_stalled',
       trace_id: ensureTraceId(),
@@ -168,14 +163,10 @@ export function createTaskWorker<P extends BaseTaskPayload>(
         job_id: jobId,
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'worker_job_stalled_event_record_failed',
-          job_id: jobId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('worker_job_stalled_event_record_failed', {
+        job_id: jobId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
   });
 
@@ -191,15 +182,11 @@ export function createTaskWorker<P extends BaseTaskPayload>(
         message: error.message,
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'worker_fatal_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('worker_fatal_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
-    console.error('[Worker] Worker error:', error);
+    log.error('[Worker] Worker error', error);
   });
 
   return worker;

@@ -5,7 +5,10 @@
 
 import type { MemoryContext } from '../app/memory/types.js';
 import { parseEnvFloat, parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+
+const log = createLogger('llm-client');
 
 // ============================================================
 // Configuration
@@ -464,7 +467,11 @@ async function callLLMWithRetry(messages: LLMMessage[], config: LLMConfig): Prom
         const baseDelay = Math.pow(2, attempt) * 1000;
         const jitter = Math.floor(Math.random() * baseDelay);
         const delay = jitter;
-        console.log(`[LLM] Retry ${attempt + 1}/${config.retries} after ${delay}ms (jittered)`);
+        log.info(`[LLM] Retry ${attempt + 1}/${config.retries} after ${delay}ms (jittered)`, {
+          attempt: attempt + 1,
+          retries: config.retries,
+          delay_ms: delay,
+        });
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
@@ -530,7 +537,7 @@ export async function generateWithLLM(params: {
       used_fallback: false,
     };
   } catch (error) {
-    console.error('[LLM] Primary provider failed, using fallback:', error);
+    log.error('[LLM] Primary provider failed, using fallback', error);
     // OBS: 主 provider 失败降级到内置模板回复, 原仅 console.error 不可追踪. 补
     // fire-and-forget event 使 provider 降级可从统一观测流统计 (不 await 不阻塞回复).
     void recordObservabilityEvent({
@@ -544,13 +551,9 @@ export async function generateWithLLM(params: {
         error_class: error instanceof Error ? error.name : typeof error,
       },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'llm_mock_fallback_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('llm_mock_fallback_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return {
       reply_text: generateFallbackReply(userComment, roleProfile, lengthMode),

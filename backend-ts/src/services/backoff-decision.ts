@@ -23,6 +23,9 @@ import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from '.
 import type { AntiriskSubclass } from './publisher-failure.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { createLogger } from '../lib/logger.js';
+
+const log = createLogger('backoff-decision');
 
 // ── Backoff state (per-persona) ───────────────────────────
 
@@ -210,18 +213,13 @@ export async function applyBackoff(
   }
 
   // First landing point: structured log for immediate operator visibility
-  console.log(
-    JSON.stringify({
-      level: 'warn',
-      message: 'backoff_applied',
-      persona_id: persona_id ?? null,
-      subclass,
-      cap_seconds: capSeconds,
-      backoff_until: new Date(backoffUntil).toISOString(),
-      trace_id,
-      timestamp: new Date().toISOString(),
-    }),
-  );
+  log.warn('backoff_applied', {
+    persona_id: persona_id ?? null,
+    subclass,
+    cap_seconds: capSeconds,
+    backoff_until: new Date(backoffUntil).toISOString(),
+    trace_id,
+  });
 
   // backoff_applied is a风控信号 — synchronous fail-closed persistence
   // (recordAntiriskSignal swallows DB failures internally + dropCount accounting,
@@ -285,14 +283,9 @@ export async function rebuildBackoffFromDb(): Promise<void> {
   } catch (error) {
     // Fix-Don't-Hide: log the failure, do not silently swallow. The backoffState
     // stays empty; signals will re-trigger applyBackoff at runtime (L1 acceptable).
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        message: 'backoff_rebuild_from_db_failed',
-        error: error instanceof Error ? error.message : String(error),
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    log.warn('backoff_rebuild_from_db_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
     // OBS: DB rebuild fail-open 原仅 console.warn, 重启后 backoff 状态丢失不可追踪.
     // 补 fire-and-forget event 统一进观测流 (不 await, 避免 fail-open 路径再被 DB 阻).
     void recordObservabilityEvent({
@@ -301,13 +294,9 @@ export async function rebuildBackoffFromDb(): Promise<void> {
       status: 'failed',
       metadata: { error: error instanceof Error ? error.message : String(error) },
     }).catch((err: unknown) => {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          message: 'backoff_rebuild_failed_event_record_failed',
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log.warn('backoff_rebuild_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     return;
   }
@@ -356,15 +345,10 @@ export async function rebuildBackoffFromDb(): Promise<void> {
     }
   }
 
-  console.log(
-    JSON.stringify({
-      level: 'info',
-      message: 'backoff_rebuilt_from_db',
-      persona_count: backoffState.size,
-      window_seconds: maxCapSeconds,
-      timestamp: new Date().toISOString(),
-    }),
-  );
+  log.info('backoff_rebuilt_from_db', {
+    persona_count: backoffState.size,
+    window_seconds: maxCapSeconds,
+  });
 }
 
 // ── Test-only helpers ─────────────────────────────────────
