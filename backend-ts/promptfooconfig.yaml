@@ -25,7 +25,7 @@ providers:
 # {{userComment}} is promptfoo-native var interpolation — populated from tests[].vars.
 prompts:
   - id: doro-system
-    label: doro persona spec (ref: config/prompt_doro.yaml)
+    label: 'doro persona spec (ref: config/prompt_doro.yaml)'
     raw: |-
       You are the Doro persona (style_name: doro). Follow the spec in
       config/prompt_doro.yaml: open with a gentle action from action_pool

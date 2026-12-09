@@ -57,21 +57,22 @@
   "devDependencies": {
     "@eslint/js": "^9.39.4",
     "@types/node": "^24.0.0",
-    "@vitest/coverage-v8": "^4.1.8",
+    "@vitest/coverage-v8": "^4.1.12",
     "eslint": "^9.39.4",
     "globals": "^16.5.0",
     "prettier": "^3.8.1",
-    "promptfoo": "^0.104.0",
+    "promptfoo": "^0.127.0",
     "prisma": "^7.10.1",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
     "typescript-eslint": "^8.58.0",
-    "vitest": "^4.1.8"
+    "vitest": "^4.1.12"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
   },
   "overrides": {
+    "cross-spawn": "^7.1.2",
     "defu": "^6.1.6",
     "ws": "^8.22.3"
   },
