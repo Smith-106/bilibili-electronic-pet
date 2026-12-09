@@ -121,7 +121,15 @@ export const TRIGGER_KEYWORDS: readonly string[] = DEFAULT_RULES.triggerKeywords
  * Load rules from environment or use defaults
  */
 function loadReplyRules(): ReplyRules {
-  const rules = { ...DEFAULT_RULES };
+  const rules: ReplyRules = {
+    ...DEFAULT_RULES,
+    userCooldownMinutes: { ...DEFAULT_RULES.userCooldownMinutes },
+    poissonStates: {
+      active: { ...DEFAULT_RULES.poissonStates.active },
+      drowsy: { ...DEFAULT_RULES.poissonStates.drowsy },
+      quiet: { ...DEFAULT_RULES.poissonStates.quiet },
+    },
+  };
 
   // Load from environment if available
   // F4: parseFloat can return NaN on a non-numeric env value, which poisons baseReplyProbability
@@ -137,17 +145,26 @@ function loadReplyRules(): ReplyRules {
 
   // P3 warmup ramp-up (L5): RAMPUP_FIRST_DAY_FACTOR 作用于 baseReplyProbability 重派生 λ
   // (公式 λ=-ln(1-p), NOT 直乘 λ). 默认 0.1 占位 — DD-01 待 SME 终值 (跨会话指纹对冲系数).
-  // 比例 drowsy*0.5 / quiet*0.15 为保守占位, env 入口已留可 SME 调参.
-  const rampFactor = parseFloat(process.env.RAMPUP_FIRST_DAY_FACTOR || '0.1');
-  if (rampFactor > 0 && rampFactor <= 1) {
-    rules.baseReplyProbability = rules.baseReplyProbability * rampFactor;
-  }
+  // IMP-H08: NaN 或越界配置回退到保守默认 0.1 (fail-safe), 不可静默跳开降频保护.
+  const rawRampFactor = parseFloat(process.env.RAMPUP_FIRST_DAY_FACTOR || '0.1');
+  const rampFactor = Number.isFinite(rawRampFactor) && rawRampFactor > 0 && rawRampFactor <= 1 ? rawRampFactor : 0.1;
+  rules.baseReplyProbability = rules.baseReplyProbability * rampFactor;
+
   // 重派生 poissonStates λ (F1: λ = -ln(1 - p)), 保持 P(reply)=1-e^-λ 语义.
   const p = rules.baseReplyProbability;
-  if (p > 0 && p < 1) {
+  if (p <= 0) {
+    rules.poissonStates.active.lambda = 0;
+    rules.poissonStates.drowsy.lambda = 0;
+    rules.poissonStates.quiet.lambda = 0;
+  } else if (p < 1) {
     rules.poissonStates.active.lambda = -Math.log(1 - p);
     rules.poissonStates.drowsy.lambda = -Math.log(1 - p * 0.5);
     rules.poissonStates.quiet.lambda = -Math.log(1 - p * 0.15);
+  } else {
+    const capped = 0.9999;
+    rules.poissonStates.active.lambda = -Math.log(1 - capped);
+    rules.poissonStates.drowsy.lambda = -Math.log(1 - capped * 0.5);
+    rules.poissonStates.quiet.lambda = -Math.log(1 - capped * 0.15);
   }
 
   if (process.env.REPLY_GLOBAL_COOLDOWN_ENABLED) {

@@ -210,3 +210,39 @@ describe('shouldReply tuple contract unchanged', () => {
     expect(result).toEqual([true, 'doro', 'long']);
   });
 });
+
+describe('loadReplyRules isolation and boundary guards (IMP-H08)', () => {
+  it('does not mutate shared DEFAULT_RULES.poissonStates across calls', () => {
+    process.env.REPLY_BASE_PROBABILITY = '0.8';
+    process.env.RAMPUP_FIRST_DAY_FACTOR = '1';
+    const first = loadReplyRules();
+
+    process.env.REPLY_BASE_PROBABILITY = '0.2';
+    process.env.RAMPUP_FIRST_DAY_FACTOR = '0.5';
+    const second = loadReplyRules();
+
+    expect(first.poissonStates).not.toBe(second.poissonStates);
+    expect(first.poissonStates.active).not.toBe(second.poissonStates.active);
+    expect(first.poissonStates.active.lambda).toBeCloseTo(-Math.log(1 - 0.8), 6);
+    expect(second.poissonStates.active.lambda).toBeCloseTo(-Math.log(1 - 0.1), 6);
+  });
+
+  it('falls back to conservative 0.1 ramp factor on invalid RAMPUP_FIRST_DAY_FACTOR', () => {
+    process.env.REPLY_BASE_PROBABILITY = '0.7';
+    process.env.RAMPUP_FIRST_DAY_FACTOR = 'not-a-number';
+    const rules = loadReplyRules();
+
+    expect(rules.baseReplyProbability).toBeCloseTo(0.07, 6);
+    expect(rules.poissonStates.active.lambda).toBeCloseTo(-Math.log(1 - 0.07), 6);
+  });
+
+  it('sets poisson lambdas to 0 when REPLY_BASE_PROBABILITY=0', () => {
+    process.env.REPLY_BASE_PROBABILITY = '0';
+    process.env.RAMPUP_FIRST_DAY_FACTOR = '1';
+    const rules = loadReplyRules();
+
+    expect(rules.poissonStates.active.lambda).toBe(0);
+    expect(rules.poissonStates.drowsy.lambda).toBe(0);
+    expect(rules.poissonStates.quiet.lambda).toBe(0);
+  });
+});
