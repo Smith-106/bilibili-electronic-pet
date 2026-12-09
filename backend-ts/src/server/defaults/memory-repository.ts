@@ -1,5 +1,8 @@
 import { createMemoryService } from '../../app/memory/index.js';
 import { DuplicateKeyError, isPrismaP2002 } from '../../lib/duplicate-key-error.js';
+import { getPrisma } from '../../lib/prisma.js';
+import { ensureTraceId } from '../../services/observability.js';
+import { writeAuditLog } from '../audit-log.js';
 import type { IdentityLink, MemoryGrant, MemoryItem, MemorySpace } from '../contracts.js';
 import { normalizeNullableIsoTimestamp } from '../normalizers.js';
 
@@ -168,6 +171,35 @@ export async function defaultUpsertMemoryItem(input: {
   return {
     ok: true,
     item: normalizeMemoryItemRecord(item),
+  };
+}
+
+export async function defaultDeleteMemoryItem(input: {
+  itemId: number;
+  spaceId?: number;
+}): Promise<{ ok: boolean; deleted: boolean; item: MemoryItem } | null> {
+  const service = createMemoryService();
+  const deleted = await service.deleteItem(input);
+  if (!deleted) {
+    return null;
+  }
+  const normalized = normalizeMemoryItemRecord(deleted);
+  await writeAuditLog(getPrisma(), {
+    action: 'memory_item_delete',
+    targetType: 'memory_item',
+    targetId: deleted.id,
+    ok: true,
+    traceId: ensureTraceId(),
+    payload: {
+      item_id: deleted.id,
+      space_id: deleted.space_id,
+      item_key: deleted.item_key,
+    },
+  });
+  return {
+    ok: true,
+    deleted: true,
+    item: normalized,
   };
 }
 

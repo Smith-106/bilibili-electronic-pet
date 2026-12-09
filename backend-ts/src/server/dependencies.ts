@@ -103,6 +103,13 @@ export type ServerDependencies = {
     source?: string;
     item_metadata?: Record<string, unknown>;
   }) => Promise<{ ok: boolean; item: MemoryItem }> | { ok: boolean; item: MemoryItem };
+  deleteMemoryItem?: (input: {
+    itemId: number;
+    spaceId?: number;
+  }) =>
+    | Promise<{ ok: boolean; deleted: boolean; item: MemoryItem } | null>
+    | { ok: boolean; deleted: boolean; item: MemoryItem }
+    | null;
   listMemoryGrants: (input: {
     limit: number;
     offset: number;
@@ -332,6 +339,7 @@ type DefaultServerDependenciesInput = {
   createMemorySpace: ServerDependencies['createMemorySpace'];
   listMemoryItems: ServerDependencies['listMemoryItems'];
   upsertMemoryItem: ServerDependencies['upsertMemoryItem'];
+  deleteMemoryItem?: ServerDependencies['deleteMemoryItem'];
   listMemoryGrants: ServerDependencies['listMemoryGrants'];
   grantMemorySpaceAccess: ServerDependencies['grantMemorySpaceAccess'];
   listMemoryIdentityLinks: ServerDependencies['listMemoryIdentityLinks'];
@@ -402,6 +410,9 @@ export function buildDefaultServerDependencies(input: DefaultServerDependenciesI
     createMemorySpace: (memorySpaceCreateInput) => input.createMemorySpace(memorySpaceCreateInput),
     listMemoryItems: (memoryItemListInput) => input.listMemoryItems(memoryItemListInput),
     upsertMemoryItem: (memoryItemInput) => input.upsertMemoryItem(memoryItemInput),
+    ...(input.deleteMemoryItem
+      ? { deleteMemoryItem: (memoryItemDeleteInput) => input.deleteMemoryItem!(memoryItemDeleteInput) }
+      : {}),
     listMemoryGrants: (memoryGrantListInput) => input.listMemoryGrants(memoryGrantListInput),
     grantMemorySpaceAccess: (memoryGrantInput) => input.grantMemorySpaceAccess(memoryGrantInput),
     listMemoryIdentityLinks: (memoryIdentityListInput) => input.listMemoryIdentityLinks(memoryIdentityListInput),

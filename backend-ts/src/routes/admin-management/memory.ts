@@ -131,6 +131,32 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
     return reply.send(response);
   });
 
+  app.delete('/api/admin/memory/items/:itemId', async (request, reply) => {
+    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+
+    const params = request.params as Record<string, unknown>;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const itemId = parseOptionalInteger(params.itemId);
+    if (itemId === undefined || itemId <= 0) {
+      return reply.code(400).send({ detail: 'item_id_invalid' });
+    }
+
+    const spaceId = parseOptionalInteger(query.space_id);
+    if (query.space_id !== undefined && (spaceId === undefined || spaceId <= 0)) {
+      return reply.code(400).send({ detail: 'space_id_invalid' });
+    }
+
+    if (!deps.deleteMemoryItem) {
+      return reply.code(404).send({ detail: 'memory_item_not_found' });
+    }
+
+    const response = await deps.deleteMemoryItem({ itemId, spaceId });
+    if (!response) {
+      return reply.code(404).send({ detail: 'memory_item_not_found' });
+    }
+    return reply.send(response);
+  });
+
   app.get('/api/admin/memory/grants', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
 

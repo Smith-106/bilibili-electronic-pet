@@ -67,6 +67,13 @@ export type AdminManagementRouteDependencies = {
     source?: string;
     item_metadata?: Record<string, unknown>;
   }) => Promise<{ ok: boolean; item: MemoryItem }> | { ok: boolean; item: MemoryItem };
+  deleteMemoryItem?: (input: {
+    itemId: number;
+    spaceId?: number;
+  }) =>
+    | Promise<{ ok: boolean; deleted: boolean; item: MemoryItem } | null>
+    | { ok: boolean; deleted: boolean; item: MemoryItem }
+    | null;
   listMemoryGrants: (input: {
     limit: number;
     offset: number;

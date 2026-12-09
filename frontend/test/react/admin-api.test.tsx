@@ -85,6 +85,13 @@ describe('IMP-C01 — admin-api route contract & api-client / auth-provider cove
       expect.any(Object),
     )
 
+    // 4b. deleteMemoryItem: DELETE /api/admin/memory/items/:itemId?space_id=... (ISS-004)
+    await api.deleteMemoryItem(7, 42)
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/admin/memory/items/42?space_id=7',
+      expect.objectContaining({ method: 'DELETE' }),
+    )
+
     // 5. exportJobsCsv: GET /export/jobs.csv via downloadFile (not JSON POST)
     const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:jobs-csv')
     const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})

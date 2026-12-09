@@ -122,6 +122,7 @@ export type MemoryService = {
   listItems(filters?: ListMemoryItemOptions): Promise<MemoryItemRecord[]>;
   listSpaceItems(spaceId: number): Promise<MemoryItemRecord[]>;
   upsertItem(input: UpsertMemoryItemInput): Promise<MemoryItemRecord>;
+  deleteItem(input: { itemId: number; spaceId?: number }): Promise<MemoryItemRecord | null>;
   /**
    * D3 会话记忆召回 (TASK-004 G4, C-003/C-009)
    * 取 spaceId 下全量 MemoryItem, 按 confidence DESC + updated_at DESC 排序, 取 top-MEMORY_RECALL_LIMIT.

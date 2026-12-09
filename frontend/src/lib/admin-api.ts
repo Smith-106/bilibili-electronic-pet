@@ -104,7 +104,7 @@ export function createAdminApi() {
       })
     },
     deleteMemoryItem(spaceId: number, itemId: number) {
-      return requestJson(`/api/admin/memory/items/${encodeURIComponent(itemId)}`, {
+      return requestJson(`/api/admin/memory/items/${encodeURIComponent(itemId)}${qs({ space_id: spaceId })}`, {
         method: 'DELETE',
       })
     },

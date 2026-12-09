@@ -86,6 +86,13 @@ export function createMemoryService(repository: MemoryRepository = createMemoryR
       return repository.upsertItem(input);
     },
 
+    async deleteItem(input: { itemId: number; spaceId?: number }) {
+      if (!repository.deleteItem) {
+        return null;
+      }
+      return repository.deleteItem(input);
+    },
+
     // D3 会话记忆召回 (TASK-004 G4): 全量召回 → confidence 阈值过滤 → confidence DESC + updated_at DESC 排序 → top-K 截断.
     // 复用 repository.listItems({spaceId}) (现有 spaceId 索引, C-009 零 migration).
     // C-003: MUST 全量召回再截断, 不可即注入全量 (爆 context window).

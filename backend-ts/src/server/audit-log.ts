@@ -7,6 +7,7 @@ export async function writeAuditLog(
   prisma: PrismaClient,
   input: {
     action: string;
+    targetType?: string;
     targetId: number | null;
     ok: boolean;
     traceId: string;
@@ -25,7 +26,7 @@ export async function writeAuditLog(
     await prisma.operationAuditLog.create({
       data: {
         action: input.action,
-        target_type: 'reply_job',
+        target_type: input.targetType ?? 'reply_job',
         target_id: input.targetId,
         ok: input.ok,
         payload: JSON.stringify(enrichedPayload),

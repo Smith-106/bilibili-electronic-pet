@@ -20,6 +20,7 @@ import {
   defaultListMemoryItems,
   defaultListMemorySpaces,
   defaultUpsertMemoryItem,
+  defaultDeleteMemoryItem,
 } from './defaults/memory-repository.js';
 import {
   defaultActivateRoleCard,
@@ -127,6 +128,7 @@ export function defaultDependencies(): ServerDependencies {
     createMemorySpace: defaultCreateMemorySpace,
     listMemoryItems: defaultListMemoryItems,
     upsertMemoryItem: defaultUpsertMemoryItem,
+    deleteMemoryItem: defaultDeleteMemoryItem,
     listMemoryGrants: defaultListMemoryGrants,
     grantMemorySpaceAccess: defaultGrantMemorySpaceAccess,
     listMemoryIdentityLinks: defaultListMemoryIdentityLinks,

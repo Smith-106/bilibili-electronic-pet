@@ -24,6 +24,7 @@ export type MemoryRepository = {
   createSpace(input: CreateMemorySpaceInput): Promise<MemorySpaceRecord>;
   listItems(filters?: ListMemoryItemOptions): Promise<MemoryItemRecord[]>;
   upsertItem(input: UpsertMemoryItemInput): Promise<MemoryItemRecord>;
+  deleteItem?: (input: { itemId: number; spaceId?: number }) => Promise<MemoryItemRecord | null>;
   listGrants(filters?: ListMemoryGrantOptions): Promise<MemoryGrantRecord[]>;
   upsertGrant(input: UpsertMemoryGrantInput): Promise<MemoryGrantRecord>;
   listIdentityLinks(filters?: ListIdentityLinkOptions): Promise<IdentityLinkRecord[]>;
@@ -196,6 +197,22 @@ export function createMemoryRepository(
       });
 
       return mapMemoryItem(result);
+    },
+
+    async deleteItem(input) {
+      const existing = await prisma.memoryItem.findFirst({
+        where: {
+          id: input.itemId,
+          ...(typeof input.spaceId === 'number' ? { space_id: input.spaceId } : {}),
+        },
+      });
+      if (!existing) {
+        return null;
+      }
+      const deleted = await prisma.memoryItem.delete({
+        where: { id: existing.id },
+      });
+      return mapMemoryItem(deleted);
     },
 
     async listGrants(filters = {}) {

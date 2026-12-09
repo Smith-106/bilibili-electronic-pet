@@ -140,6 +140,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   const createMemorySpace = overrides.createMemorySpace ?? defaults.createMemorySpace;
   const listMemoryItems = overrides.listMemoryItems ?? defaults.listMemoryItems;
   const upsertMemoryItem = overrides.upsertMemoryItem ?? defaults.upsertMemoryItem;
+  const deleteMemoryItem = overrides.deleteMemoryItem ?? defaults.deleteMemoryItem;
   const listMemoryGrants = overrides.listMemoryGrants ?? defaults.listMemoryGrants;
   const grantMemorySpaceAccess = overrides.grantMemorySpaceAccess ?? defaults.grantMemorySpaceAccess;
   const listMemoryIdentityLinks = overrides.listMemoryIdentityLinks ?? defaults.listMemoryIdentityLinks;
@@ -356,6 +357,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     createMemorySpace,
     listMemoryItems,
     upsertMemoryItem,
+    deleteMemoryItem,
     listMemoryGrants,
     grantMemorySpaceAccess,
     listMemoryIdentityLinks,
