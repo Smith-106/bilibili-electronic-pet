@@ -122,6 +122,11 @@ describe('health/readiness parity', () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ ok: true });
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect(response.headers['x-frame-options']).toBe('DENY');
+    expect(response.headers['referrer-policy']).toBe('no-referrer');
+    expect(typeof response.headers['x-trace-id']).toBe('string');
+    expect(String(response.headers['x-trace-id']).length).toBeGreaterThan(0);
 
     await app.close();
   });

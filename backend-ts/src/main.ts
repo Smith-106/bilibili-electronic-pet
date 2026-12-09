@@ -214,6 +214,13 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     reply.header('x-trace-id', traceId);
   });
 
+  app.addHook('onSend', async (_request, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    return payload;
+  });
+
   // security (review-odyssey ISS-002 F1, CWE-209): 默认 Fastify error handler 会把原始
   // error.message 序列化进 HTTP body — 对非 P2002 rethrow 的 Prisma error (SQLITE_BUSY/P2003/
   // 连接丢失) 会泄露表名/约束名/字段名/schema 信息给客户端. 全局 setErrorHandler:

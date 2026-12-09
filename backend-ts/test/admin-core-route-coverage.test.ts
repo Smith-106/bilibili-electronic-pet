@@ -173,6 +173,22 @@ describe('admin core route coverage', () => {
       expires_at: '2026-06-09T01:00:00.000Z',
     });
 
+    for (let i = 0; i < 18; i++) {
+      await app.inject({
+        method: 'POST',
+        url: '/api/admin/session/login',
+        payload: { apiKey: 'wrong' },
+      });
+    }
+    const rateLimited = await app.inject({
+      method: 'POST',
+      url: '/api/admin/session/login',
+      payload: { apiKey: 'wrong' },
+    });
+    expect(rateLimited.statusCode).toBe(429);
+    expect(rateLimited.json()).toEqual({ detail: 'rate_limited' });
+    expect(Number(rateLimited.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
     await app.close();
   });
 

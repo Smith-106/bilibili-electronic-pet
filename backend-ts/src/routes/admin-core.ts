@@ -40,8 +40,33 @@ export type AdminCoreRouteDependencies = {
   normalizeAdminJobListItem: (item: Record<string, unknown>) => Record<string, unknown>;
 };
 
+const LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
+const LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 20;
+const LOGIN_RATE_LIMIT_MAX_TRACKED_IPS = 1_000;
+
 export function registerAdminCoreRoutes(app: FastifyInstance, deps: AdminCoreRouteDependencies): void {
+  const loginAttemptsByIp = new Map<string, number[]>();
+
   app.post('/api/admin/session/login', async (request, reply) => {
+    const now = Date.now();
+    const clientIp = request.ip || 'unknown';
+    const existing = loginAttemptsByIp.get(clientIp) ?? [];
+    const recent = existing.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    if (recent.length >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((LOGIN_RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
+      reply.header('Retry-After', String(retryAfterSeconds));
+      return reply.code(429).send({ detail: 'rate_limited' });
+    }
+    recent.push(now);
+    if (loginAttemptsByIp.size >= LOGIN_RATE_LIMIT_MAX_TRACKED_IPS && !loginAttemptsByIp.has(clientIp)) {
+      const oldestKey = loginAttemptsByIp.keys().next().value;
+      if (oldestKey !== undefined) {
+        loginAttemptsByIp.delete(oldestKey);
+      }
+    }
+    loginAttemptsByIp.set(clientIp, recent);
+
     const expectedApiKey = deps.settings.apiKey.trim();
     if (!expectedApiKey) {
       return reply.code(503).send({ detail: 'admin_auth_unconfigured' });
