@@ -8,20 +8,21 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { BoolBadge } from '@/components/status-badge'
+import { EmptyState } from '@/components/empty-state'
+import { QueryErrorBanner } from '@/components/query-error-banner'
 import { TableSkeleton } from '@/components/table-skeleton'
 import { toast } from 'sonner'
 import { toastMutationError } from '@/lib/feedback'
-import { Loader2 } from 'lucide-react'
+import { Loader2, Plug, RefreshCw } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 
 const api = createAdminApi()
 
 export function ConnectionsPage() {
   const queryClient = useQueryClient()
-  // L-12: 关闭连接确认目标 — 破坏性操作防护标准（约定 2 / RC-B）
   const [disableTarget, setDisableTarget] = useState<PlatformConnection | null>(null)
 
-  const { data: platforms, isLoading } = useQuery({
+  const { data: platforms, isLoading, isError, error, isFetching, refetch } = useQuery({
     queryKey: ['platforms'],
     queryFn: () => api.getPlatformConnections(),
   })
@@ -39,44 +40,74 @@ export function ConnectionsPage() {
       }),
   })
 
-  if (isLoading) return <div className="p-6"><TableSkeleton rows={2} columns={3} /></div>
+  const platformList = Array.isArray(platforms?.items) ? platforms.items : []
+
+  if (isLoading) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-2xl font-bold tracking-tight">平台连接</h1>
+        <TableSkeleton rows={3} columns={3} />
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight">平台连接</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold tracking-tight">平台连接</h1>
+        <Button variant="outline" onClick={() => void refetch()} disabled={isFetching} aria-busy={isFetching}>
+          <RefreshCw className={`mr-2 h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+          刷新状态
+        </Button>
+      </div>
+
+      {isError && (
+        <QueryErrorBanner
+          title="平台连接状态加载失败"
+          error={error}
+          onRetry={() => void refetch()}
+          retrying={isFetching}
+        />
+      )}
 
       <Card>
         <CardHeader>
-          <CardTitle>平台状态</CardTitle>
+          <CardTitle><h2>平台状态</h2></CardTitle>
           <CardDescription>直接在对应平台行上开启或关闭连接</CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
+          {platformList.length === 0 ? (
+            <EmptyState
+              icon={Plug}
+              title="暂无已配置平台连接"
+              description="当前后端尚未注册可管理的平台连接，配置对应 Sidecar 或适配器后会显示在此处。"
+            />
+          ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>平台</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="whitespace-nowrap">状态</TableHead>
+                  <TableHead className="whitespace-nowrap text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {platforms?.items.map(p => {
+                {platformList.map((p) => {
                   const rowPending = toggleMutation.isPending && toggleMutation.variables?.platform === p.platform
                   return (
                     <TableRow key={p.platform}>
                       <TableCell className="font-medium">{p.platform}</TableCell>
-                      <TableCell>
+                      <TableCell className="whitespace-nowrap">
                         <BoolBadge value={p.enabled} trueLabel="开启" falseLabel="关闭" />
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="whitespace-nowrap text-right">
                         <Button
                           size="sm"
                           variant={p.enabled ? 'outline' : 'default'}
                           disabled={toggleMutation.isPending}
+                          aria-label={`${p.enabled ? '关闭' : '开启'}平台 ${p.platform} 连接`}
                           aria-busy={rowPending}
                           onClick={() => {
-                            // L-12: 关闭 = 断开连接（可恢复但中断流水线）→ 需确认；开启 = 直接执行
                             if (p.enabled) {
                               setDisableTarget(p)
                             } else {
@@ -93,11 +124,10 @@ export function ConnectionsPage() {
                 })}
               </TableBody>
             </Table>
-          </div>
+          )}
         </CardContent>
       </Card>
 
-      {/* L-12: 关闭连接确认弹窗 — 文案说明后果 + 可恢复性（与硬删除的"无法撤销"措辞区分） */}
       <AlertDialog open={!!disableTarget} onOpenChange={(open) => { if (!open) setDisableTarget(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>

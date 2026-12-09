@@ -3,7 +3,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { createAdminApi, type BilibiliVideo, type BilibiliCredential } from '@/lib/admin-api'
 import { normalizeBooleanFilter, normalizeFilterValue } from '@/lib/utils'
 import { StatCard } from '@/components/stat-card'
-import { TableSkeleton } from '@/components/table-skeleton'
+import { QueryErrorBanner } from '@/components/query-error-banner'
+import { CardGridSkeleton } from '@/components/table-skeleton'
 import { BilibiliVideosCard } from '@/components/bilibili/bilibili-videos-card'
 import { BilibiliCredentialsCard, resolveCredentialExpiry } from '@/components/bilibili/bilibili-credentials-card'
 import { Button } from '@/components/ui/button'
@@ -17,18 +18,52 @@ import { toastMutationError } from '@/lib/feedback'
 
 const api = createAdminApi()
 const PAGE_SIZE = 10
+const BVID_RE = /BV[0-9A-Za-z]{10}/
 
 function fmtToggle(val: unknown, on: string, off: string): string {
   return val ? on : off
 }
 
 function fmtDuration(sec: unknown): string {
-  if (sec == null) return '-'
+  if (sec == null || sec === '') return '-'
   const n = Number(sec)
-  if (isNaN(n)) return String(sec)
-  if (n < 60) return `${n}秒`
-  if (n < 3600) return `${Math.floor(n / 60)}分钟`
-  return `${(n / 3600).toFixed(1)}小时`
+  if (!Number.isFinite(n) || n < 0) return '-'
+  if (n < 60) return `${n} 秒`
+  if (n < 3600) return `${Math.floor(n / 60)} 分钟`
+  return `${(n / 3600).toFixed(1)} 小时`
+}
+
+function safeFiniteCount(val: unknown): number {
+  const n = Number(val ?? 0)
+  return Number.isFinite(n) ? n : 0
+}
+
+function extractBvid(raw: string): string {
+  const match = raw.match(BVID_RE)
+  return match ? match[0] : raw.trim()
+}
+
+function parseCookieFields(raw: string): Partial<Record<'sessdata' | 'bili_jct' | 'buvid3' | 'buvid4', string>> | null {
+  if (!raw.includes('=')) return null
+  const map: Partial<Record<'sessdata' | 'bili_jct' | 'buvid3' | 'buvid4', string>> = {}
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const key = part.slice(0, idx).trim().toLowerCase()
+    const val = part.slice(idx + 1).trim()
+    if (!val) continue
+    if (key === 'sessdata') map.sessdata = val
+    else if (key === 'bili_jct') map.bili_jct = val
+    else if (key === 'buvid3') map.buvid3 = val
+    else if (key === 'buvid4') map.buvid4 = val
+  }
+  return Object.keys(map).length > 0 ? map : null
+}
+
+function formatOffsetDateTimeLocal(daysAhead: number): string {
+  const target = new Date(Date.now() + daysAhead * 86400000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`
 }
 
 export function BilibiliPage() {
@@ -47,6 +82,7 @@ export function BilibiliPage() {
   const [credActiveFilter, setCredActiveFilter] = useState('')
   const [credExpiryFilter, setCredExpiryFilter] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<{ kind: 'video' | 'credential'; id: string } | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
   const bvidInputRef = useRef<HTMLInputElement>(null)
   const credNameInputRef = useRef<HTMLInputElement>(null)
 
@@ -57,11 +93,25 @@ export function BilibiliPage() {
       ),
     )
 
-  const { data: statusData, isLoading: statusLoading } = useQuery({
+  const {
+    data: statusData,
+    isLoading: statusLoading,
+    isError: statusError,
+    error: statusErrorObj,
+    isFetching: statusFetching,
+    refetch: refetchStatus,
+  } = useQuery({
     queryKey: ['bili-status'],
     queryFn: () => api.getBilibiliStatus(),
   })
-  const { data: videosData, isLoading: videosLoading } = useQuery({
+  const {
+    data: videosData,
+    isLoading: videosLoading,
+    isError: videosError,
+    error: videosErrorObj,
+    isFetching: videosFetching,
+    refetch: refetchVideos,
+  } = useQuery({
     queryKey: ['bili-videos', { offset: videoOffset, pollFilter }],
     queryFn: () => api.getBilibiliVideos({
       limit: PAGE_SIZE,
@@ -69,13 +119,20 @@ export function BilibiliPage() {
       poll_enabled: normalizeBooleanFilter(pollFilter),
     }),
   })
-  const { data: credsData, isLoading: credsLoading } = useQuery({
+  const {
+    data: credsData,
+    isLoading: credsLoading,
+    isError: credsError,
+    error: credsErrorObj,
+    isFetching: credsFetching,
+    refetch: refetchCreds,
+  } = useQuery({
     queryKey: ['bili-creds'],
     queryFn: () => api.getBilibiliCredentials(),
   })
 
   const addVideoMutation = useMutation({
-    mutationFn: () => api.addBilibiliVideo(bvid),
+    mutationFn: (normalizedBvid: string) => api.addBilibiliVideo(normalizedBvid),
     onSuccess: () => { toast.success('添加成功'); setBvid(''); invalidateAll() },
     onError: (err: Error) => toastMutationError(`添加失败：${err.message}。请检查 BVID 格式是否正确（例：BV1xx411c7mD）后重试`),
   })
@@ -110,7 +167,11 @@ export function BilibiliPage() {
   })
   const addCredMutation = useMutation({
     mutationFn: () => api.addBilibiliCredential({
-      name: credName, sessdata, bili_jct: biliJct, buvid3, buvid4,
+      name: credName.trim(),
+      sessdata: sessdata.trim(),
+      bili_jct: biliJct.trim(),
+      buvid3: buvid3.trim(),
+      buvid4: buvid4.trim(),
       expires_at: credExpires || undefined,
     }),
     onSuccess: () => {
@@ -137,15 +198,18 @@ export function BilibiliPage() {
   const sd = (statusData as Record<string, unknown>) || {}
   const diag = (sd.diagnostics as Record<string, unknown>) || {}
   const config = (sd.config as Record<string, unknown>) || {}
-  const totalVideos = Number(sd.video_count ?? 0)
-  const pollEnabledCount = Number((sd.videos as Record<string, unknown>)?.poll_enabled_count ?? 0)
-  const videos = (videosData?.items ?? []) as BilibiliVideo[]
-  const videosTotal = Number(videosData?.total ?? videos.length)
-  const allCreds = (credsData?.items ?? []) as BilibiliCredential[]
+  const totalVideos = safeFiniteCount(sd.video_count)
+  const pollEnabledCount = safeFiniteCount((sd.videos as Record<string, unknown>)?.poll_enabled_count)
+  const videos = (Array.isArray(videosData?.items) ? videosData.items : []) as BilibiliVideo[]
+  const videosTotal = safeFiniteCount(videosData?.total ?? videos.length)
+  const allCreds = (Array.isArray(credsData?.items) ? credsData.items : []) as BilibiliCredential[]
 
-  const filteredCreds = allCreds.filter(c => {
-    const activeFilter = normalizeFilterValue(credActiveFilter)
-    const expiryFilter = normalizeFilterValue(credExpiryFilter)
+  const activeFilter = normalizeFilterValue(credActiveFilter)
+  const expiryFilter = normalizeFilterValue(credExpiryFilter)
+  const hasActiveCredFilter = Boolean(activeFilter || expiryFilter)
+  const hasActivePollFilter = Boolean(normalizeFilterValue(pollFilter))
+
+  const filteredCreds = allCreds.filter((c) => {
     if (activeFilter === 'active' && !(c.is_active || c.active)) return false
     if (activeFilter === 'inactive' && (c.is_active || c.active)) return false
     if (expiryFilter) {
@@ -158,14 +222,41 @@ export function BilibiliPage() {
     return true
   })
 
-  function handleAddVideo() {
-    if (!bvid.trim()) { toast.warning('请输入 BVID'); return }
-    addVideoMutation.mutate()
+  function handleBvidChange(raw: string) {
+    const match = raw.match(BVID_RE)
+    if (match && raw.includes('bilibili.com')) {
+      setBvid(match[0])
+      toast.success(`已自动提取 BVID：${match[0]}`)
+      return
+    }
+    setBvid(raw)
   }
+
+  function handlePasteCookieString(raw: string): boolean {
+    const parsed = parseCookieFields(raw)
+    if (!parsed) return false
+    if (parsed.sessdata) setSessdata(parsed.sessdata)
+    if (parsed.bili_jct) setBiliJct(parsed.bili_jct)
+    if (parsed.buvid3) setBuvid3(parsed.buvid3)
+    if (parsed.buvid4) setBuvid4(parsed.buvid4)
+    toast.success(`已从 Cookie 字符串自动填入 ${Object.keys(parsed).length} 项凭证字段`)
+    return true
+  }
+
+  function handleAddVideo() {
+    if (addVideoMutation.isPending) return
+    const normalized = extractBvid(bvid)
+    if (!normalized) { toast.warning('请输入 BVID'); return }
+    if (normalized !== bvid) setBvid(normalized)
+    addVideoMutation.mutate(normalized)
+  }
+
   function handleAddCred() {
+    if (addCredMutation.isPending) return
     if (!credName.trim()) { toast.warning('名称不能为空'); return }
     addCredMutation.mutate()
   }
+
   function confirmDelete() {
     if (!deleteTarget) return
     if (deleteTarget.kind === 'video') deleteVideoMutation.mutate(deleteTarget.id)
@@ -173,36 +264,51 @@ export function BilibiliPage() {
     setDeleteTarget(null)
   }
 
+  const anyFetching = refreshing || statusFetching || videosFetching || credsFetching
+
+  async function handleRefresh() {
+    setRefreshing(true)
+    try {
+      await invalidateAll()
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold tracking-tight">B站集成</h1>
-        <Button variant="outline" onClick={() => invalidateAll()}>
-          <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" /> 刷新状态
+        <Button variant="outline" onClick={() => void handleRefresh()} disabled={refreshing} aria-busy={anyFetching}>
+          <RefreshCw className={`mr-2 h-4 w-4 ${anyFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+          刷新状态
         </Button>
       </div>
 
+      {statusError && (
+        <QueryErrorBanner
+          title="B 站集成状态加载失败"
+          error={statusErrorObj}
+          onRetry={() => void refetchStatus()}
+          retrying={statusFetching}
+        />
+      )}
+
       {statusLoading ? (
-        <TableSkeleton rows={2} columns={6} />
+        <CardGridSkeleton count={6} />
       ) : (
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <StatCard label="启用" value={sd.enabled ? '是' : '否'} color={sd.enabled ? 'text-success' : 'text-muted-foreground'} hint={fmtToggle(sd.enabled, '已启用', '已停用')} />
           <StatCard label="轮询" value={sd.polling_enabled ? '是' : '否'} color={sd.polling_enabled ? 'text-success' : 'text-muted-foreground'} hint={fmtToggle(sd.polling_enabled, '自动抓取', '仅手动')} />
           <StatCard label="发布" value={sd.publish_enabled ? '是' : '否'} color={sd.publish_enabled ? 'text-success' : 'text-muted-foreground'} hint={fmtToggle(sd.publish_enabled, '已启用', '已停用')} />
-          <StatCard
-            label="视频数"
-            value={String(totalVideos)}
-            hint={`轮询中 ${pollEnabledCount}`}
-            className="col-span-2 lg:col-span-2"
-            valueClassName="text-3xl"
-          />
+          <StatCard label="视频数" value={String(totalVideos)} hint={`轮询中 ${pollEnabledCount}`} />
           <StatCard label="轮询间隔" value={fmtDuration(config.poll_interval_seconds)} />
           <StatCard label="诊断" value={diag.ready ? '就绪' : '阻塞'} color={diag.ready ? 'text-success' : 'text-destructive'} />
         </div>
       )}
 
-      <div className="rounded-xl border p-4">
-        <h3 className="font-semibold mb-2">手动操作</h3>
+      <div className="rounded-xl border bg-card p-5 shadow-(--shadow-card)">
+        <h2 className="mb-2 text-base font-semibold">手动操作</h2>
         <Button onClick={() => triggerPollMutation.mutate()} disabled={triggerPollMutation.isPending} aria-busy={triggerPollMutation.isPending}>
           {triggerPollMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
           {triggerPollMutation.isPending ? '轮询中...' : '触发轮询'}
@@ -211,18 +317,24 @@ export function BilibiliPage() {
 
       <BilibiliVideosCard
         bvid={bvid}
-        onBvidChange={setBvid}
+        onBvidChange={handleBvidChange}
         bvidInputRef={bvidInputRef}
         onAddVideo={handleAddVideo}
         addPending={addVideoMutation.isPending}
         pollFilter={pollFilter}
+        hasActiveFilter={hasActivePollFilter}
         onPollFilterChange={(v) => { setPollFilter(v); setVideoOffset(0) }}
+        onResetFilter={() => { setPollFilter(''); setVideoOffset(0) }}
         videoOffset={videoOffset}
         pageSize={PAGE_SIZE}
         videosTotal={videosTotal}
         onPageChange={setVideoOffset}
         videos={videos}
         videosLoading={videosLoading}
+        videosError={videosError}
+        videosErrorObj={videosErrorObj}
+        videosFetching={videosFetching}
+        onRetryVideos={() => void refetchVideos()}
         togglePendingId={togglePollMutation.isPending ? togglePollMutation.variables ?? null : null}
         syncPendingId={syncVideoMutation.isPending ? syncVideoMutation.variables ?? null : null}
         deletePendingId={deleteVideoMutation.isPending ? deleteVideoMutation.variables ?? null : null}
@@ -244,8 +356,10 @@ export function BilibiliPage() {
         onBuvid4Change={setBuvid4}
         credExpires={credExpires}
         onCredExpiresChange={setCredExpires}
+        onApply30DayExpiry={() => setCredExpires(formatOffsetDateTimeLocal(30))}
+        onPasteCookieString={handlePasteCookieString}
         showCredValues={showCredValues}
-        onToggleShowCredValues={() => setShowCredValues(v => !v)}
+        onToggleShowCredValues={() => setShowCredValues((v) => !v)}
         credNameInputRef={credNameInputRef}
         onAddCred={handleAddCred}
         addPending={addCredMutation.isPending}
@@ -253,7 +367,13 @@ export function BilibiliPage() {
         onCredActiveFilterChange={setCredActiveFilter}
         credExpiryFilter={credExpiryFilter}
         onCredExpiryFilterChange={setCredExpiryFilter}
+        hasActiveFilter={hasActiveCredFilter}
+        onResetFilters={() => { setCredActiveFilter(''); setCredExpiryFilter('') }}
         credsLoading={credsLoading}
+        credsError={credsError}
+        credsErrorObj={credsErrorObj}
+        credsFetching={credsFetching}
+        onRetryCreds={() => void refetchCreds()}
         filteredCreds={filteredCreds}
         activatePendingId={activateCredMutation.isPending ? activateCredMutation.variables ?? null : null}
         deletePendingId={deleteCredMutation.isPending ? deleteCredMutation.variables ?? null : null}
