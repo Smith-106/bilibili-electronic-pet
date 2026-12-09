@@ -1,6 +1,7 @@
 import type { IdentityLink, MemoryGrant, MemoryItem, MemorySpace, PrismaClient } from '@prisma/client';
 
 import { getPrisma } from '../../../lib/prisma.js';
+import { parseEnvInt } from '../../../lib/env-parse.js';
 import type {
   CreateMemorySpaceInput,
   IdentityLinkRecord,
@@ -42,8 +43,7 @@ const DEFAULT_MEMORY_LIST_LIMIT = 1000;
 const MAX_MEMORY_LIST_LIMIT = 10000;
 
 function resolveMemoryListLimit(): number {
-  const raw = Number.parseInt(process.env.MEMORY_LIST_LIMIT || String(DEFAULT_MEMORY_LIST_LIMIT), 10);
-  return Number.isFinite(raw) && raw > 0 && raw <= MAX_MEMORY_LIST_LIMIT ? raw : DEFAULT_MEMORY_LIST_LIMIT;
+  return parseEnvInt(process.env.MEMORY_LIST_LIMIT, DEFAULT_MEMORY_LIST_LIMIT, 1, MAX_MEMORY_LIST_LIMIT);
 }
 
 function mapMemorySpace(record: MemorySpace): MemorySpaceRecord {

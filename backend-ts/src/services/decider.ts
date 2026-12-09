@@ -11,6 +11,7 @@ import type {
   ShouldReplyService,
 } from './interfaces.js';
 import { prisma as getPrisma } from './db-queries.js';
+import { parseEnvFloat, parseEnvInt } from '../lib/env-parse.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 
 /**
@@ -136,18 +137,12 @@ function loadReplyRules(): ReplyRules {
   // and (when the timing engine is disabled, the rollback path) silently disables all replies
   // (Math.random() < NaN is always false). Guard with isFinite + [0,1] range — invalid config
   // keeps the documented default, mirroring the cooldown/quiet-hours guards below.
-  if (process.env.REPLY_BASE_PROBABILITY) {
-    const baseProb = parseFloat(process.env.REPLY_BASE_PROBABILITY);
-    if (Number.isFinite(baseProb) && baseProb >= 0 && baseProb <= 1) {
-      rules.baseReplyProbability = baseProb;
-    }
-  }
+  rules.baseReplyProbability = parseEnvFloat(process.env.REPLY_BASE_PROBABILITY, rules.baseReplyProbability, 0, 1);
 
   // P3 warmup ramp-up (L5): RAMPUP_FIRST_DAY_FACTOR 作用于 baseReplyProbability 重派生 λ
   // (公式 λ=-ln(1-p), NOT 直乘 λ). 默认 0.1 占位 — DD-01 待 SME 终值 (跨会话指纹对冲系数).
   // IMP-H08: NaN 或越界配置回退到保守默认 0.1 (fail-safe), 不可静默跳开降频保护.
-  const rawRampFactor = parseFloat(process.env.RAMPUP_FIRST_DAY_FACTOR || '0.1');
-  const rampFactor = Number.isFinite(rawRampFactor) && rawRampFactor > 0 && rawRampFactor <= 1 ? rawRampFactor : 0.1;
+  const rampFactor = parseEnvFloat(process.env.RAMPUP_FIRST_DAY_FACTOR, 0.1, 0, 1, { exclusiveMin: true });
   rules.baseReplyProbability = rules.baseReplyProbability * rampFactor;
 
   // 重派生 poissonStates λ (F1: λ = -ln(1 - p)), 保持 P(reply)=1-e^-λ 语义.
@@ -174,24 +169,9 @@ function loadReplyRules(): ReplyRules {
   // poison cooldown/quiet-hours math and silently disable these rate-limit safety controls
   // (fail-open). Guard with isFinite + range check — invalid config keeps the default,
   // mirroring the fail-closed parseInt guards in publisher.ts / probe-scheduler.ts.
-  if (process.env.REPLY_COOLDOWN_MINUTES) {
-    const cooldown = parseInt(process.env.REPLY_COOLDOWN_MINUTES, 10);
-    if (Number.isFinite(cooldown) && cooldown >= 0 && cooldown <= 10080) {
-      rules.defaultCooldownMinutes = cooldown;
-    }
-  }
-  if (process.env.REPLY_QUIET_HOURS_START) {
-    const start = parseInt(process.env.REPLY_QUIET_HOURS_START, 10);
-    if (Number.isFinite(start) && start >= 0 && start < 24) {
-      rules.quietHoursStart = start;
-    }
-  }
-  if (process.env.REPLY_QUIET_HOURS_END) {
-    const end = parseInt(process.env.REPLY_QUIET_HOURS_END, 10);
-    if (Number.isFinite(end) && end >= 0 && end < 24) {
-      rules.quietHoursEnd = end;
-    }
-  }
+  rules.defaultCooldownMinutes = parseEnvInt(process.env.REPLY_COOLDOWN_MINUTES, rules.defaultCooldownMinutes, 0, 10080);
+  rules.quietHoursStart = parseEnvInt(process.env.REPLY_QUIET_HOURS_START, rules.quietHoursStart, 0, 23);
+  rules.quietHoursEnd = parseEnvInt(process.env.REPLY_QUIET_HOURS_END, rules.quietHoursEnd, 0, 23);
 
   return rules;
 }

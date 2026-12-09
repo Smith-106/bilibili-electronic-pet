@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { createServer } from './main.js';
 import { disconnectPrisma } from './lib/prisma.js';
+import { parseEnvInt } from './lib/env-parse.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
 import { rebuildBackoffFromDb } from './services/backoff-decision.js';
 import { drainObservabilityBuffer } from './services/observability.js';
@@ -65,8 +66,7 @@ async function start(): Promise<void> {
 
   const app = createServer();
   activeApp = app;
-  const portRaw = Number.parseInt(process.env.PORT ?? '8000', 10);
-  const port = Number.isFinite(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 8000;
+  const port = parseEnvInt(process.env.PORT, 8000, 1, 65535);
   const host = process.env.HOST ?? '0.0.0.0';
 
   // A 层 backoff rebuild (TASK-004, F4): fire-and-forget so a slow/unavailable DB
@@ -92,9 +92,7 @@ async function start(): Promise<void> {
   // Schedule probeBilibiliAuthScheduler in the API server too (mirrors worker-main.ts) so
   // each process maintains its own probe state. unref() keeps the timer from holding the
   // event loop open on its own.
-  const probeIntervalRaw = Number.parseInt(process.env.PROBE_AUTH_INTERVAL_SECONDS || '3600', 10);
-  const probeIntervalSeconds =
-    Number.isFinite(probeIntervalRaw) && probeIntervalRaw >= 10 && probeIntervalRaw <= 86400 ? probeIntervalRaw : 3600;
+  const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
   probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
       console.error(

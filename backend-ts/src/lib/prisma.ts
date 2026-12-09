@@ -5,6 +5,7 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaLibSql } from '@prisma/adapter-libsql';
 
 import type { ConnectionStatus } from '../server/contracts.js';
+import { parseOptionalEnvInt } from './env-parse.js';
 
 export const DEFAULT_DATABASE_URL = 'file:./dev.db';
 
@@ -25,8 +26,7 @@ export function resolveDatabaseUrl(databaseUrl = process.env.DATABASE_URL ?? DEF
 
 export function createPrismaClient(databaseUrl?: string): PrismaClient {
   const url = resolveDatabaseUrl(databaseUrl);
-  const rawPoolSize = process.env.PRISMA_POOL_SIZE ? Number.parseInt(process.env.PRISMA_POOL_SIZE, 10) : NaN;
-  const concurrency = Number.isFinite(rawPoolSize) && rawPoolSize >= 1 && rawPoolSize <= 128 ? rawPoolSize : undefined;
+  const concurrency = parseOptionalEnvInt(process.env.PRISMA_POOL_SIZE, 1, 128);
   const adapter = new PrismaLibSql({
     url,
     ...(concurrency != null ? { concurrency } : {}),

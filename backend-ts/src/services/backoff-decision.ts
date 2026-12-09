@@ -22,6 +22,7 @@
 import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
 import type { AntiriskSubclass } from './publisher-failure.js';
 import { prisma as getPrisma } from './db-queries.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 
 // ── Backoff state (per-persona) ───────────────────────────
 
@@ -120,30 +121,27 @@ const MAX_BACKOFF_CAP_SECONDS = 86_400;
 
 function resolveBackoffCapSeconds(subclass: AntiriskSubclass): number {
   if (subclass === 'behavior_anomaly') {
-    const raw = Number.parseInt(
-      process.env.ANTIRISK_BACKOFF_CAP_BEHAVIOR_ANOMALY ?? '',
-      10,
+    return parseEnvInt(
+      process.env.ANTIRISK_BACKOFF_CAP_BEHAVIOR_ANOMALY,
+      DEFAULT_BACKOFF_CAP_BEHAVIOR_ANOMALY_SECONDS,
+      1,
+      MAX_BACKOFF_CAP_SECONDS,
     );
-    return Number.isFinite(raw) && raw > 0 && raw <= MAX_BACKOFF_CAP_SECONDS
-      ? raw
-      : DEFAULT_BACKOFF_CAP_BEHAVIOR_ANOMALY_SECONDS;
   }
   if (subclass === 'shadowban') {
-    const raw = Number.parseInt(
-      process.env.ANTIRISK_BACKOFF_CAP_SHADOWBAN ?? '',
-      10,
+    return parseEnvInt(
+      process.env.ANTIRISK_BACKOFF_CAP_SHADOWBAN,
+      DEFAULT_BACKOFF_CAP_SHADOWBAN_SECONDS,
+      1,
+      MAX_BACKOFF_CAP_SECONDS,
     );
-    return Number.isFinite(raw) && raw > 0 && raw <= MAX_BACKOFF_CAP_SECONDS
-      ? raw
-      : DEFAULT_BACKOFF_CAP_SHADOWBAN_SECONDS;
   }
-  const raw = Number.parseInt(
-    process.env.ANTIRISK_BACKOFF_CAP_RATE_LIMIT ?? '',
-    10,
+  return parseEnvInt(
+    process.env.ANTIRISK_BACKOFF_CAP_RATE_LIMIT,
+    DEFAULT_BACKOFF_CAP_RATE_LIMIT_SECONDS,
+    1,
+    MAX_BACKOFF_CAP_SECONDS,
   );
-  return Number.isFinite(raw) && raw > 0 && raw <= MAX_BACKOFF_CAP_SECONDS
-    ? raw
-    : DEFAULT_BACKOFF_CAP_RATE_LIMIT_SECONDS;
 }
 
 // ── Feature flag (L8 isolation) ───────────────────────────

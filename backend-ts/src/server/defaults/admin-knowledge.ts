@@ -1,4 +1,5 @@
 import { getPrisma } from '../../lib/prisma.js';
+import { parseEnvInt } from '../../lib/env-parse.js';
 import { getObservabilityDropCount } from '../../services/observability.js';
 import { buildCommentRouteContext } from '../comment-job-queries.js';
 import type {
@@ -223,8 +224,7 @@ export async function defaultAdminAuditSummary(input: {
   // performance F4 / reliability F2: 原全量 findMany 无 take/order, 表增长后 OOM + 响应延迟.
   // 加 env 守护 limit (默认 500, 上界 10000, NaN/越界回退默认) + order by created_at DESC
   // 取最近 N 条 (与 publisher.ts timeoutSeconds 同守护模式, Fix-Don't-Hide).
-  const limitRaw = Number.parseInt(process.env.ADMIN_AUDIT_SUMMARY_LIMIT ?? '500', 10);
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0 && limitRaw <= 10_000 ? limitRaw : 500;
+  const limit = parseEnvInt(process.env.ADMIN_AUDIT_SUMMARY_LIMIT, 500, 1, 10_000);
 
   const items = await prisma.operationAuditLog.findMany({
     where,

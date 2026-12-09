@@ -7,6 +7,7 @@
  */
 
 import type { SearchWebService, BuildSearchContextService } from './interfaces.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { ensureTraceId, recordObservabilityEvent } from './observability.js';
 
 function emitSearchProviderFailed(provider: string, error: unknown): void {
@@ -40,10 +41,8 @@ function loadSearchConfig(): SearchConfig | null {
   // NaN timeout 会即时 abort 导致空结果——两者都是 silent failure，与 llm-client/decider
   // 的 isFinite 守护标准一致。
   // F4: maxResults 加上界 10 (Google CSE num 硬限 10, Bing/SerpAPI 上限更低; 防 num=999999 上游 400/巨量返回 × 3 expand 内存放大)。
-  const maxResultsRaw = parseInt(process.env.SEARCH_MAX_RESULTS || '5', 10);
-  const maxResults = Number.isFinite(maxResultsRaw) && maxResultsRaw > 0 && maxResultsRaw <= 10 ? maxResultsRaw : 5;
-  const timeoutRaw = parseInt(process.env.SEARCH_TIMEOUT || '10000', 10);
-  const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && timeoutRaw <= 60_000 ? timeoutRaw : 10000;
+  const maxResults = parseEnvInt(process.env.SEARCH_MAX_RESULTS, 5, 1, 10);
+  const timeout = parseEnvInt(process.env.SEARCH_TIMEOUT, 10000, 1, 60_000);
 
   if (!apiKey) {
     return null;

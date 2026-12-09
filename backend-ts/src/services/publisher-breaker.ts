@@ -4,6 +4,7 @@
  */
 
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 
 interface CircuitBreaker {
   failureCount: number;
@@ -36,11 +37,9 @@ export function recordFailure(platform: string): void {
   // truthy so the `|| '3'` fallback does not apply), which would make the threshold
   // comparison always false and silently disable the circuit breaker (fail-open).
   // Guard with isFinite — invalid config keeps the documented default.
-  const thresholdRaw = parseInt(process.env.PUBLISHER_CIRCUIT_FAILURE_THRESHOLD || '3', 10);
-  const threshold = Number.isFinite(thresholdRaw) && thresholdRaw > 0 && thresholdRaw <= 100 ? thresholdRaw : 3;
+  const threshold = parseEnvInt(process.env.PUBLISHER_CIRCUIT_FAILURE_THRESHOLD, 3, 1, 100);
   if (breaker.failureCount >= threshold) {
-    const openSecondsRaw = parseInt(process.env.PUBLISHER_CIRCUIT_OPEN_SECONDS || '30', 10);
-    const openSeconds = Number.isFinite(openSecondsRaw) && openSecondsRaw > 0 && openSecondsRaw <= 3600 ? openSecondsRaw : 30;
+    const openSeconds = parseEnvInt(process.env.PUBLISHER_CIRCUIT_OPEN_SECONDS, 30, 1, 3600);
     breaker.openUntil = Date.now() + openSeconds * 1000;
     // H7 fix: circuit-breaker OPEN stdout-only 无 ObservabilityEvent 无 gate — 加 fire-and-forget
     // event 使 breaker 翻红可追溯 (平台级非 job 级, trace_id 用 ensureTraceId 占位, 非绑定单 comment).

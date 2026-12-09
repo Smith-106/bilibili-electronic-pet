@@ -12,6 +12,7 @@ import {
   listJobDatesStatusSince,
 } from '../services/db-queries.js';
 import type { RuntimeSettings } from '../server/contracts.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 
 export type AdminReportingRouteDependencies = {
   settings: RuntimeSettings;
@@ -191,11 +192,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
 
     // PERF-003 sibling: audit-log summary 聚合遍历完整结果集, 加 take 上界防 OOM (spec coding-conventions-012).
     // 完整 GROUP BY 重构见 issue. 同 handleDailyMetricsRoute metricsLimit env 守护.
-    const auditSummaryLimitRaw = Number.parseInt(process.env.DAILY_METRICS_LIMIT || '50000', 10);
-    const auditSummaryLimit =
-      Number.isFinite(auditSummaryLimitRaw) && auditSummaryLimitRaw > 0 && auditSummaryLimitRaw <= 200000
-        ? auditSummaryLimitRaw
-        : 50000;
+    const auditSummaryLimit = parseEnvInt(process.env.DAILY_METRICS_LIMIT, 50000, 1, 200000);
     const items = await listAuditLogs(where, { take: auditSummaryLimit, orderBy: false });
 
     const byAction: Record<string, number> = {};
@@ -229,9 +226,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     const startUtc = new Date(Date.now() - days * 24 * 3600 * 1000);
     // PERF-003: 双 findMany 无数据依赖, Promise.all 并行化; 加 take env 守护上界防 OOM
     // (spec coding-conventions-012). 完整 SQL GROUP BY date 重构见 issue (复杂, 需 libsql 验证).
-    const metricsLimitRaw = Number.parseInt(process.env.DAILY_METRICS_LIMIT || '50000', 10);
-    const metricsLimit =
-      Number.isFinite(metricsLimitRaw) && metricsLimitRaw > 0 && metricsLimitRaw <= 200000 ? metricsLimitRaw : 50000;
+    const metricsLimit = parseEnvInt(process.env.DAILY_METRICS_LIMIT, 50000, 1, 200000);
     const [comments, jobs] = await Promise.all([
       listCommentDatesSince(startUtc, metricsLimit),
       listJobDatesStatusSince(startUtc, metricsLimit),

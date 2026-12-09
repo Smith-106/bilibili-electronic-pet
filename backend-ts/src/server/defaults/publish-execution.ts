@@ -6,6 +6,7 @@ import {
   resolveCommentReplyIntentParts,
 } from '../../domain/publish/comment-reply-intent.js';
 import { getPrisma } from '../../lib/prisma.js';
+import { parseEnvInt } from '../../lib/env-parse.js';
 import { publishViaSidecarWebhook } from '../../platforms/sidecar-webhook.js';
 import { postReply } from '../../services/bilibili-client.js';
 import { isCompliancePassive } from '../../services/compliance-mode.js';
@@ -179,8 +180,7 @@ export async function defaultPublishGatewayReply(
     // 原无超时, 主机宕/DNS 失败时 fetch 挂起致 caller (gateway-publish) 等不到结果 → BullMQ
     // stall → redeliver → double-publish 窗口 (reliability F1). 复用同源 PUBLISHER_TIMEOUT_SECONDS
     // env (默认 15s, 上界 300s), NaN/越界守护与 publisher.ts 一致 (AbortSignal.timeout(NaN) 抛 RangeError).
-    const timeoutRaw = Number.parseInt(process.env.PUBLISHER_TIMEOUT_SECONDS || '15', 10);
-    const timeoutSeconds = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && timeoutRaw <= 300 ? timeoutRaw : 15;
+    const timeoutSeconds = parseEnvInt(process.env.PUBLISHER_TIMEOUT_SECONDS, 15, 1, 300);
 
     if (!webhookUrl) {
       return { published: false, reason: 'webhook_not_configured', status: 'failed' };

@@ -4,6 +4,7 @@
  */
 
 import type { MemoryContext } from '../app/memory/types.js';
+import { parseEnvFloat, parseEnvInt } from '../lib/env-parse.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 
 // ============================================================
@@ -63,18 +64,14 @@ function loadLLMConfig(): LLMConfig {
   // 守护 env 数值配置：非数字/越界值回退到默认，避免 NaN 进请求体或 setTimeout。
   // 与 decider.ts REPLY_BASE_PROBABILITY / publisher.ts 超时阈值同一 isFinite 守护标准。
   // F2: temperature 收紧到 0-1 (Claude API 官方范围, OpenAI 也接受 0-1; 旧的 0-2 会放行 Claude 拒绝的 >1 值)。
-  const tempRaw = parseFloat(process.env.LLM_TEMPERATURE || '0.7');
-  const temperature = Number.isFinite(tempRaw) && tempRaw >= 0 && tempRaw <= 1 ? tempRaw : 0.7;
+  const temperature = parseEnvFloat(process.env.LLM_TEMPERATURE, 0.7, 0, 1);
   // F3: maxTokens 加上界 8192 (model cap 量级, 防 per-token 计费经济 DoS + 超 cap API 400)。
-  const maxTokensRaw = parseInt(process.env.LLM_MAX_TOKENS || '150', 10);
-  const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 && maxTokensRaw <= 8192 ? maxTokensRaw : 150;
+  const maxTokens = parseEnvInt(process.env.LLM_MAX_TOKENS, 150, 1, 8192);
   // F1: timeoutMs 加上界 120000 (2min, 防单次挂起 LLM 调用 × retries 长期阻塞 worker 饥饿)。
-  const timeoutRaw = parseInt(process.env.LLM_TIMEOUT || '30000', 10);
-  const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && timeoutRaw <= 120000 ? timeoutRaw : 30000;
+  const timeoutMs = parseEnvInt(process.env.LLM_TIMEOUT, 30000, 1, 120000);
   // F5/F6: retries 下界 ≥1 (顺修 pre-existing throw undefined: retries=0 循环不执行 lastError 仍 undefined),
   // 上界降到 4 (对未限速外部 API 防滥用, 指数退避末次 8s 可接受)。
-  const retriesRaw = parseInt(process.env.LLM_RETRIES || '2', 10);
-  const retries = Number.isFinite(retriesRaw) && retriesRaw >= 1 && retriesRaw <= 4 ? retriesRaw : 2;
+  const retries = parseEnvInt(process.env.LLM_RETRIES, 2, 1, 4);
 
   switch (provider) {
     case 'openai':

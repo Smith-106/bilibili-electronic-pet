@@ -55,6 +55,40 @@ export default tseslint.config(
     },
   },
   {
+    // ISS-011: 禁止在 src/** 直接对 process.env 做无界 parseInt/parseFloat/Number 解析，
+    // 以及禁止在 HTTP 响应 .send() 中透传 err/error.message（CWE-209）。
+    files: ['src/**/*.ts'],
+    ignores: ['src/lib/env-parse.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "Identifier[name=/^(captcha|slider|bypass)$/i]",
+          message:
+            'Legal red-line (L9): captcha/slider/bypass identifiers are forbidden — the bot must not implement captcha-solving, slider-bypass, or any anti-antirisk evasion. See TASK-006.',
+        },
+        {
+          selector:
+            'CallExpression[callee.name=/^(parseInt|parseFloat|Number)$/] MemberExpression[object.object.name="process"][object.property.name="env"]',
+          message:
+            'ISS-011: Use bounded parseEnvInt / parseEnvFloat / parseOptionalEnvInt from lib/env-parse.ts instead of raw parseInt/parseFloat/Number on process.env.',
+        },
+        {
+          selector:
+            'CallExpression[callee.object.name="Number"][callee.property.name=/^(parseInt|parseFloat)$/] MemberExpression[object.object.name="process"][object.property.name="env"]',
+          message:
+            'ISS-011: Use bounded parseEnvInt / parseEnvFloat / parseOptionalEnvInt from lib/env-parse.ts instead of raw Number.parseInt/parseFloat on process.env.',
+        },
+        {
+          selector:
+            'CallExpression[callee.property.name="send"] MemberExpression[object.name=/^(err|error)$/i][property.name="message"]',
+          message:
+            'ISS-011 (CWE-209): Do not leak raw err.message / error.message directly inside HTTP reply.send(). Return a normalized safe error code.',
+        },
+      ],
+    },
+  },
+  {
     files: ['test/**/*.{js,ts}'],
     languageOptions: {
       globals: {

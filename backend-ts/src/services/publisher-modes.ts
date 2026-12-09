@@ -4,6 +4,7 @@
  */
 
 import type { PublishReason } from '../domain/publish/types.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { postReply, verifyReplyVisible } from './bilibili-client.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
@@ -113,8 +114,7 @@ export async function publishWebhook(
   // isFinite — invalid config keeps the documented 15s default.
   // review-odyssey 002: 加上界 300 (5min, webhook 单次超时封顶, 防挂起 × 重试长期阻塞 worker,
   // 与 llm-client timeoutMs 上界守护同标准)。
-  const timeoutRaw = parseInt(process.env.PUBLISHER_TIMEOUT_SECONDS || '15', 10);
-  const timeoutSeconds = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && timeoutRaw <= 300 ? timeoutRaw : 15;
+  const timeoutSeconds = parseEnvInt(process.env.PUBLISHER_TIMEOUT_SECONDS, 15, 1, 300);
   const timeout = timeoutSeconds * 1000;
   const now = new Date();
 

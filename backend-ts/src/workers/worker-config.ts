@@ -2,6 +2,8 @@
  * Worker configuration types and defaults
  */
 
+import { parseEnvInt } from '../lib/env-parse.js';
+
 export type WorkerRetryConfig = {
   maxRetries: number;
   retryBackoff: number; // seconds
@@ -27,8 +29,8 @@ export type WorkerConfig = WorkerRetryConfig & WorkerKillSwitchConfig;
  */
 export function buildDefaultWorkerRetryConfig(): WorkerRetryConfig {
   return {
-    maxRetries: process.env.WORKER_MAX_RETRIES ? Number(process.env.WORKER_MAX_RETRIES) : 3,
-    retryBackoff: process.env.WORKER_RETRY_BACKOFF ? Number(process.env.WORKER_RETRY_BACKOFF) : 2,
+    maxRetries: parseEnvInt(process.env.WORKER_MAX_RETRIES, 3, 0, 20),
+    retryBackoff: parseEnvInt(process.env.WORKER_RETRY_BACKOFF, 2, 0, 300),
     retryJitter: process.env.WORKER_RETRY_JITTER !== 'false',
   };
 }

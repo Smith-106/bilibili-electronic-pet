@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 import { disconnectPrisma } from '../lib/prisma.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { resolvePlatformPollingRuntime } from '../platforms/registry.js';
 import { buildWorkerServices } from '../services/index.js';
 import { isEncryptionAvailable } from '../services/credential-crypto.js';
@@ -94,9 +95,7 @@ export async function main(): Promise<void> {
   // never keeps the event loop alive on its own (worker keeps itself alive via the
   // BullMQ worker + polling scheduler below). not_logged_in → fail-closed
   // recordAntiriskSignal + readiness auth_probe_healthy gate red.
-  const probeIntervalRaw = Number.parseInt(process.env.PROBE_AUTH_INTERVAL_SECONDS || '3600', 10);
-  const probeIntervalSeconds =
-    Number.isFinite(probeIntervalRaw) && probeIntervalRaw >= 10 && probeIntervalRaw <= 86400 ? probeIntervalRaw : 3600;
+  const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
   const probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
       // OBS-002: probe scheduler wrapper catch 原仅 console (probe-scheduler 内部已发 event,

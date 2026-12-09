@@ -9,6 +9,7 @@ import type { PrismaClient } from '@prisma/client';
 import { Prisma } from '@prisma/client';
 
 import { getPrisma } from '../lib/prisma.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { loadBilibiliRuntimeConfig, type BilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 
@@ -21,10 +22,7 @@ const DEFAULT_POLL_VIDEO_BATCH_SIZE = 200;
 const MAX_POLL_VIDEO_BATCH_SIZE = 1000;
 
 function resolvePollVideoBatchSize(): number {
-  const raw = Number.parseInt(process.env.POLL_VIDEO_BATCH_SIZE || String(DEFAULT_POLL_VIDEO_BATCH_SIZE), 10);
-  return Number.isFinite(raw) && raw > 0 && raw <= MAX_POLL_VIDEO_BATCH_SIZE
-    ? raw
-    : DEFAULT_POLL_VIDEO_BATCH_SIZE;
+  return parseEnvInt(process.env.POLL_VIDEO_BATCH_SIZE, DEFAULT_POLL_VIDEO_BATCH_SIZE, 1, MAX_POLL_VIDEO_BATCH_SIZE);
 }
 
 class HttpStatusError extends Error {

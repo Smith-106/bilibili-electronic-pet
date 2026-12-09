@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 
 import { getPrisma } from '../lib/prisma.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { decrypt } from './credential-crypto.js';
 import { ensureTraceId, recordObservabilityEvent } from './observability.js';
 
@@ -45,8 +46,7 @@ type ActiveBilibiliCredential = {
 };
 
 function readIntegerEnv(name: string, fallback: number, min: number, max: number): number {
-  const parsed = Number.parseInt(process.env[name] ?? '', 10);
-  return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+  return parseEnvInt(process.env[name], fallback, min, max);
 }
 
 function buildCommonConfig(): Omit<

@@ -1,4 +1,5 @@
 import { createMemoryRepository, type MemoryRepository } from '../../infra/db/repositories/memory-repository.js';
+import { parseEnvFloat, parseEnvInt } from '../../lib/env-parse.js';
 import type {
   CreateMemorySpaceInput,
   ListIdentityLinkOptions,
@@ -20,12 +21,9 @@ const DEFAULT_MEMORY_RECALL_LIMIT = 20;
 const MAX_MEMORY_RECALL_LIMIT = 1000;
 
 function resolveMemoryRecallLimit(): number {
-  const raw = parseInt(process.env.MEMORY_RECALL_LIMIT || String(DEFAULT_MEMORY_RECALL_LIMIT), 10);
-  if (!Number.isFinite(raw) || raw <= 0) {
-    return DEFAULT_MEMORY_RECALL_LIMIT;
-  }
-  // 上界防误配超大值绕过截断意图 (C-003 防 context window 爆).
-  return raw > MAX_MEMORY_RECALL_LIMIT ? MAX_MEMORY_RECALL_LIMIT : raw;
+  return parseEnvInt(process.env.MEMORY_RECALL_LIMIT, DEFAULT_MEMORY_RECALL_LIMIT, 1, MAX_MEMORY_RECALL_LIMIT, {
+    overflow: 'clamp-max',
+  });
 }
 
 // G4 可信度阈值过滤 (TASK-M3-004): MEMORY_CONFIDENCE_THRESHOLD 控制 recall 只召回高可信度记忆.
@@ -35,14 +33,9 @@ function resolveMemoryRecallLimit(): number {
 const DEFAULT_MEMORY_CONFIDENCE_THRESHOLD = 0;
 
 function resolveConfidenceThreshold(): number {
-  const raw = Number(process.env.MEMORY_CONFIDENCE_THRESHOLD ?? String(DEFAULT_MEMORY_CONFIDENCE_THRESHOLD));
-  if (!Number.isFinite(raw) || raw < 0) {
-    return DEFAULT_MEMORY_CONFIDENCE_THRESHOLD;
-  }
-  if (raw > 1) {
-    return 1;
-  }
-  return raw;
+  return parseEnvFloat(process.env.MEMORY_CONFIDENCE_THRESHOLD, DEFAULT_MEMORY_CONFIDENCE_THRESHOLD, 0, 1, {
+    overflow: 'clamp-max',
+  });
 }
 
 /**

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { DuplicateKeyError } from '../lib/duplicate-key-error.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import {
   activateBilibiliCredential,
   countBilibiliCredentials,
@@ -190,8 +191,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
 
   app.get('/api/admin/bilibili/credentials', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
-    const credLimitRaw = Number.parseInt(process.env.BILIBILI_CREDENTIAL_LIST_LIMIT || '100', 10);
-    const credLimit = Number.isFinite(credLimitRaw) && credLimitRaw > 0 && credLimitRaw <= 1000 ? credLimitRaw : 100;
+    const credLimit = parseEnvInt(process.env.BILIBILI_CREDENTIAL_LIST_LIMIT, 100, 1, 1000);
     const items = await listBilibiliCredentials(credLimit);
 
     return reply.send({

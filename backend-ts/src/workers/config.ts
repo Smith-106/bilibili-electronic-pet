@@ -2,6 +2,8 @@
  * Redis connection configuration for worker queues
  */
 
+import { parseEnvInt } from '../lib/env-parse.js';
+
 export type RedisConnectionConfig = {
   host: string;
   port: number;
@@ -12,14 +14,11 @@ export type RedisConnectionConfig = {
 };
 
 export function buildRedisConnectionConfig(): RedisConnectionConfig {
-  const port = Number.parseInt(process.env.REDIS_PORT ?? '', 10);
-  const db = Number.parseInt(process.env.REDIS_DB ?? '', 10);
-
   return {
     host: process.env.REDIS_HOST ?? 'localhost',
-    port: Number.isFinite(port) && port >= 1 && port <= 65535 ? port : 6379,
+    port: parseEnvInt(process.env.REDIS_PORT, 6379, 1, 65535),
     password: process.env.REDIS_PASSWORD ?? undefined,
-    db: Number.isFinite(db) && db >= 0 && db <= 15 ? db : 0,
+    db: parseEnvInt(process.env.REDIS_DB, 0, 0, 15),
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
   };

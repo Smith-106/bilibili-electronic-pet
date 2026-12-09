@@ -23,23 +23,18 @@
  */
 
 import { probeBilibiliAuth } from './bilibili-client.js';
+import { parseEnvInt } from '../lib/env-parse.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { isCompliancePassive } from './compliance-mode.js';
 
 // 14 天观察期上限 (L6)：固定作上限 + 信号作提前退出条件。阈值 DD-03 待 SME+运营。
 // SEC-003 fix: 下界校验 fail-closed — 非法值 (<1) 退回保守默认 14, 不允许 0/负值使窗口失效.
-const rawWarmupDays = Number.parseInt(process.env.WARMUP_WINDOW_DAYS ?? '14', 10);
-export const WARMUP_WINDOW_DAYS =
-  Number.isFinite(rawWarmupDays) && rawWarmupDays >= 1 && rawWarmupDays <= 365 ? rawWarmupDays : 14;
+export const WARMUP_WINDOW_DAYS = parseEnvInt(process.env.WARMUP_WINDOW_DAYS, 14, 1, 365);
 
 // 保守占位：14 天内最小连续健康 probe 次数才断言存活。DD-03 可调。
 // SEC-003 fix: 下界校验 — 非法值 (<1 或 >1000) 退回默认 4.
-const rawMinHealthyProbes = Number.parseInt(process.env.MIN_HEALTHY_PROBES_FOR_WARMUP ?? '4', 10);
-const MIN_HEALTHY_PROBES_FOR_WARMUP =
-  Number.isFinite(rawMinHealthyProbes) && rawMinHealthyProbes >= 1 && rawMinHealthyProbes <= 1000
-    ? rawMinHealthyProbes
-    : 4;
+const MIN_HEALTHY_PROBES_FOR_WARMUP = parseEnvInt(process.env.MIN_HEALTHY_PROBES_FOR_WARMUP, 4, 1, 1000);
 
 const WARMUP_WINDOW_MS = WARMUP_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
