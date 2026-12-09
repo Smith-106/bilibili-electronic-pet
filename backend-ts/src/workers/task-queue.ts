@@ -111,15 +111,22 @@ export function createTaskWorker<P extends BaseTaskPayload>(
   });
 
   worker.on('failed', (job: Job<P> | undefined, error: Error) => {
-    // OBS-001: BullMQ 移入 failed-set 的 job 绕过 processor 的 job_finished 路径,
-    // worker 生命周期失败原仅 console, 不可从统一 observability 流追踪.
-    // 补 fire-and-forget event 使终态 job 失败可见 (对齐 bilibili-poller:360 pattern).
+    // OBS-001 + IMP-H22: BullMQ 移入 failed-set 的 job 绕过 processor 的 job_finished 路径,
+    // 关联 job.data.trace_id 与 comment_id/attempts 使终态失败与全链路 trace 对齐.
+    const jobData = job?.data as Record<string, unknown> | undefined;
+    const rawTraceId =
+      typeof jobData?.trace_id === 'string' && jobData.trace_id.trim() ? jobData.trace_id.trim() : undefined;
+    const commentId = typeof jobData?.comment_id === 'string' ? jobData.comment_id : undefined;
     void recordObservabilityEvent({
       event_type: 'worker_job_failed',
-      trace_id: ensureTraceId(),
+      trace_id: ensureTraceId(rawTraceId),
+      comment_id: commentId,
       status: 'failed',
       metadata: {
         job_id: job?.id,
+        comment_id: commentId ?? null,
+        attempts_made: job?.attemptsMade ?? null,
+        max_attempts: job?.opts?.attempts ?? null,
         error_class: error.constructor.name,
         message: error.message,
         retryable: error instanceof RetryableWorkerError,
@@ -141,6 +148,35 @@ export function createTaskWorker<P extends BaseTaskPayload>(
     } else {
       console.error(`[Worker] Job ${job?.id} failed (unexpected):`, error);
     }
+  });
+
+  worker.on('stalled', (jobId: string) => {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        message: 'worker_job_stalled',
+        queue: queueName,
+        job_id: jobId,
+      }),
+    );
+    void recordObservabilityEvent({
+      event_type: 'worker_job_stalled',
+      trace_id: ensureTraceId(),
+      status: 'degraded',
+      metadata: {
+        queue: queueName,
+        job_id: jobId,
+      },
+    }).catch((err: unknown) => {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          message: 'worker_job_stalled_event_record_failed',
+          job_id: jobId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
   });
 
   worker.on('error', (error: Error) => {

@@ -206,6 +206,14 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
           },
   });
 
+  const requestTraceIds = new WeakMap<object, string>();
+  app.addHook('onRequest', async (request, reply) => {
+    const incomingTraceId = getHeaderValue(request.headers['x-trace-id']).trim();
+    const traceId = ensureTraceId(incomingTraceId || undefined);
+    requestTraceIds.set(request, traceId);
+    reply.header('x-trace-id', traceId);
+  });
+
   // security (review-odyssey ISS-002 F1, CWE-209): 默认 Fastify error handler 会把原始
   // error.message 序列化进 HTTP body — 对非 P2002 rethrow 的 Prisma error (SQLITE_BUSY/P2003/
   // 连接丢失) 会泄露表名/约束名/字段名/schema 信息给客户端. 全局 setErrorHandler:
@@ -215,7 +223,8 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   app.setErrorHandler((error, request, reply) => {
     const statusCode = (error as { statusCode?: number }).statusCode;
     const errorClass = error instanceof Error ? error.constructor.name : typeof error;
-    const traceId = ensureTraceId(getHeaderValue(request.headers['x-trace-id']).trim() || undefined);
+    const traceId =
+      requestTraceIds.get(request) ?? ensureTraceId(getHeaderValue(request.headers['x-trace-id']).trim() || undefined);
     const routePath = request.routeOptions?.url || request.url.split('?')[0];
     if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
       // SEC-007: 仅 Fastify schema 验证错 (error.validation) 回显 message (安全, 框架生成).

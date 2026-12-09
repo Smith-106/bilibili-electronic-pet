@@ -21,6 +21,7 @@ type RetryJobInput = {
   styleProfile?: string;
   roleProfile?: string;
   roleCardKey?: string;
+  traceId?: string;
 };
 
 type ApproveJobInput = {
@@ -29,6 +30,7 @@ type ApproveJobInput = {
   styleProfile?: string;
   roleProfile?: string;
   roleCardKey?: string;
+  traceId?: string;
 };
 
 type RetryJobResult = { ok: boolean; requeued: boolean; job_id: number; trace_id: string; error?: string };
@@ -65,7 +67,7 @@ type CommentJobActionDeps = {
 };
 
 async function retryJob(deps: CommentJobActionDeps, input: RetryJobInput): Promise<RetryJobResult> {
-  const traceId = deps.createTraceId();
+  const traceId = deps.createTraceId(input.traceId);
   const prisma = deps.getPrisma();
   const job = await prisma.replyJob.findUnique({ where: { id: input.jobId } });
   if (!job) {
@@ -112,7 +114,7 @@ async function retryJob(deps: CommentJobActionDeps, input: RetryJobInput): Promi
 }
 
 async function approveJob(deps: CommentJobActionDeps, input: ApproveJobInput): Promise<ApproveJobResult> {
-  const traceId = deps.createTraceId();
+  const traceId = deps.createTraceId(input.traceId);
   const prisma = deps.getPrisma();
 
   const job = await prisma.replyJob.findUnique({ where: { id: input.jobId } });
@@ -286,7 +288,7 @@ async function approveJobsBatch(deps: CommentJobActionDeps, input: { jobIds: num
 
   for (const jobId of input.jobIds) {
     try {
-      const result = await approveJob(deps, { jobId, overrideReplyText: undefined });
+      const result = await approveJob(deps, { jobId, overrideReplyText: undefined, traceId });
       success++;
       results.push({ job_id: jobId, ok: true, status: result.status });
     } catch (err: unknown) {
@@ -328,7 +330,7 @@ async function retryJobsBatch(
 
   for (const jobId of input.jobIds) {
     try {
-      const result = await retryJob(deps, { jobId, forceLong: input.forceLong });
+      const result = await retryJob(deps, { jobId, forceLong: input.forceLong, traceId });
       if (result.requeued) {
         success++;
         results.push({ job_id: jobId, ok: true, requeued: true });

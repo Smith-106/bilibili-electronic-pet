@@ -103,6 +103,7 @@ export async function publishSimulated(
 export async function publishWebhook(
   commentId: string,
   replyText: string,
+  traceId?: string,
 ): Promise<PublishTuple> {
   const webhookUrl = process.env.PUBLISHER_WEBHOOK_URL;
   const webhookToken = process.env.PUBLISHER_WEBHOOK_TOKEN;
@@ -128,11 +129,19 @@ export async function publishWebhook(
     if (webhookToken) {
       headers['Authorization'] = `Bearer ${webhookToken}`;
     }
+    const normalizedTraceId = typeof traceId === 'string' && traceId.trim() ? traceId.trim() : undefined;
+    if (normalizedTraceId) {
+      headers['X-Trace-Id'] = normalizedTraceId;
+    }
 
     const response = await fetch(webhookUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ comment_id: commentId, reply_text: replyText }),
+      body: JSON.stringify({
+        comment_id: commentId,
+        reply_text: replyText,
+        ...(normalizedTraceId ? { trace_id: normalizedTraceId } : {}),
+      }),
       signal: AbortSignal.timeout(timeout),
     });
 

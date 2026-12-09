@@ -246,7 +246,7 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
         result = await publishSimulated(context, replyText);
         break;
       case 'webhook':
-        result = await publishWebhook(commentId, replyText);
+        result = await publishWebhook(commentId, replyText, intent.traceId);
         break;
       case 'real_publish':
       default:

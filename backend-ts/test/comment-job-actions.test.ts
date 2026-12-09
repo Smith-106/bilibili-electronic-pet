@@ -725,4 +725,27 @@ describe('comment job action helpers', () => {
       }),
     );
   });
+
+  it('propagates parent batch traceId to child retryJob calls (IMP-H22)', async () => {
+    let seq = 0;
+    const { deps, prisma } = buildDeps(undefined, {
+      createTraceId: vi.fn((preferred?: string) => preferred || `trace-batch-${++seq}`),
+    });
+    prisma.replyJob.findUnique
+      .mockResolvedValueOnce(buildReplyJob({ id: 10 }))
+      .mockResolvedValueOnce(buildReplyJob({ id: 11 }));
+    const helpers = createCommentJobActionHelpers(deps);
+
+    const result = await helpers.retryJobsBatch({ jobIds: [10, 11] });
+
+    expect(result.trace_id).toBe('trace-batch-1');
+    expect(deps.enqueueCommentEventJob).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ trace_id: 'trace-batch-1' }),
+    );
+    expect(deps.enqueueCommentEventJob).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ trace_id: 'trace-batch-1' }),
+    );
+  });
 });

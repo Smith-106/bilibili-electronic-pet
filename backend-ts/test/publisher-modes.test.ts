@@ -269,8 +269,13 @@ describe('publisher mode coverage', () => {
         headers: {
           'Content-Type': 'application/json',
           Authorization: 'Bearer webhook-token',
+          'X-Trace-Id': 'trace-publisher-modes-1',
         },
-        body: JSON.stringify({ comment_id: 'comment-1', reply_text: 'reply text' }),
+        body: JSON.stringify({
+          comment_id: 'comment-1',
+          reply_text: 'reply text',
+          trace_id: 'trace-publisher-modes-1',
+        }),
       }),
     );
   });
@@ -293,6 +298,7 @@ describe('publisher mode coverage', () => {
       expect.objectContaining({
         headers: {
           'Content-Type': 'application/json',
+          'X-Trace-Id': 'trace-publisher-modes-1',
         },
       }),
     );
