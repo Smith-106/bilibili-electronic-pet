@@ -8,6 +8,7 @@ import {
 import { getPrisma } from '../../lib/prisma.js';
 import { publishViaSidecarWebhook } from '../../platforms/sidecar-webhook.js';
 import { postReply } from '../../services/bilibili-client.js';
+import { isCompliancePassive } from '../../services/compliance-mode.js';
 import type {
   PublishExecutionResult,
   PublishFinalizeInput,
@@ -145,11 +146,15 @@ export async function defaultPublishGatewayReply(
   input: PublishGatewayInput,
 ): Promise<PublishExecutionResult> {
   const normalizedMode = normalizePublishMode(settings.publisherMode);
+  const effectiveMode =
+    isCompliancePassive() && (normalizedMode === 'native_bilibili' || normalizedMode === 'real_publish')
+      ? 'webhook'
+      : normalizedMode;
   const publishedAt = new Date();
   const intent = buildGatewayPublishIntent(input);
   const { commentId, replyText } = resolveCommentReplyIntentParts(intent);
 
-  if (normalizedMode === 'manual_queue') {
+  if (effectiveMode === 'manual_queue') {
     return {
       published: true,
       reason: 'manual_queued',
@@ -158,7 +163,7 @@ export async function defaultPublishGatewayReply(
     };
   }
 
-  if (normalizedMode === 'simulated') {
+  if (effectiveMode === 'simulated') {
     return {
       published: true,
       reason: 'simulated',
@@ -167,7 +172,7 @@ export async function defaultPublishGatewayReply(
     };
   }
 
-  if (normalizedMode === 'webhook') {
+  if (effectiveMode === 'webhook') {
     const webhookUrl = process.env.PUBLISHER_WEBHOOK_URL;
     const webhookToken = process.env.PUBLISHER_WEBHOOK_TOKEN;
     // Fix-Don't-Hide + 与 publisher.ts:538 worker webhook 路径对齐 — gateway HTTP 路径 webhook fetch
@@ -227,7 +232,7 @@ export async function defaultPublishGatewayReply(
     }
   }
 
-  if (normalizedMode === 'native_bilibili' || normalizedMode === 'real_publish') {
+  if (effectiveMode === 'native_bilibili' || effectiveMode === 'real_publish') {
     if (!settings.bilibiliEnabled || !settings.bilibiliPublishEnabled) {
       return {
         published: false,

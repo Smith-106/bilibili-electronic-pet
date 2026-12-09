@@ -130,6 +130,9 @@ vi.mock('../src/services/observability.js', async (importOriginal) => {
 const { publishIntentWithResult, __resetStageReadyResolverForTest } = await import(
   '../src/services/publisher.js'
 );
+const { defaultPublishGatewayReply } = await import(
+  '../src/server/defaults/publish-execution.js'
+);
 const { __resetObservabilityBufferForTest } = await import('../src/services/observability.js');
 
 const publisherTrackedEnv = [
@@ -704,5 +707,99 @@ describe('readiness compliance signal (TASK-003, G3 ISS-001)', () => {
     const body = response.json();
 
     expect(body.delivery_signals.compliance_mode).toBe('passive');
+  });
+});
+
+describe('gateway publish compliance override (IMP-C03)', () => {
+  const originalCompliance = process.env.COMPLIANCE_MODE;
+  const originalWebhookUrl = process.env.PUBLISHER_WEBHOOK_URL;
+
+  beforeEach(() => {
+    delete process.env.COMPLIANCE_MODE;
+    delete process.env.PUBLISHER_WEBHOOK_URL;
+    postReplyMock.mockReset();
+  });
+
+  afterEach(() => {
+    if (originalCompliance === undefined) {
+      delete process.env.COMPLIANCE_MODE;
+    } else {
+      process.env.COMPLIANCE_MODE = originalCompliance;
+    }
+    if (originalWebhookUrl === undefined) {
+      delete process.env.PUBLISHER_WEBHOOK_URL;
+    } else {
+      process.env.PUBLISHER_WEBHOOK_URL = originalWebhookUrl;
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('forces webhook mode and never calls postReply when COMPLIANCE_MODE=passive with real_publish or native_bilibili', async () => {
+    process.env.COMPLIANCE_MODE = 'passive';
+    process.env.PUBLISHER_WEBHOOK_URL = 'https://webhook.example.test/reply';
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ published: true, reason: 'webhook_published' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const publisherMode of ['real_publish', 'native_bilibili']) {
+      const settings = buildComplianceSettings({
+        publisherMode,
+        bilibiliEnabled: true,
+        bilibiliPublishEnabled: true,
+      });
+      const result = await defaultPublishGatewayReply(settings, {
+        commentId: 'bili-c-1',
+        replyText: 'hello',
+        forcePublish: false,
+        source: 'gateway-test',
+        traceId: 'trace-gw-1',
+      });
+
+      expect(result.published).toBe(true);
+      expect(result.reason).toBe('webhook_published');
+      expect(postReplyMock).not.toHaveBeenCalled();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns webhook_not_configured instead of calling postReply when COMPLIANCE_MODE=passive and webhook url is unset', async () => {
+    process.env.COMPLIANCE_MODE = 'passive';
+    const settings = buildComplianceSettings({
+      publisherMode: 'real_publish',
+      bilibiliEnabled: true,
+      bilibiliPublishEnabled: true,
+    });
+    const result = await defaultPublishGatewayReply(settings, {
+      commentId: 'bili-c-2',
+      replyText: 'hello',
+      forcePublish: false,
+      source: 'gateway-test',
+      traceId: 'trace-gw-2',
+    });
+
+    expect(result.published).toBe(false);
+    expect(result.reason).toBe('webhook_not_configured');
+    expect(postReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('still calls postReply when COMPLIANCE_MODE=off (backward compatible)', async () => {
+    postReplyMock.mockResolvedValue({ success: true, rpid: '999' });
+    const settings = buildComplianceSettings({
+      publisherMode: 'real_publish',
+      bilibiliEnabled: true,
+      bilibiliPublishEnabled: true,
+    });
+    const result = await defaultPublishGatewayReply(settings, {
+      commentId: 'bili-c-3',
+      replyText: 'hello',
+      forcePublish: false,
+      source: 'gateway-test',
+      traceId: 'trace-gw-3',
+    });
+
+    expect(result.published).toBe(true);
+    expect(postReplyMock).toHaveBeenCalledTimes(1);
   });
 });
