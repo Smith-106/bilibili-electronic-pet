@@ -150,7 +150,7 @@
   --secondary: oklch(0.925 0.018 78);
   --secondary-foreground: oklch(0.32 0.032 58);
   --muted: oklch(0.925 0.014 78);
-  --muted-foreground: oklch(0.46 0.028 60);
+  --muted-foreground: oklch(0.41 0.03 58);
   --accent: oklch(0.90 0.028 72);
   --accent-foreground: oklch(0.30 0.035 58);
   --destructive: oklch(0.50 0.20 25);
@@ -165,18 +165,18 @@
   --error: oklch(0.46 0.17 25);
   --info: oklch(0.44 0.11 250);
 
-  --badge-success-bg: oklch(0.94 0.028 150);
-  --badge-success-fg: oklch(0.41 0.11 150);
-  --badge-danger-bg: oklch(0.94 0.028 25);
-  --badge-danger-fg: oklch(0.44 0.16 25);
-  --badge-warning-bg: oklch(0.94 0.04 80);
-  --badge-warning-fg: oklch(0.43 0.12 70);
-  --badge-info-bg: oklch(0.94 0.022 250);
-  --badge-info-fg: oklch(0.42 0.11 250);
-  --badge-muted-bg: oklch(0.92 0.014 78);
-  --badge-muted-fg: oklch(0.44 0.025 60);
-  --risk-flag-bg: oklch(0.945 0.035 70);
-  --risk-flag-fg: oklch(0.44 0.13 45);
+  --badge-success-bg: oklch(0.89 0.068 152);
+  --badge-success-fg: oklch(0.32 0.115 152);
+  --badge-danger-bg: oklch(0.89 0.072 24);
+  --badge-danger-fg: oklch(0.37 0.165 24);
+  --badge-warning-bg: oklch(0.88 0.095 82);
+  --badge-warning-fg: oklch(0.35 0.125 64);
+  --badge-info-bg: oklch(0.89 0.06 245);
+  --badge-info-fg: oklch(0.34 0.12 245);
+  --badge-muted-bg: oklch(0.88 0.022 74);
+  --badge-muted-fg: oklch(0.37 0.032 58);
+  --risk-flag-bg: oklch(0.89 0.085 55);
+  --risk-flag-fg: oklch(0.36 0.145 42);
 
   --sidebar: oklch(0.945 0.016 78);
   --sidebar-foreground: oklch(0.32 0.032 58);

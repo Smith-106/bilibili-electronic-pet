@@ -138,13 +138,28 @@ export function PetCorePage() {
           )}
         </section>
 
-        {/* Companion Summary — 避免 lg 三列下内层再三列导致数值挤压 */}
+        {/* Companion Summary — 避免三列卡片内部再三列导致文本溢出 */}
         <section className="space-y-4 rounded-xl border bg-card p-6 shadow-(--shadow-card)">
           <h2 className="text-base font-semibold">伙伴摘要</h2>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
-            <StatCard label="宠物名" value={String(companion.petName || '-')} className="border-0 bg-muted/40 shadow-none" />
-            <StatCard label="循环模式" value={String(companion.loopMode || '-')} className="border-0 bg-muted/40 shadow-none" />
-            <StatCard label="状态来源" value={String(companion.adapterLabel || '-')} className="border-0 bg-muted/40 shadow-none" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <StatCard
+              label="宠物名"
+              value={String(companion.petName || '-')}
+              className="border-0 bg-muted/40 shadow-none"
+              valueClassName="text-base font-semibold break-words"
+            />
+            <StatCard
+              label="循环模式"
+              value={String(companion.loopMode || '-')}
+              className="border-0 bg-muted/40 shadow-none"
+              valueClassName="text-base font-semibold break-words"
+            />
+            <StatCard
+              label="状态来源"
+              value={String(companion.adapterLabel || '-')}
+              className="border-0 bg-muted/40 shadow-none sm:col-span-2"
+              valueClassName="text-base font-semibold break-words"
+            />
           </div>
           {Boolean(companion.statusLine) && (
             <p className="break-words text-sm text-muted-foreground">{String(companion.statusLine)}</p>

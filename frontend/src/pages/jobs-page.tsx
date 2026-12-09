@@ -219,7 +219,7 @@ export function JobsPage() {
               aria-pressed={active}
               onClick={() => applyStatus(opt.value)}
               className={cn(
-                'inline-flex min-h-9 items-center rounded-full border px-3.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring',
+                'inline-flex min-h-11 sm:min-h-9 items-center rounded-full border px-3.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring',
                 active
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-card text-muted-foreground hover:border-input hover:bg-accent hover:text-foreground',

@@ -35,7 +35,7 @@ export function StatusBadge({ status }: { status: string | null | undefined }) {
   const colorCls = STATUS_COLORS[status] || MUTED_COLORS
 
   return (
-    <Badge variant={info.variant} className={colorCls}>
+    <Badge variant={info.variant} className={`max-w-[160px] truncate ${colorCls}`} title={info.label}>
       {info.label}
     </Badge>
   )

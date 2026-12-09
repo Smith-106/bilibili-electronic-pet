@@ -222,7 +222,7 @@ test('admin login page renders cleanly when unauthenticated', async ({ page }) =
   await page.goto('/');
 
   await expect(page.getByRole('heading', { level: 1, name: 'Bili Pet 管理面板' })).toBeVisible();
-  await expect(page.getByLabel('API Key')).toBeVisible();
+  await expect(page.getByLabel('API Key', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '登录' })).toBeDisabled();
 });
 

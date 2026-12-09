@@ -281,7 +281,7 @@ export function DashboardPage() {
                     <TableHead className="whitespace-nowrap">ID</TableHead>
                     <TableHead className="whitespace-nowrap">状态</TableHead>
                     <TableHead>评论摘要</TableHead>
-                    <TableHead className="whitespace-nowrap">时间</TableHead>
+                    <TableHead className="hidden whitespace-nowrap sm:table-cell">时间</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -304,10 +304,10 @@ export function DashboardPage() {
                         <TableCell className="whitespace-nowrap">
                           <StatusBadge status={j.status} />
                         </TableCell>
-                        <TableCell className="max-w-xs truncate text-sm" title={j.comment_text ?? undefined}>
+                        <TableCell className="max-w-[140px] truncate text-sm sm:max-w-xs" title={j.comment_text ?? undefined}>
                           {j.comment_text || '-'}
                         </TableCell>
-                        <TableCell className="whitespace-nowrap">
+                        <TableCell className="hidden whitespace-nowrap sm:table-cell">
                           <Timestamp value={j.created_at} />
                         </TableCell>
                       </TableRow>
