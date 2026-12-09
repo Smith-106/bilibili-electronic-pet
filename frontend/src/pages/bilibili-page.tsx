@@ -1,6 +1,7 @@
 ﻿import { useState, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { createAdminApi, type BilibiliVideo, type BilibiliCredential } from '@/lib/admin-api'
+import { normalizeBooleanFilter, normalizeFilterValue } from '@/lib/utils'
 import { StatCard } from '@/components/stat-card'
 import { BoolBadge } from '@/components/status-badge'
 import { Timestamp } from '@/components/timestamp'
@@ -97,7 +98,7 @@ export function BilibiliPage() {
       limit: PAGE_SIZE,
       offset: videoOffset,
       // H-02: 查询边界哨兵值归一化 — 修复选"全部状态"时错误下发 poll_enabled=false
-      poll_enabled: !pollFilter || pollFilter === '__all__' ? undefined : pollFilter === 'true',
+      poll_enabled: normalizeBooleanFilter(pollFilter),
     }),
   })
   const { data: credsData, isLoading: credsLoading } = useQuery({
@@ -179,8 +180,8 @@ export function BilibiliPage() {
   // Filter credentials client-side
   const filteredCreds = allCreds.filter(c => {
     // H-02: 显式归一化 — 哨兵值 __all__ 视为不过滤（原为偶然正确的 fall-through，防回归）
-    const activeFilter = !credActiveFilter || credActiveFilter === '__all__' ? undefined : credActiveFilter
-    const expiryFilter = !credExpiryFilter || credExpiryFilter === '__all__' ? undefined : credExpiryFilter
+    const activeFilter = normalizeFilterValue(credActiveFilter)
+    const expiryFilter = normalizeFilterValue(credExpiryFilter)
     if (activeFilter === 'active' && !(c.is_active || c.active)) return false
     if (activeFilter === 'inactive' && (c.is_active || c.active)) return false
     if (expiryFilter) {

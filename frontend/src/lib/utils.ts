@@ -68,6 +68,14 @@ export function timeAgo(isoString: string | null | undefined): string {
   }
 }
 
+export function normalizeFilterValue(value: string): string | undefined {
+  return !value || value === '__all__' ? undefined : value
+}
+
+export function normalizeBooleanFilter(value: string): boolean | undefined {
+  return !value || value === '__all__' ? undefined : value === 'true'
+}
+
 export function getErrorText(error: unknown, fallback = '操作失败'): string {
   if (!error) return fallback
   if (typeof error === 'string') return error

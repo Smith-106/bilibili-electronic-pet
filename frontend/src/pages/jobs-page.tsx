@@ -1,7 +1,7 @@
 ﻿import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { createAdminApi, type Job } from '@/lib/admin-api'
-import { formatRouteContextLabel } from '@/lib/utils'
+import { formatRouteContextLabel, normalizeFilterValue } from '@/lib/utils'
 import { StatusBadge } from '@/components/status-badge'
 import { Timestamp } from '@/components/timestamp'
 import { EmptyState } from '@/components/empty-state'
@@ -32,7 +32,7 @@ export function JobsPage() {
     queryKey: ['jobs', { status, limit }],
     // H-02: 查询边界哨兵值归一化 — "__all__"/空串 → undefined，禁止泄漏到 API 参数
     queryFn: () => api.getJobs({
-      status: !status || status === '__all__' ? undefined : status,
+      status: normalizeFilterValue(status),
       limit,
     }),
   })

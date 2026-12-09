@@ -1,6 +1,6 @@
 ﻿import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { createAdminApi } from '@/lib/admin-api'
+import { createAdminApi, type Job } from '@/lib/admin-api'
 import { safeCount, formatIsoDateTime, cn } from '@/lib/utils'
 import { StatusBadge } from '@/components/status-badge'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -134,43 +134,45 @@ function flattenObservabilityEntries(value, prefix = '') {
   return entries
 }
 
-interface JobItem {
-  id: string
-  status: string
-  comment_text: string
-  created_at: string | null
-}
-
 export function DashboardPage() {
   const [refreshing, setRefreshing] = useState(false)
   const queryClient = useQueryClient()
 
-  const { data: overview, isLoading: loadingOverview } = useQuery({
+  const { data: overview, isLoading: loadingOverview, isError: errorOverview } = useQuery({
     queryKey: ['overview'],
-    queryFn: () => api.getOverview().catch(() => null),
+    queryFn: () => api.getOverview(),
   })
 
-  const { data: jobs, isLoading: loadingJobs } = useQuery({
+  const { data: jobs, isLoading: loadingJobs, isError: errorJobs } = useQuery({
     queryKey: ['jobs', { limit: 5 }],
-    queryFn: () => api.getJobs({ limit: 5 }).catch(() => null),
+    queryFn: () => api.getJobs({ limit: 5 }),
   })
 
-  const { data: auditSummary, isLoading: loadingAudit } = useQuery({
+  const { data: auditSummary, isLoading: loadingAudit, isError: errorAudit } = useQuery({
     queryKey: ['auditSummary', { days: 7 }],
-    queryFn: () => api.getAuditSummary({ days: 7 }).catch(() => null),
+    queryFn: () => api.getAuditSummary({ days: 7 }),
   })
 
-  const { data: observabilitySummary, isLoading: loadingObs } = useQuery({
+  const { data: observabilitySummary, isLoading: loadingObs, isError: errorObs } = useQuery({
     queryKey: ['observabilitySummary', { windowMinutes: 120 }],
-    queryFn: () => api.getObservabilitySummary({ windowMinutes: 120 }).catch(() => null),
+    queryFn: () => api.getObservabilitySummary({ windowMinutes: 120 }),
   })
 
-  const { data: readinessStatus, isLoading: loadingReady } = useQuery({
+  const { data: readinessStatus, isLoading: loadingReady, isError: errorReady } = useQuery({
     queryKey: ['readinessStatus'],
-    queryFn: () => api.getReadinessStatus().catch(() => null),
+    queryFn: () => api.getReadinessStatus(),
   })
 
-  const gwItems = jobs?.gateway_logs || []
+  const { data: gatewayLogs, isLoading: loadingGatewayLogs, isError: errorGatewayLogs } = useQuery({
+    queryKey: ['gatewayLogs', { limit: 20 }],
+    queryFn: () => api.getGatewayLogs({ limit: 20 }),
+  })
+
+  const hasQueryError =
+    errorOverview || errorJobs || errorAudit || errorObs || errorReady || errorGatewayLogs
+
+  const gwItems = Array.isArray(gatewayLogs?.items) ? gatewayLogs.items : []
+  const gwCount = typeof gatewayLogs?.total === 'number' ? gatewayLogs.total : gwItems.length
 
   const runtimeSignals = (() => {
     const readiness = readinessStatus || {}
@@ -193,7 +195,7 @@ export function DashboardPage() {
   }
 
   const ov = overview || {}
-  const jobItems: JobItem[] = Array.isArray(jobs?.items) ? jobs.items : []
+  const jobItems: Job[] = Array.isArray(jobs?.items) ? jobs.items : []
 
   const stats = [
     { label: '评论总数', value: safeCount(ov.total_comments) },
@@ -201,10 +203,10 @@ export function DashboardPage() {
     { label: '已发布', value: safeCount(ov.total_published) },
     { label: '人工队列', value: safeCount(ov.pending_review) },
     { label: '失败数', value: safeCount(ov.total_failed) },
-    { label: '网关事件', value: safeCount(gwItems.length) },
+    { label: '网关事件', value: safeCount(gwCount) },
   ]
 
-  if (loadingOverview || loadingJobs || loadingAudit || loadingObs || loadingReady) {
+  if (loadingOverview || loadingJobs || loadingAudit || loadingObs || loadingReady || loadingGatewayLogs) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-[48px] w-full" />
@@ -230,6 +232,18 @@ export function DashboardPage() {
           {refreshing ? '刷新中...' : '刷新数据'}
         </Button>
       </div>
+
+      {hasQueryError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          <span>部分概览数据加载失败，当前展示可能不完整。</span>
+          <Button variant="outline" size="sm" onClick={handleRefresh} disabled={refreshing}>
+            重试加载
+          </Button>
+        </div>
+      )}
 
       {/* Stats Grid — featured first tile breaks the equal-weight grid.
           Container-query columns: component-level responsive (Round-2 RC-8). */}
