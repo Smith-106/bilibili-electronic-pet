@@ -6,6 +6,7 @@ import type {
   BilibiliVideoView as BilibiliVideo,
   BilibiliCredentialView as BilibiliCredential,
   RoleCardView as RoleCard,
+  PlatformConnection,
 } from './contracts.generated'
 
 // 单一真源: 业务实体类型来自 contracts.generated.ts (由后端 contracts.ts 生成)。
@@ -17,6 +18,7 @@ export type {
   RoleCard,
   MemorySpace,
   MemoryItem,
+  PlatformConnection,
 }
 
 function qs(params: Record<string, unknown>): string {
@@ -47,7 +49,7 @@ export function createAdminApi() {
       })
     },
     getPlatformConnections() {
-      return requestJson('/api/admin/platforms')
+      return requestJson<{ ok?: boolean; items: PlatformConnection[] }>('/api/admin/platforms')
     },
     setPlatformConnectionControl(platform: string, enabled: boolean) {
       return requestJson(`/api/admin/platforms/${encodeURIComponent(platform)}/control`, {

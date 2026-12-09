@@ -1,5 +1,6 @@
 import { getPrisma } from '../../lib/prisma.js';
 import { getObservabilityDropCount } from '../../services/observability.js';
+import { buildCommentRouteContext } from '../comment-job-queries.js';
 import type {
   AdminAuditSummaryResponse,
   AdminGatewayLogsResponse,
@@ -119,6 +120,12 @@ export async function defaultAdminJobs(input: {
         created_at: normalizeNullableIsoTimestamp(item.created_at),
         comment_text: comment?.content ?? null,
         comment_content: comment?.content ?? null,
+        route_context: buildCommentRouteContext({
+          platform: comment?.platform ?? null,
+          videoId: comment?.video_id,
+          userId: comment?.user_id,
+          parentId: comment?.parent_id,
+        }),
       };
     }),
     total,

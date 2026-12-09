@@ -2,7 +2,7 @@
  * Task queue infrastructure using BullMQ
  */
 
-import { Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
+import { Queue, Worker, Job, QueueOptions, WorkerOptions, type JobsOptions } from 'bullmq';
 import { RedisConnectionConfig, buildRedisConnectionConfig } from './config.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from './errors.js';
 import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
@@ -26,7 +26,7 @@ export type TaskProcessor<P extends BaseTaskPayload> = (job: Job<P>) => Promise<
 export function createTaskQueue<P extends BaseTaskPayload>(
   queueName: string,
   connection?: RedisConnectionConfig,
-): Queue<P> {
+): Queue<P, unknown, string> {
   const config = connection ?? buildRedisConnectionConfig();
   const options: QueueOptions = {
     connection: config,
@@ -205,17 +205,22 @@ export function createTaskWorker<P extends BaseTaskPayload>(
   return worker;
 }
 
+type TypedQueueAdd<P extends BaseTaskPayload> = (
+  name: string,
+  data: P,
+  opts?: JobsOptions,
+) => Promise<Job<P, unknown, string>>;
+
 /**
  * Enqueue task with idempotency
  */
 export async function enqueueTask<P extends BaseTaskPayload>(
-  queue: Queue<P>,
+  queue: Queue<P, unknown, string>,
   payload: P,
   jobId?: string,
-): Promise<Job<P>> {
-  const options = jobId ? { jobId } : undefined;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (queue as any).add('process', payload, options);
+): Promise<Job<P, unknown, string>> {
+  const options: JobsOptions | undefined = jobId ? { jobId } : undefined;
+  return (queue.add as unknown as TypedQueueAdd<P>).call(queue, 'process', payload, options);
 }
 
 export function normalizeQueueError(error: unknown): string {
@@ -226,18 +231,17 @@ export function normalizeQueueError(error: unknown): string {
 }
 
 export async function tryEnqueueTask<P extends BaseTaskPayload>(
-  queue: Queue<P>,
+  queue: Queue<P, unknown, string>,
   payload: P,
   jobId?: string,
-  options?: Record<string, unknown>,
+  options?: JobsOptions,
 ): Promise<{ queued: true } | { queued: false; error: string }> {
   try {
-    const addOptions = {
+    const addOptions: JobsOptions = {
       ...(options ?? {}),
       ...(jobId ? { jobId } : {}),
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (queue as any).add('process', payload, addOptions);
+    await (queue.add as unknown as TypedQueueAdd<P>).call(queue, 'process', payload, addOptions);
     return { queued: true };
   } catch (error) {
     return {

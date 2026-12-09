@@ -20,7 +20,7 @@
  */
 
 import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
-import type { AntiriskSubclass } from './publisher.js';
+import type { AntiriskSubclass } from './publisher-failure.js';
 import { prisma as getPrisma } from './db-queries.js';
 
 // ── Backoff state (per-persona) ───────────────────────────

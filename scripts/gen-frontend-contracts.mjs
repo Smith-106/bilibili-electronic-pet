@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = join(ROOT, 'backend-ts/src/server/contracts.ts');
+const PLATFORM_SRC = join(ROOT, 'backend-ts/src/server/platform-contracts.ts');
 const OUT = join(ROOT, 'frontend/src/lib/contracts.generated.ts');
 
 // 需要从后端契约抽取的类型名 -> 前端导出别名
@@ -30,6 +31,12 @@ const WIRE_TYPES = [
   ['RoleCard', 'BackendRoleCard'],
   ['MemorySpace', 'BackendMemorySpace'],
   ['MemoryItem', 'BackendMemoryItem'],
+];
+
+const PLATFORM_WIRE_TYPES = [
+  'PlatformCapabilityStatus',
+  'PlatformCapabilityDescriptor',
+  'PlatformConnectionSnapshot',
 ];
 
 function extractType(source, name) {
@@ -54,6 +61,7 @@ function extractType(source, name) {
 }
 
 const source = readFileSync(SRC, 'utf8');
+const platformSource = readFileSync(PLATFORM_SRC, 'utf8');
 const parts = [];
 
 parts.push(`// GENERATED FILE — DO NOT EDIT.
@@ -64,6 +72,16 @@ parts.push(`// GENERATED FILE — DO NOT EDIT.
 const extracted = {};
 for (const [contractName] of WIRE_TYPES) {
   extracted[contractName] = extractType(source, contractName);
+}
+
+const platformNamesMatch = platformSource.match(/export const PLATFORM_NAMES = (\[[^\]]+\]) as const;/);
+if (!platformNamesMatch) throw new Error('PLATFORM_NAMES not found in platform-contracts.ts');
+const platformNamesUnion = JSON.parse(platformNamesMatch[1].replace(/'/g, '"'))
+  .map((name) => `'${name}'`)
+  .join(' | ');
+const extractedPlatform = {};
+for (const contractName of PLATFORM_WIRE_TYPES) {
+  extractedPlatform[contractName] = extractType(platformSource, contractName);
 }
 
 // 原样输出后端契约体 (作为具名内部类型), 再组合出前端消费名。
@@ -80,6 +98,11 @@ for (const [contractName, alias] of WIRE_TYPES) {
   // 否则以后端契约名命名 (BilibiliVideo/RoleCard/MemorySpace/MemoryItem) 作为内部类型。
   const emitName = alias.startsWith('Backend') ? contractName : alias;
   parts.push(`export type ${emitName} = ${body};\n`);
+}
+
+parts.push(`export type PlatformName = ${platformNamesUnion};\n`);
+for (const contractName of PLATFORM_WIRE_TYPES) {
+  parts.push(`export type ${contractName} = ${extractedPlatform[contractName]};\n`);
 }
 
 // 前端消费别名: 后端 wire 字段 + 前端防御性别名 (恒为 undefined 的兼容读)。
@@ -100,6 +123,9 @@ export type MemorySpaceView = MemorySpace;
 
 /** admin-api MemoryItem 视图 = 后端 wire。 */
 export type MemoryItemView = MemoryItem;
+
+/** admin-api PlatformConnection 视图 = 后端 PlatformConnectionSnapshot wire。 */
+export type PlatformConnection = PlatformConnectionSnapshot;
 `);
 
 writeFileSync(OUT, parts.join('\n'), 'utf8');

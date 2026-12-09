@@ -83,6 +83,31 @@ export type MemoryItem = {
   updated_at: string | null;
 };
 
+export type PlatformName = 'bilibili' | 'qq' | 'douyin' | 'kuaishou';
+
+export type PlatformCapabilityStatus = 'available' | 'partial' | 'disabled' | 'unsupported' | 'planned';
+
+export type PlatformCapabilityDescriptor = {
+  key: string;
+  status: PlatformCapabilityStatus;
+  note?: string;
+};
+
+export type PlatformConnectionSnapshot = {
+  platform: PlatformName;
+  enabled: boolean;
+  adapterKey: string;
+  status: 'connected' | 'degraded' | 'disconnected' | 'unknown';
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  capabilities: PlatformCapabilityDescriptor[];
+  rolloutControl?: {
+    enabled: boolean;
+    stage: 'trial' | 'paused';
+    updatedAt?: string | null;
+  };
+};
+
 /** admin-api Job 视图 = 后端 AdminJobItem wire。 */
 export type Job = AdminJobItem;
 
@@ -100,3 +125,6 @@ export type MemorySpaceView = MemorySpace;
 
 /** admin-api MemoryItem 视图 = 后端 wire。 */
 export type MemoryItemView = MemoryItem;
+
+/** admin-api PlatformConnection 视图 = 后端 PlatformConnectionSnapshot wire。 */
+export type PlatformConnection = PlatformConnectionSnapshot;

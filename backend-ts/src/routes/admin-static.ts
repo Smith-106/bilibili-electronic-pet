@@ -1,8 +1,8 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
 async function serveStaticAsset(reply: FastifyReply, surface: 'admin' | 'companion', relativePath: string) {
-  const fs = await import('fs/promises');
-  const path = await import('path');
   const root = path.resolve(process.cwd(), 'public', surface);
   const assetPath = path.resolve(root, ...relativePath.split('/').filter(Boolean));
   // path containment guard: reject any traversal that escapes the public/<surface> root (CWE-22)
@@ -24,8 +24,6 @@ async function serveStaticAsset(reply: FastifyReply, surface: 'admin' | 'compani
 }
 
 async function serveStaticIndex(reply: FastifyReply, surface: 'admin' | 'companion', notFoundMessage: string) {
-  const fs = await import('fs/promises');
-  const path = await import('path');
   const indexPath = path.join(process.cwd(), 'public', surface, 'index.html');
   try {
     const html = await fs.readFile(indexPath, 'utf-8');

@@ -1,5 +1,5 @@
 ﻿import { useState } from 'react'
-import { createAdminApi } from '@/lib/admin-api'
+import { createAdminApi, type PlatformConnection } from '@/lib/admin-api'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -16,11 +16,6 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 
 const api = createAdminApi()
 
-interface PlatformConnection {
-  platform: string
-  enabled: boolean
-}
-
 export function ConnectionsPage() {
   const queryClient = useQueryClient()
   // L-12: 关闭连接确认目标 — 破坏性操作防护标准（约定 2 / RC-B）
@@ -28,7 +23,7 @@ export function ConnectionsPage() {
 
   const { data: platforms, isLoading } = useQuery({
     queryKey: ['platforms'],
-    queryFn: () => api.getPlatformConnections() as Promise<{ items: PlatformConnection[] }>,
+    queryFn: () => api.getPlatformConnections(),
   })
 
   const toggleMutation = useMutation({

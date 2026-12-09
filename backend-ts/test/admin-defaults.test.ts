@@ -291,6 +291,11 @@ describe('default admin data providers', () => {
           raw_status: 'manual_queue',
           comment_text: '这条评论需要审核',
           comment_content: '这条评论需要审核',
+          route_context: {
+            platform: 'bilibili',
+            container_id: 'video-1',
+            user_id: 'user-1',
+          },
           reply_text: '待人工确认',
           risk_flags: ['high_risk_content', 'spam'],
           created_at: '2026-04-04T10:00:00.000Z',
