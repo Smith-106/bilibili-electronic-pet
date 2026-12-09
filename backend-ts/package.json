@@ -74,6 +74,7 @@
   "overrides": {
     "cross-spawn": "^7.1.2",
     "defu": "^6.1.6",
+    "effect": "^3.22.6",
     "ws": "^8.22.3"
   },
   "engines": {
