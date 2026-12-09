@@ -5,6 +5,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useAuth } from '@/components/providers/auth-provider'
 import { AppShell } from '@/components/layout/app-shell'
+import { ErrorBoundary } from '@/components/error-boundary'
 import { LoginPage } from '@/pages/login-page'
 
 const DashboardPage = lazy(() => import('@/pages/dashboard-page').then((m) => ({ default: m.DashboardPage })))
@@ -44,26 +45,28 @@ export function App() {
 
   return (
     <BrowserRouter>
-      <Suspense fallback={<PageFallback />}>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/jobs" element={<JobsPage />} />
-            <Route path="/daily-metrics" element={<DailyMetricsPage />} />
-            <Route path="/knowledge" element={<KnowledgePage />} />
-            <Route path="/memory" element={<MemoryPage />} />
-            <Route path="/role-cards" element={<RoleCardsPage />} />
-            <Route path="/profiles" element={<ProfilesPage />} />
-            <Route path="/pet-core" element={<PetCorePage />} />
-            <Route path="/connections" element={<ConnectionsPage />} />
-            <Route path="/gateway" element={<GatewayPage />} />
-            <Route path="/audit" element={<AuditPage />} />
-            <Route path="/bilibili" element={<BilibiliPage />} />
-            <Route path="/query" element={<QueryPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
-      </Suspense>
+      <ErrorBoundary>
+        <Suspense fallback={<PageFallback />}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/jobs" element={<JobsPage />} />
+              <Route path="/daily-metrics" element={<DailyMetricsPage />} />
+              <Route path="/knowledge" element={<KnowledgePage />} />
+              <Route path="/memory" element={<MemoryPage />} />
+              <Route path="/role-cards" element={<RoleCardsPage />} />
+              <Route path="/profiles" element={<ProfilesPage />} />
+              <Route path="/pet-core" element={<PetCorePage />} />
+              <Route path="/connections" element={<ConnectionsPage />} />
+              <Route path="/gateway" element={<GatewayPage />} />
+              <Route path="/audit" element={<AuditPage />} />
+              <Route path="/bilibili" element={<BilibiliPage />} />
+              <Route path="/query" element={<QueryPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Route>
+          </Routes>
+        </Suspense>
+      </ErrorBoundary>
       <Toaster position="top-right" richColors />
     </BrowserRouter>
   )

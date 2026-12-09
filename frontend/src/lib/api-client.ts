@@ -1,5 +1,17 @@
 import { getSessionToken, getApiKey } from '@/components/providers/auth-provider'
 
+export interface ApiRequestError extends Error {
+  status?: number
+  traceId?: string
+}
+
+function createClientTraceId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 function sanitizeErrorDetail(
   detail: unknown,
   status: number,
@@ -30,14 +42,20 @@ export async function requestJson<T = unknown>(
   if (apiKeyVal) {
     headers.set('x-api-key', apiKeyVal)
   }
+  const traceId = headers.get('x-trace-id')?.trim() || createClientTraceId()
+  headers.set('x-trace-id', traceId)
 
   const response = await fetch(path, { ...options, headers })
+  const responseTraceId = response.headers?.get?.('x-trace-id')?.trim() || traceId
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
     const detail =
       (payload as Record<string, unknown>)?.detail ||
       (payload as Record<string, unknown>)?.error
-    throw new Error(sanitizeErrorDetail(detail, response.status, response.statusText))
+    const err: ApiRequestError = new Error(sanitizeErrorDetail(detail, response.status, response.statusText))
+    err.status = response.status
+    err.traceId = responseTraceId
+    throw err
   }
   return payload as T
 }
@@ -52,9 +70,14 @@ export async function downloadFile(path: string, filename: string) {
   if (apiKeyVal) {
     headers.set('x-api-key', apiKeyVal)
   }
+  const traceId = createClientTraceId()
+  headers.set('x-trace-id', traceId)
   const response = await fetch(path, { headers })
   if (!response.ok) {
-    throw new Error('download_failed')
+    const err: ApiRequestError = new Error('download_failed')
+    err.status = response.status
+    err.traceId = response.headers?.get?.('x-trace-id')?.trim() || traceId
+    throw err
   }
   const blob = await response.blob()
   const url = URL.createObjectURL(blob)
