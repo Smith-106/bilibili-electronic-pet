@@ -31,7 +31,7 @@ export function createPrismaClient(databaseUrl?: string): PrismaClient {
     url,
     ...(concurrency != null ? { concurrency } : {}),
   });
-  return new PrismaClient({ adapter } as never);
+  return new PrismaClient({ adapter });
 }
 
 export function getPrisma(): PrismaClient {
