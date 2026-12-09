@@ -613,7 +613,7 @@ describe('comment job action helpers', () => {
 
     expect(mixedResult.results).toEqual([
       { job_id: 1, ok: true, status: 'published' },
-      { job_id: 2, ok: false, error: 'database unavailable' },
+      { job_id: 2, ok: false, error: 'approve_failed' },
     ]);
 
     prisma.replyJob.findUnique.mockRejectedValueOnce({});

@@ -159,13 +159,14 @@ async function defaultGetCompanionState(): Promise<CompanionState> {
     // observability F4: legacy memory 失败降级原 silent, 运营无法从 observability 流知道
     // companion surface 在 degraded 模式 (会向 frontend 用户展示 "Companion runtime is degraded").
     // fire-and-forget event 使降级可追溯 (H9 pattern, 非阻塞不影响降级返回值).
+    console.warn('[companion-state] legacy memory projection failed:', error);
     void recordObservabilityEvent({
       event_type: 'companion_state_degraded',
       trace_id: ensureTraceId(),
       status: 'failed',
       metadata: {
         path: 'legacy_memory',
-        error: error instanceof Error ? error.message : String(error),
+        error_class: error instanceof Error ? error.name : typeof error,
       },
     }).catch((err: unknown) => {
       console.warn(
@@ -176,7 +177,8 @@ async function defaultGetCompanionState(): Promise<CompanionState> {
         }),
       );
     });
-    return buildDegradedCompanionState(error instanceof Error ? error.message : 'unknown_backend_error');
+    // CWE-209: never surface raw Prisma/database error.message into public companion state.
+    return buildDegradedCompanionState('memory_backend_unavailable');
   }
 }
 

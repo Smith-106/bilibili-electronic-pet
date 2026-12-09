@@ -1240,7 +1240,7 @@ describe('main default dependency coverage', () => {
     const degradedState = await defaults.getCompanionState();
     expect(degradedState).toMatchObject({
       loopMode: 'Backend companion degraded',
-      mood: { note: expect.stringContaining('unknown_backend_error') },
+      mood: { note: expect.stringContaining('memory_backend_unavailable') },
     });
 
     createMemoryServiceMock.mockReturnValue({
@@ -1254,8 +1254,9 @@ describe('main default dependency coverage', () => {
     const errorDegradedState = await defaults.getCompanionState();
     expect(errorDegradedState).toMatchObject({
       loopMode: 'Backend companion degraded',
-      mood: { note: expect.stringContaining('memory_db_down') },
+      mood: { note: expect.stringContaining('memory_backend_unavailable') },
     });
+    expect(errorDegradedState.mood.note).not.toContain('memory_db_down');
 
     petCoreService.getCompanionStateV2.mockResolvedValueOnce(petCoreV2);
     await expect(defaults.getCompanionStateV2()).resolves.toBe(petCoreV2);

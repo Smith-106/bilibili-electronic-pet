@@ -291,7 +291,13 @@ async function approveJobsBatch(deps: CommentJobActionDeps, input: { jobIds: num
       results.push({ job_id: jobId, ok: true, status: result.status });
     } catch (err: unknown) {
       failed++;
-      const detail = err instanceof Error ? err.message : (err as { detail?: string })?.detail || 'approve_failed';
+      // CWE-209: match retryJobsBatch — only expose structured domain `.detail`, never raw Error.message.
+      const hasDetail =
+        typeof err === 'object' && err !== null && 'detail' in err && typeof (err as { detail?: unknown }).detail === 'string' && Boolean((err as { detail: string }).detail);
+      if (!hasDetail) {
+        console.error('[approveJobsBatch] unexpected error for job', jobId, err);
+      }
+      const detail = hasDetail ? (err as { detail: string }).detail : 'approve_failed';
       results.push({ job_id: jobId, ok: false, error: detail });
     }
   }
