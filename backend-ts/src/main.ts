@@ -1,6 +1,5 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import { type FastifyInstance } from 'fastify';
 import { createPetCoreService } from './app/pet-core/index.js';
-import { listPlatformIngressRoutes } from './platforms/registry.js';
 import { registerAdminCoreRoutes } from './routes/admin-core.js';
 import { registerAdminManagementRoutes } from './routes/admin-management.js';
 import { registerAdminReportingRoutes } from './routes/admin-reporting.js';
@@ -49,12 +48,12 @@ import {
 import { csvEscape, getAuditLogDetail, writeAuditLog } from './server/audit-log.js';
 import { checkApiKey, checkCommentIngressAuth, getHeaderValue, isAdminRequestAuthenticated } from './server/auth-prehandler.js';
 import { normalizePublishMode } from './server/runtime-platform.js';
-import { collectCommentEvent, type CollectorSource } from './services/collector.js';
-import { ensureTraceId, isDropCountThresholdExceeded, recordObservabilityEvent } from './services/observability.js';
+import { isDropCountThresholdExceeded } from './services/observability.js';
 import { isAuthProbeHealthy } from './services/probe-scheduler.js';
 import { isCompliancePassive } from './services/compliance-mode.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
-import type { CommentEvent, PlatformName } from './server/contracts.js';
+import { createConfiguredFastifyApp } from './server/fastify-setup.js';
+import { registerCommentIngressRoutes } from './server/comment-ingress-routes.js';
 
 export type {
   AdminAuditSummaryResponse,
@@ -192,76 +191,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     return buildCompanionStateV2FromLegacy(await getCompanionState());
   };
 
-  const app = Fastify({
-    logger:
-      process.env.NODE_ENV === 'test'
-        ? false
-        : {
-            level: process.env.LOG_LEVEL || 'info',
-            redact: [
-              'req.headers.authorization',
-              'req.headers["x-api-key"]',
-              'req.headers["x-admin-session"]',
-              'req.headers["x-comment-ingress-token"]',
-            ],
-          },
-  });
-
-  const requestTraceIds = new WeakMap<object, string>();
-  app.addHook('onRequest', async (request, reply) => {
-    const incomingTraceId = getHeaderValue(request.headers['x-trace-id']).trim();
-    const traceId = ensureTraceId(incomingTraceId || undefined);
-    requestTraceIds.set(request, traceId);
-    reply.header('x-trace-id', traceId);
-  });
-
-  app.addHook('onSend', async (_request, reply, payload) => {
-    reply.header('X-Content-Type-Options', 'nosniff');
-    reply.header('X-Frame-Options', 'DENY');
-    reply.header('Referrer-Policy', 'no-referrer');
-    return payload;
-  });
-
-  // security (review-odyssey ISS-002 F1, CWE-209): 默认 Fastify error handler 会把原始
-  // error.message 序列化进 HTTP body — 对非 P2002 rethrow 的 Prisma error (SQLITE_BUSY/P2003/
-  // 连接丢失) 会泄露表名/约束名/字段名/schema 信息给客户端. 全局 setErrorHandler:
-  // 4xx (Fastify schema 验证错误 / 显式 throw 带 statusCode) 保留 statusCode + message;
-  // 5xx / 无 statusCode 的未分类 error log 到服务端日志, 客户端只收 500 {detail:'internal_error'}.
-  // 显式 reply.code(N).send({...}) 不经此 handler, 已有 400/409 等显式响应不受影响.
-  app.setErrorHandler((error, request, reply) => {
-    const statusCode = (error as { statusCode?: number }).statusCode;
-    const errorClass = error instanceof Error ? error.constructor.name : typeof error;
-    const traceId =
-      requestTraceIds.get(request) ?? ensureTraceId(getHeaderValue(request.headers['x-trace-id']).trim() || undefined);
-    const routePath = request.routeOptions?.url || request.url.split('?')[0];
-    if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
-      // SEC-007: 仅 Fastify schema 验证错 (error.validation) 回显 message (安全, 框架生成).
-      // 其他 throw 带 statusCode 的 4xx (reply.reject / 自定义 throw) message 可能含内部上下文
-      // (DB 列名/路径/部分凭据), 收敛为固定 detail, raw 仅服务端 log (CWE-209).
-      if ((error as { validation?: unknown }).validation) {
-        const message = error instanceof Error ? error.message : String(error);
-        return reply.code(statusCode).send({ detail: message });
-      }
-      request.log.error({ err: error, trace_id: traceId }, 'client_error');
-      void recordObservabilityEvent({
-        event_type: 'http_client_error',
-        trace_id: traceId,
-        status: 'failed',
-        metadata: { status_code: statusCode, method: request.method, path: routePath, error_class: errorClass },
-      }).catch(() => undefined);
-      return reply.code(statusCode).send({ detail: 'client_error' });
-    }
-    request.log.error({ err: error, trace_id: traceId }, 'unhandled_error');
-    void recordObservabilityEvent({
-      event_type: 'http_unhandled_error',
-      trace_id: traceId,
-      status: 'failed',
-      metadata: { status_code: 500, method: request.method, path: routePath, error_class: errorClass },
-    }).catch(() => undefined);
-    return reply.code(500).send({ detail: 'internal_error' });
-  });
-
-  app.get('/health', async () => ({ ok: true }));
+  const app = createConfiguredFastifyApp();
 
   registerReadinessRoute(app, {
     settings,
@@ -374,33 +304,10 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     activateRoleCard,
   });
 
-  // Comments event ingestion — uses collector for source-aware field mapping
-  const commentSources: Array<{ path: string; source: CollectorSource; platform?: PlatformName }> = [
-    { path: '/events/comment', source: 'webhook' as const },
-    { path: '/events/comment/poller', source: 'poller' as const },
-    { path: '/events/comment/official', source: 'official' as const },
-    ...listPlatformIngressRoutes(),
-  ];
-
-  for (const { path, source, platform } of commentSources) {
-    app.post(path, async (request, reply) => {
-      if (!checkCommentIngressAuth(request, reply, settings)) return;
-
-      const body = request.body as Record<string, unknown>;
-
-      let event: CommentEvent;
-      try {
-        const collected = collectCommentEvent(body, source, platform);
-        event = collected;
-      } catch (err) {
-        const message = (err as Error).message;
-        return reply.code(400).send({ detail: message });
-      }
-
-      const response = await ingestCommentEvent({ event, source });
-      return reply.send(response);
-    });
-  }
+  registerCommentIngressRoutes(app, {
+    settings,
+    ingestCommentEvent,
+  });
 
   registerCommentRoutes(app, {
     settings,

@@ -1,8 +1,7 @@
 /**
  * Bilibili Comment Poller Service
  * Ported from Python: app/services/bilibili_poller.py
- *
- * Polls enabled videos for new comments and injects them into the processing pipeline.
+ * HTTP fetch/retry helpers live in ./bilibili-poller-fetch.ts (ISS-008).
  */
 
 import type { PrismaClient } from '@prisma/client';
@@ -12,30 +11,24 @@ import { getPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { loadBilibiliRuntimeConfig, type BilibiliRuntimeConfig } from './bilibili-runtime-config.js';
+import { recordObservabilityEvent, ensureTraceId } from './observability.js';
+import {
+  fetchCommentsPage,
+  fetchCommentsWithRetry,
+  fetchVideoAidByBvid,
+  type BilibiliComment,
+} from './bilibili-poller-fetch.js';
+
+export { fetchCommentsPage, type BilibiliComment };
 
 const log = createLogger('bilibili-poller');
-import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 
-const MAX_RETRY_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 5000;
 const MAX_PAGES = 5;
-// PERF-002: pollAllVideos 不再一次 findMany 全部 enabled 视频 (表增长后 OOM).
-// 改为按 id 游标分批拉取, 批次大小经 env 可调并加上限守护.
 const DEFAULT_POLL_VIDEO_BATCH_SIZE = 200;
 const MAX_POLL_VIDEO_BATCH_SIZE = 1000;
 
 function resolvePollVideoBatchSize(): number {
   return parseEnvInt(process.env.POLL_VIDEO_BATCH_SIZE, DEFAULT_POLL_VIDEO_BATCH_SIZE, 1, MAX_POLL_VIDEO_BATCH_SIZE);
-}
-
-class HttpStatusError extends Error {
-  readonly status: number;
-
-  constructor(status: number) {
-    super(`HTTP ${status}`);
-    this.name = 'HttpStatusError';
-    this.status = status;
-  }
 }
 
 function isPrismaUniqueViolation(error: unknown): boolean {
@@ -47,15 +40,7 @@ function isPrismaUniqueViolation(error: unknown): boolean {
   );
 }
 
-export interface BilibiliComment {
-  rpid: number;
-  mid: number;
-  content: string;
-  parent_rpid: number;
-  ctime: number;
-}
-
-interface PollResult {
+export interface PollResult {
   status: string;
   videos: number;
   comments: number;
@@ -83,172 +68,24 @@ function emptyPollResult(status: string): PollResult {
   };
 }
 
-/**
- * Fetch comments page from Bilibili API.
- *
- * Exported (TASK-002) so verifyReplyVisible in bilibili-client.ts can reuse the
- * /x/v2/reply list fetch + parse logic as the visibility-probe backing call
- * (dual-view sender-cookie path AND seek_rpid fallback). Throws on network /
- * non-2xx HTTP / abort so the probe can classify those as 'probe_failed'
- * (fail-open) distinct from a successful-but-rpid-absent 'shadowbanned'
- * (fail-closed) — see C-004.
- */
-export async function fetchCommentsPage(
-  aid: number,
-  page: number,
-  config: { baseUrl: string; sessdata: string; biliJct: string; buvid: string; userAgent: string; timeout: number },
-): Promise<BilibiliComment[]> {
-  const url = `${config.baseUrl}/x/v2/reply?type=1&oid=${aid}&pn=${page}&ps=20&sort=1`;
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-
-  try {
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': config.userAgent,
-        Cookie: `SESSDATA=${config.sessdata}; bili_jct=${config.biliJct}; BUVID3=${config.buvid};`,
-        Referer: 'https://www.bilibili.com',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      throw new HttpStatusError(response.status);
-    }
-
-    const data = (await response.json()) as Record<string, unknown>;
-    const replies = (data.data as Record<string, unknown>)?.replies;
-
-    if (!Array.isArray(replies)) return [];
-
-    const parsed: BilibiliComment[] = [];
-    for (const r of replies as Array<Record<string, unknown>>) {
-      const rpid = Number(r.rpid);
-      if (!Number.isFinite(rpid) || rpid <= 0) {
-        continue;
-      }
-      const mid = Number(r.mid);
-      const parentRpid = Number(r.parent ?? 0);
-      const ctime = Number(r.ctime ?? 0);
-      parsed.push({
-        rpid,
-        mid: Number.isFinite(mid) ? mid : 0,
-        content: String((r.content as Record<string, unknown>)?.message ?? ''),
-        parent_rpid: Number.isFinite(parentRpid) ? parentRpid : 0,
-        ctime: Number.isFinite(ctime) ? ctime : 0,
-      });
-    }
-    return parsed;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-/**
- * Fetch comments with retry
- */
-async function fetchCommentsWithRetry(
-  aid: number,
-  page: number,
-  config: { baseUrl: string; sessdata: string; biliJct: string; buvid: string; userAgent: string; timeout: number },
-): Promise<BilibiliComment[] | null> {
-  let lastError: Error | undefined;
-
-  for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
-    try {
-      return await fetchCommentsPage(aid, page, config);
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      log.warn(
-        `[bilibili-poller] Retry ${attempt + 1}/${MAX_RETRY_ATTEMPTS} for aid=${aid} page=${page}: ${lastError.message}`,
-      );
-      // Non-retryable client errors (4xx except 429 rate-limit) fail fast
-      if (error instanceof HttpStatusError && error.status >= 400 && error.status < 500 && error.status !== 429) {
-        break;
-      }
-      if (attempt < MAX_RETRY_ATTEMPTS - 1) {
-        const jitterMs = Math.floor(Math.random() * 1000);
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS + jitterMs));
-      }
-    }
-  }
-
-  // reliability/observability fix: retry exhausted 仅 console.error 静默丢该页评论,
-  // 加 fire-and-forget ObservabilityEvent 使 poll 失败可追溯 (非 antirisk 信号, 走 observation buffer).
-  const traceId = ensureTraceId();
-  void recordObservabilityEvent({
-    event_type: 'poll_retry_exhausted',
-    trace_id: traceId,
-    status: 'failed',
-    metadata: {
-      aid,
-      page,
-      error: lastError?.message ?? 'unknown',
-    },
-  }).catch((error: unknown) => {
-    log.warn('poll_retry_exhausted_event_record_failed', {
-      aid,
-      page,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  });
-  log.error(`[bilibili-poller] Retry exhausted for aid=${aid} page=${page}: ${lastError?.message}`);
-  return null;
-}
-
-/**
- * Load bilibili config from environment
- */
 async function loadConfig(prisma: PrismaClient): Promise<BilibiliRuntimeConfig | null> {
   return loadBilibiliRuntimeConfig(prisma);
 }
 
-/**
- * Poll a single video for new comments
- */
 async function pollVideoComments(
   prisma: PrismaClient,
   video: { id: number; bvid: string; aid: number | null; last_rpid: number },
   config: BilibiliRuntimeConfig,
 ): Promise<PollVideoResult> {
-  // Ensure we have an aid
   let aid = video.aid;
   if (!aid) {
-    // Try to fetch video info to get aid. semantic P2: 原此 fetch 无 timeout, 与同文件 sibling
-    // fetchCommentsPage (L72 AbortController + setTimeout) 不对称 — Bilibili /x/web-interface/view
-    // 挂起 (DNS/conn stall) 会无界阻塞 poller 循环, 卡死整个 comment-poll 周期. 对齐 sibling 模式.
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-    try {
-      const infoUrl = `${config.baseUrl}/x/web-interface/view?bvid=${video.bvid}`;
-      const resp = await fetch(infoUrl, {
-        headers: {
-          'User-Agent': config.userAgent,
-          Referer: 'https://www.bilibili.com',
-        },
-        signal: controller.signal,
+    aid = await fetchVideoAidByBvid(video.bvid, config);
+    if (aid) {
+      await prisma.bilibiliVideo.update({
+        where: { id: video.id },
+        data: { aid },
       });
-      clearTimeout(timeoutId);
-      if (resp.ok) {
-        const info = (await resp.json()) as Record<string, unknown>;
-        const data = info.data as Record<string, unknown> | undefined;
-        if (data?.aid) {
-          aid = Number(data.aid);
-          await prisma.bilibiliVideo.update({
-            where: { id: video.id },
-            data: { aid },
-          });
-        }
-      }
-    } catch {
-      // ignore — aid fetch is best-effort; missing aid surfaces as 'no_aid' below.
-    } finally {
-      clearTimeout(timeoutId);
-    }
-
-    if (!aid) {
+    } else {
       await prisma.bilibiliVideo.update({
         where: { id: video.id },
         data: { last_poll_status: 'error', last_poll_error: 'no_aid' },
@@ -291,7 +128,6 @@ async function pollVideoComments(
         break;
       }
 
-      // Check if we've reached older comments
       if (comments.some((c) => c.rpid <= lastRpid)) {
         hasMore = false;
       }
@@ -308,8 +144,6 @@ async function pollVideoComments(
 
   const allComments = Array.from(commentByRpid.values());
 
-  // Inject new comments into the pipeline BEFORE advancing last_rpid watermark so a
-  // transient DB write error cannot silently skip comments on the next poll (IMP-H05).
   let injected = 0;
   if (allComments.length > 0) {
     const candidateIds = allComments.map((c) => `bilibili:${c.rpid}`);
@@ -337,7 +171,6 @@ async function pollVideoComments(
         if (!isPrismaUniqueViolation(error)) {
           throw error;
         }
-        // Concurrent insert raced past pre-filter: fall back to per-row insert ignoring P2002.
         for (const row of newComments) {
           try {
             await prisma.comment.create({ data: row });
@@ -378,9 +211,6 @@ async function pollVideoComments(
   return { status: 'success', new_comments: injected };
 }
 
-/**
- * Poll all enabled videos — main entry point
- */
 export async function pollAllVideos(): Promise<PollResult> {
   const prisma = getPrisma();
 
@@ -389,7 +219,6 @@ export async function pollAllVideos(): Promise<PollResult> {
     return emptyPollResult('disabled');
   }
 
-  // PERF-002 + IMP-H05: 游标分批拉取并流式处理每批 enabled 视频, 不把全表缓存在内存数组.
   const batchSize = resolvePollVideoBatchSize();
   let cursorId: number | undefined;
   let totalVideos = 0;
@@ -498,8 +327,6 @@ export async function pollVideoById(videoId: number): Promise<PollResult> {
     const msg = error instanceof Error ? error.message : String(error);
     const errorClass = error instanceof Error ? error.name : typeof error;
     log.error(`[bilibili-poller] Error polling bvid=${video.bvid}: ${msg}`);
-    // syntax P1 sibling: pollSingleVideo 失败原仅 console + 进返回值, 非 observability 流
-    // (与已修 :134 retry-exhausted + :355 pollAllVideos 循环 catch 同族). 补 fire-and-forget event.
     void recordObservabilityEvent({
       event_type: 'poll_video_failed',
       trace_id: ensureTraceId(),

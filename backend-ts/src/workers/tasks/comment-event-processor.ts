@@ -1,22 +1,21 @@
 /**
  * Comment event job processor — the worker's processJob body.
- * Extracted from comment-event.task.ts (pure extraction, no behavior change).
+ * Context enrichment and outcome persistence extracted to sibling modules (ISS-008).
  *
  * Migrated from Python: app/workers/jobs.py::process_comment_event_task
  */
 
 import { Job } from 'bullmq';
-import { upsertCompanionFeedItem } from '../../app/memory/companion-feed.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from '../errors.js';
 import { checkPersonaRateLimit, resolvePersonaIdForRateLimit } from '../../services/persona-token-bucket.js';
 import type { WorkerServices } from '../../services/interfaces.js';
-import type { MemoryContext } from '../../app/memory/types.js';
-import type { KnowledgeEntry, RoleCardValue } from '../../models/entities.js';
 import {
   buildInteractionEventFromPayload,
   buildPublishIntent,
   type CommentEventPayload,
 } from './comment-event-task-helpers.js';
+import { buildGenerationFlags, enrichCommentContext } from './comment-event-enrichment.js';
+import { createJobObservabilityHelpers, finalizeCommentJobOutcome } from './comment-event-outcomes.js';
 import { createLogger } from '../../lib/logger.js';
 
 const log = createLogger('comment-event-processor');
@@ -24,71 +23,23 @@ const log = createLogger('comment-event-processor');
 export async function processCommentEventJob(job: Job<CommentEventPayload>, services: WorkerServices) {
   const startedAt = Date.now();
   const traceId = services.ensureTraceId(job.data.trace_id);
+  const obs = createJobObservabilityHelpers({
+    startedAt,
+    traceId,
+    commentId: job.data.comment_id,
+    services,
+  });
 
-  const finishObservability = (
-    status: string,
-    options?: { jobId?: number; metadata?: Record<string, unknown> },
-  ) => {
-    const durationMs = Math.max(0, Date.now() - startedAt);
-    services.recordObservabilityEvent({
-      event_type: 'job_finished',
-      trace_id: traceId,
-      comment_id: job.data.comment_id,
-      job_id: options?.jobId,
-      status,
-      duration_ms: durationMs,
-      metadata: options?.metadata,
-    });
-  };
-
-  const recordCompanionSignal = async (
-    itemKey: string,
-    content: string,
-    metadata: Record<string, unknown>,
-  ): Promise<void> => {
-    try {
-      await upsertCompanionFeedItem({
-        itemKey,
-        content,
-        source: 'worker',
-        metadata: {
-          trace_id: traceId,
-          comment_id: job.data.comment_id,
-          ...metadata,
-        },
-      });
-    } catch (error) {
-      // OBS sibling: L131/221/607 已发 event, 此处遗漏. 保留 console + 发 event (spec coding-conventions-014).
-      void services
-        .recordObservabilityEvent({
-          event_type: 'worker_companion_signal_failed',
-          trace_id: traceId,
-          comment_id: job.data.comment_id,
-          metadata: {
-            error: error instanceof Error ? error.message : String(error),
-          },
-        })
-        .catch((err) => log.warn('[recordObservabilityEvent] failed', err));
-      log.warn('worker_companion_signal_failed', {
-        trace_id: traceId,
-        comment_id: job.data.comment_id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  // Kill-switch check
   if (services.killSwitch) {
     log.warn('worker_kill_switch_enabled', {
       trace_id: traceId,
       comment_id: job.data.comment_id,
       status: 'kill_switch_enabled',
     });
-    finishObservability('kill_switch_enabled');
+    obs.finishObservability('kill_switch_enabled');
     return { ok: false, reason: 'kill_switch_enabled', trace_id: traceId };
   }
 
-  // Validate payload
   if (!job.data.comment_id) {
     throw new NonRetryableWorkerError('comment_id_missing');
   }
@@ -97,7 +48,6 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   const platform = interaction.platform;
   const canonicalCommentId = interaction.reference.canonicalId;
 
-  // Query comment
   const comment = await services.getCommentByCanonicalId(canonicalCommentId);
   if (!comment) {
     log.warn('worker_comment_not_found', {
@@ -105,7 +55,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       comment_id: job.data.comment_id,
       status: 'comment_not_found',
     });
-    finishObservability('comment_not_found');
+    obs.finishObservability('comment_not_found');
     return { ok: false, reason: 'comment_not_found', trace_id: traceId };
   }
 
@@ -123,7 +73,6 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     metadata: { force_long: job.data.force_long || false },
   });
 
-  // Should reply decision
   const [should, styleMode, lengthMode] = await services.shouldReplyForInteraction({
     interaction: {
       ...interaction,
@@ -147,312 +96,97 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   });
 
   if (!should) {
-    const jobId = await services.createReplyJob({
-      comment_id: comment.comment_id,
-      canonical_comment_id: comment.canonical_comment_id,
+    await finalizeCommentJobOutcome({
+      services,
+      obs,
+      traceId,
+      platform,
+      comment,
       status: 'skipped',
-      style_mode: styleMode,
-      length_mode: lengthMode,
-      reply_text: null,
-      risk_flags: {},
+      styleMode,
+      lengthMode,
+      replyText: null,
+      riskFlags: {},
       attempts: 0,
-      published_at: null,
+      publishedAt: null,
+      signalKey: 'signal:job-skipped',
+      signalContent: `Skipped reply generation for comment ${comment.comment_id} because shouldReply returned false.`,
     });
-
-    log.info('worker_job_finished', {
-      trace_id: traceId,
-      comment_id: comment.comment_id,
-      job_id: jobId,
-      status: 'skipped',
-      style_mode: styleMode,
-      length_mode: lengthMode,
-    });
-
-    finishObservability('skipped', {
-      jobId,
-      metadata: { style_mode: styleMode, length_mode: lengthMode },
-    });
-
-    await recordCompanionSignal(
-      'signal:job-skipped',
-      `Skipped reply generation for comment ${comment.comment_id} because shouldReply returned false.`,
-      {
-        job_id: jobId,
-        status: 'skipped',
-        platform,
-      },
-    );
-
     return { ok: true, status: 'skipped', trace_id: traceId };
   }
 
-  const recordDegradedStage = (stage: 'knowledge' | 'search' | 'memory_recall', errorClass: string) => {
-    void Promise.resolve(
-      services.recordObservabilityEvent({
-        event_type: 'context_enrichment_degraded',
-        trace_id: traceId,
-        comment_id: job.data.comment_id,
-        status: 'degraded',
-        metadata: { stage, error_class: errorClass },
-      }),
-    ).catch(() => {});
-  };
+  const enrichment = await enrichCommentContext({
+    contentQuery: comment.content || '',
+    commentId: job.data.comment_id,
+    traceId,
+    memorySpaceId: job.data.memory_space_id,
+    roleCardKey: job.data.role_card_key,
+    services,
+  });
 
-  // Parallelize independent context-enrichment I/O branches while preserving per-branch fail-open semantics (IMP-H18)
-  const contentQuery = comment.content || '';
-  const [knowledgeOutcome, searchOutcome, memoryOutcome, explicitCardRow, activeCardRow] = await Promise.all([
-    (async () => {
-      try {
-        const entries = await services.searchKnowledge(contentQuery);
-        return {
-          entries,
-          context: services.buildKnowledgeContext(entries),
-          error: null as string | null,
-        };
-      } catch (exc) {
-        recordDegradedStage('knowledge', exc instanceof Error ? exc.name : typeof exc);
-        return {
-          entries: [] as Array<Partial<KnowledgeEntry>>,
-          context: '',
-          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
-        };
-      }
-    })(),
-    (async () => {
-      try {
-        const searchResult = await services.searchWeb(contentQuery);
-        const items = searchResult.items;
-        const context = services.buildSearchContext(items);
-        let error: string | null = null;
-        if (searchResult.error_type) {
-          error = `${searchResult.error_type}: ${searchResult.error_message || ''}`.trim();
-          recordDegradedStage('search', searchResult.error_type);
-        }
-        return { items, context, error };
-      } catch (exc) {
-        recordDegradedStage('search', exc instanceof Error ? exc.name : typeof exc);
-        return {
-          items: [] as Array<{ source: string }>,
-          context: '',
-          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
-        };
-      }
-    })(),
-    (async () => {
-      // D3 会话记忆召回 (TASK-004 G4): recall top-K MemoryItem from memory_space_id (per-pet isolation, C-009).
-      // memory_space_id optional — absent → skip recall (single-turn backward-compat).
-      // DB 故障 fail-open (返空 memory_context + log), 不静默吞 — 复用 knowledge/search 的 try-catch + error 记录 pattern.
-      if (typeof job.data.memory_space_id !== 'number') {
-        return { context: undefined as MemoryContext | undefined, error: null as string | null };
-      }
-      try {
-        const context = await services.recallMemory(job.data.memory_space_id);
-        return { context, error: null as string | null };
-      } catch (exc) {
-        recordDegradedStage('memory_recall', exc instanceof Error ? exc.name : typeof exc);
-        return {
-          context: undefined as MemoryContext | undefined,
-          error: `${(exc as Error).constructor.name}: ${(exc as Error).message}`,
-        };
-      }
-    })(),
-    job.data.role_card_key ? services.getRoleCardByKey(job.data.role_card_key) : Promise.resolve(null),
-    services.getActiveRoleCard(),
-  ]);
-
-  const knowledgeEntries = knowledgeOutcome.entries;
-  const knowledgeContext = knowledgeOutcome.context;
-  const knowledgeError = knowledgeOutcome.error;
-
-  const searchItems = searchOutcome.items;
-  const searchContext = searchOutcome.context;
-  const searchError = searchOutcome.error;
-
-  const memoryContext = memoryOutcome.context;
-  const memoryRecallError = memoryOutcome.error;
-
-  // Role card resolution
-  let explicitRoleCard:
-    | {
-        key: string;
-        enabled: boolean;
-        system_prompt: string;
-        tone: RoleCardValue;
-        constraints: RoleCardValue;
-      }
-    | undefined;
-  if (explicitCardRow && explicitCardRow.enabled) {
-    explicitRoleCard = {
-      key: explicitCardRow.key,
-      enabled: explicitCardRow.enabled,
-      system_prompt: explicitCardRow.system_prompt,
-      tone: explicitCardRow.tone,
-      constraints: explicitCardRow.constraints,
-    };
-  }
-
-  let activeRoleCard:
-    | {
-        key: string;
-        enabled: boolean;
-        system_prompt: string;
-        tone: RoleCardValue;
-        constraints: RoleCardValue;
-      }
-    | undefined;
-  if (activeCardRow && activeCardRow.enabled) {
-    activeRoleCard = {
-      key: activeCardRow.key,
-      enabled: activeCardRow.enabled,
-      system_prompt: activeCardRow.system_prompt,
-      tone: activeCardRow.tone,
-      constraints: activeCardRow.constraints,
-    };
-  }
-
-  // Generate reply
   const generation = await services.generateReplyWithMeta({
     content: comment.content || '',
     style_mode: styleMode,
     length_mode: lengthMode,
-    knowledge_context: knowledgeContext,
-    search_context: searchContext,
-    memory_context: memoryContext,
+    knowledge_context: enrichment.knowledgeContext,
+    search_context: enrichment.searchContext,
+    memory_context: enrichment.memoryContext,
     role_profile:
       job.data.role_profile && job.data.role_profile !== 'auto'
         ? job.data.role_profile
         : services.roleProfileDefault,
-    role_card: explicitRoleCard,
-    active_role_card: activeRoleCard,
+    role_card: enrichment.explicitRoleCard,
+    active_role_card: enrichment.activeRoleCard,
   });
 
   const replyText = generation.reply_text;
-  const generationFlags: Record<string, unknown> = {
-    llm_provider: generation.provider,
-    llm_fallback: generation.used_fallback,
-    knowledge_hit: knowledgeEntries.length > 0,
-    knowledge_categories: knowledgeEntries.map((e) => e.category),
-    search_hit: searchItems.length > 0,
-    search_sources: searchItems.map((i) => i.source),
-    memory_hit: (memoryContext?.items.length ?? 0) > 0,
-    memory_recall_count: memoryContext?.items.length ?? 0,
-    role_profile: generation.resolved_role_profile,
-    role_card_key: generation.resolved_role_card_key,
-  };
-  if (knowledgeError) {
-    generationFlags.knowledge_error = knowledgeError;
-  }
-  if (searchError) {
-    generationFlags.search_error = searchError;
-  }
-  if (memoryRecallError) {
-    generationFlags.memory_recall_error = memoryRecallError;
-  }
-  if (generation.error_type) {
-    generationFlags.llm_error_type = generation.error_type;
-  }
-  if (generation.error_message) {
-    generationFlags.llm_error_message = generation.error_message;
-  }
+  const generationFlags = buildGenerationFlags(enrichment, generation);
 
-  // Deduplication check
   if (comment.user_id && (await services.isRecentDuplicate(comment.user_id, replyText))) {
-    const jobId = await services.createReplyJob({
-      comment_id: comment.comment_id,
-      canonical_comment_id: comment.canonical_comment_id,
+    await finalizeCommentJobOutcome({
+      services,
+      obs,
+      traceId,
+      platform,
+      comment,
       status: 'dedupe_skipped',
-      style_mode: styleMode,
-      length_mode: lengthMode,
-      reply_text: replyText,
-      risk_flags: { ...generationFlags, reason: 'recent_phrase_duplicate' },
+      styleMode,
+      lengthMode,
+      replyText,
+      riskFlags: { ...generationFlags, reason: 'recent_phrase_duplicate' },
       attempts: 1,
-      published_at: null,
+      publishedAt: null,
+      obsMetadata: { reason: 'recent_phrase_duplicate' },
+      signalKey: 'signal:dedupe-latest',
+      signalContent: `Deduped reply for comment ${comment.comment_id}; recent phrase matched an existing user reply.`,
     });
-
-    log.info('worker_job_finished', {
-      trace_id: traceId,
-      comment_id: comment.comment_id,
-      job_id: jobId,
-      status: 'dedupe_skipped',
-      style_mode: styleMode,
-      length_mode: lengthMode,
-    });
-
-    finishObservability('dedupe_skipped', {
-      jobId,
-      metadata: {
-        style_mode: styleMode,
-        length_mode: lengthMode,
-        reason: 'recent_phrase_duplicate',
-      },
-    });
-
-    await recordCompanionSignal(
-      'signal:dedupe-latest',
-      `Deduped reply for comment ${comment.comment_id}; recent phrase matched an existing user reply.`,
-      {
-        job_id: jobId,
-        status: 'dedupe_skipped',
-        platform,
-      },
-    );
-
     return { ok: true, status: 'dedupe_skipped', trace_id: traceId };
   }
 
-  // Safety check
   const [safe, riskFlags] = await services.safetyCheck(replyText);
   const safetyAction = services.decideSafetyAction(safe, riskFlags);
 
   if (safetyAction === 'blocked' || safetyAction === 'manual_queue') {
-    const jobId = await services.createReplyJob({
-      comment_id: comment.comment_id,
-      canonical_comment_id: comment.canonical_comment_id,
+    const decision = (riskFlags as Record<string, unknown>).decision;
+    await finalizeCommentJobOutcome({
+      services,
+      obs,
+      traceId,
+      platform,
+      comment,
       status: safetyAction,
-      style_mode: styleMode,
-      length_mode: lengthMode,
-      reply_text: replyText,
-      risk_flags: { ...generationFlags, ...riskFlags },
+      styleMode,
+      lengthMode,
+      replyText,
+      riskFlags: { ...generationFlags, ...riskFlags },
       attempts: 1,
-      published_at: null,
+      publishedAt: null,
+      obsMetadata: { decision },
+      signalKey: `signal:${safetyAction}-latest`,
+      signalContent: `Moved comment ${comment.comment_id} into ${safetyAction} after safety review.`,
+      signalExtra: { decision },
     });
 
-    log.info('worker_job_finished', {
-      trace_id: traceId,
-      comment_id: comment.comment_id,
-      job_id: jobId,
-      status: safetyAction,
-      style_mode: styleMode,
-      length_mode: lengthMode,
-    });
-
-    finishObservability(safetyAction, {
-      jobId,
-      metadata: {
-        style_mode: styleMode,
-        length_mode: lengthMode,
-        decision: (riskFlags as Record<string, unknown>).decision,
-      },
-    });
-
-    await recordCompanionSignal(
-      `signal:${safetyAction}-latest`,
-      `Moved comment ${comment.comment_id} into ${safetyAction} after safety review.`,
-      {
-        job_id: jobId,
-        status: safetyAction,
-        platform,
-        decision: (riskFlags as Record<string, unknown>).decision,
-      },
-    );
-
-    // L10 reject classification:
-    //  - safetyAction === 'blocked' (keyword/PII violation, safety.ts:257 guard) → HARD REJECT.
-    //    Returns {ok:false, status:'hard_reject'} WITHOUT throwing → BullMQ marks the job
-    //    completed → NO retry. This is intentional: hard rejects must not stack BullMQ
-    //    exponential backoff on top of content that will never pass safety review.
-    //  - safetyAction === 'manual_queue' (medium-risk, human review) → soft path, no retry
-    //    (kept as {ok:true, status:'manual_queue'} so the operator can curate the queue).
     if (safetyAction === 'blocked') {
       return {
         ok: false,
@@ -470,16 +204,6 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     };
   }
 
-  // C-layer per-persona rate limit (TASK-006, F2 token bucket capacity=20 / refill 20/min).
-  // Stacks on top of the BullMQ global limiter (task-queue.ts:67 max=100/min) — the
-  // per-persona bucket is STRICTER, so one persona cannot exhaust the global budget.
-  // L10 retryable vs hard-reject distinction:
-  //  - rate_limited → throw RetryableWorkerError('rate_limited_retryable') → BullMQ retries
-  //    with exponential backoff (RETRYABLE path — transient throttle, safe to retry later).
-  //  - hard_reject (safetyAction==='blocked' above) → returns without throwing → NO retry.
-  // persona_id source: queuePayload.persona_id (TASK-002, set by comment-ingest:153) with
-  // fail-safe fallback to getActivePersonaName() (resolvePersonaIdForRateLimit). A null
-  // persona never rate-limits (fail-open, L7 tuple contract intact).
   const rateLimitPersonaId = await resolvePersonaIdForRateLimit(job.data.persona_id);
   const rateLimitDecision = checkPersonaRateLimit(rateLimitPersonaId);
   if (!rateLimitDecision.allowed) {
@@ -491,7 +215,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       status: 'rate_limited_retryable',
     });
 
-    finishObservability('rate_limited_retryable', {
+    obs.finishObservability('rate_limited_retryable', {
       metadata: {
         persona_id: rateLimitPersonaId,
         reason: rateLimitDecision.reason,
@@ -501,7 +225,6 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     throw new RetryableWorkerError('rate_limited_retryable');
   }
 
-  // Publish reply
   const [published, publishReason, publishedAt, publishResult] = await services.publishIntentWithResult(
     buildPublishIntent({
       interaction,
@@ -541,47 +264,28 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     jobRiskFlags.new_rpid = newRpidValue;
   }
 
-  const jobId = await services.createReplyJob({
-    comment_id: comment.comment_id,
-    canonical_comment_id: comment.canonical_comment_id,
+  await finalizeCommentJobOutcome({
+    services,
+    obs,
+    traceId,
+    platform,
+    comment,
     status,
-    style_mode: styleMode,
-    length_mode: lengthMode,
-    reply_text: replyText,
-    risk_flags: jobRiskFlags,
+    styleMode,
+    lengthMode,
+    replyText,
+    riskFlags: jobRiskFlags,
     attempts: 1,
-    published_at: publishedAt,
-  });
-
-  log.info('worker_job_finished', {
-    trace_id: traceId,
-    comment_id: comment.comment_id,
-    job_id: jobId,
-    status,
-    style_mode: styleMode,
-    length_mode: lengthMode,
-    publish_reason: publishReason,
-  });
-
-  finishObservability(status, {
-    jobId,
-    metadata: { style_mode: styleMode, length_mode: lengthMode, publish_reason: publishReason },
-  });
-
-  await recordCompanionSignal(
-    published ? 'signal:publish-latest' : 'signal:manual-queue-latest',
-    published
+    publishedAt,
+    logExtra: { publish_reason: publishReason },
+    obsMetadata: { publish_reason: publishReason },
+    signalKey: published ? 'signal:publish-latest' : 'signal:manual-queue-latest',
+    signalContent: published
       ? `Published reply for comment ${comment.comment_id} with reason ${publishReason}.`
       : `Publish attempt for comment ${comment.comment_id} fell back to manual_queue with reason ${publishReason}.`,
-    {
-      job_id: jobId,
-      status,
-      platform,
-      publish_reason: publishReason,
-    },
-  );
+    signalExtra: { publish_reason: publishReason },
+  });
 
-  // Remember phrase if published
   if (published && comment.user_id) {
     await services.rememberReplyPhrase(comment.user_id, replyText);
   }
