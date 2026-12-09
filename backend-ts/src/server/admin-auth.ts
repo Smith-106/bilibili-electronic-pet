@@ -82,13 +82,20 @@ export function verifyAdminSessionToken(token: string, settings: RuntimeSettings
     return false;
   }
 
-  const separatorIndex = normalizedToken.indexOf('.');
-  if (separatorIndex <= 0 || separatorIndex === normalizedToken.length - 1) {
+  const parts = normalizedToken.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
     return false;
   }
 
-  const encodedPayload = normalizedToken.slice(0, separatorIndex);
-  const encodedSignature = normalizedToken.slice(separatorIndex + 1);
+  const [encodedPayload, encodedSignature] = parts;
+  // IMP-M01: verify HMAC-SHA256 signature in constant time BEFORE decoding or parsing JSON
+  // so unauthenticated input never reaches JSON.parse and cannot probe payload-parse vs signature timing.
+  const expectedSignature = buildSignature(encodedPayload, secret);
+  const actualSignature = Buffer.from(encodedSignature, 'base64url');
+  if (expectedSignature.length !== actualSignature.length || !timingSafeEqual(expectedSignature, actualSignature)) {
+    return false;
+  }
+
   const decodedPayload = decodeBase64Url(encodedPayload);
   if (!decodedPayload) {
     return false;
@@ -111,12 +118,5 @@ export function verifyAdminSessionToken(token: string, settings: RuntimeSettings
     return false;
   }
 
-  const expectedSignature = buildSignature(encodedPayload, secret);
-  const actualSignature = Buffer.from(encodedSignature, 'base64url');
-
-  if (expectedSignature.length !== actualSignature.length) {
-    return false;
-  }
-
-  return timingSafeEqual(expectedSignature, actualSignature);
+  return true;
 }

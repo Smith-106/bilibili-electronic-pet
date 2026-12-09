@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { issueAdminSession, resolveAdminSessionSecret, verifyAdminSessionToken } from '../src/server/admin-auth.js';
@@ -110,10 +111,14 @@ describe('admin auth session helpers', () => {
     expect(verifyAdminSessionToken(`${issued?.token}extra`, settings, now)).toBe(false);
   });
 
-  it('rejects invalid JSON payloads before signature comparison', () => {
+  it('verifies signature before parsing JSON and rejects multi-segment or signed invalid-JSON tokens (IMP-M01)', () => {
     const settings = buildSettings({ apiKey: 'api-key' });
     const encodedPayload = Buffer.from('not-json', 'utf8').toString('base64url');
 
     expect(verifyAdminSessionToken(`${encodedPayload}.sig`, settings)).toBe(false);
+    expect(verifyAdminSessionToken('a.b.c', settings)).toBe(false);
+
+    const validSigForInvalidJson = createHmac('sha256', 'api-key').update(encodedPayload, 'utf8').digest('base64url');
+    expect(verifyAdminSessionToken(`${encodedPayload}.${validSigForInvalidJson}`, settings)).toBe(false);
   });
 });

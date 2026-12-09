@@ -2622,6 +2622,14 @@ describe('main default dependency coverage', () => {
     ).toBe(false);
     delete process.env.NODE_ENV;
     expect(
+      t.checkApiKey(
+        { headers: {} } as any,
+        reply as any,
+        buildSettings({ apiKey: '', adminSessionSecret: 'session-only-secret' }),
+      ),
+    ).toBe(false);
+    expect(reply.code).toHaveBeenLastCalledWith(401);
+    expect(
       t.checkCommentIngressAuth({ headers: {} } as any, reply as any, buildSettings({ commentIngressToken: '' })),
     ).toBe(true);
     expect(

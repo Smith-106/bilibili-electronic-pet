@@ -45,7 +45,12 @@ function checkApiKey(request: FastifyRequest, reply: FastifyReply, settings: Run
   }
 
   const expected = settings.apiKey.trim();
+  const hasSessionSecret = String(settings.adminSessionSecret ?? '').trim().length > 0;
   if (!expected) {
+    if (hasSessionSecret) {
+      void reply.code(401).send({ detail: 'unauthorized' });
+      return false;
+    }
     if (isProductionRuntime()) {
       recordAuthUnconfigured('admin_auth');
       void reply.code(503).send({ detail: 'admin_auth_unconfigured' });
