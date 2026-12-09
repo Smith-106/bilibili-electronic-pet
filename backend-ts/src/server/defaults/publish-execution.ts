@@ -223,9 +223,11 @@ export async function defaultPublishGatewayReply(
         status: payload.published === false ? 'failed' : 'published',
       };
     } catch (error) {
+      // IMP-H13: converge caught error to normalized safe enum instead of leaking raw error.message.
+      const normalized = defaultNormalizePublishFailureReason(error instanceof Error ? error.message : '');
       return {
         published: false,
-        reason: error instanceof Error ? error.message : 'webhook_failed',
+        reason: normalized === 'invalid_response' ? 'webhook_failed' : normalized,
         publishedAt,
         status: 'failed',
       };
@@ -246,9 +248,11 @@ export async function defaultPublishGatewayReply(
     try {
       result = await postReply(commentId, replyText);
     } catch (error) {
+      // IMP-H13: converge caught error to normalized safe enum instead of leaking raw error.message.
+      const normalized = defaultNormalizePublishFailureReason(error instanceof Error ? error.message : '');
       return {
         published: false,
-        reason: error instanceof Error ? error.message : 'publish_failed',
+        reason: normalized === 'invalid_response' ? 'publish_failed' : normalized,
         publishedAt,
         status: 'failed',
       };

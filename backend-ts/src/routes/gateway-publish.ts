@@ -169,7 +169,6 @@ export function registerGatewayPublishRoutes(app: FastifyInstance, deps: Gateway
         status: 'failed',
         metadata: {
           reason: normalizedReason,
-          raw_reason: publishResult.reason,
           mode: platform ? 'platform' : 'gateway',
           ...(platform ? { platform } : {}),
         },

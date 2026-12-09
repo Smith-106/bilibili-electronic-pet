@@ -544,7 +544,7 @@ export async function generateWithLLM(params: {
         scope: 'llm-client',
         role_profile: roleProfile,
         length_mode: lengthMode,
-        error: error instanceof Error ? error.message : String(error),
+        error_class: error instanceof Error ? error.name : typeof error,
       },
     }).catch((err: unknown) => {
       console.warn(

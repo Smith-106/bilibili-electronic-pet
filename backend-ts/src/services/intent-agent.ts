@@ -44,7 +44,7 @@ export async function classifyReplyIntent(userComment: string): Promise<ReplyInt
       event_type: 'intent_classification_failed',
       trace_id: ensureTraceId(),
       status: 'failed',
-      metadata: { error: error instanceof Error ? error.message : String(error) },
+      metadata: { error_class: error instanceof Error ? error.name : typeof error },
     }).catch((err: unknown) => {
       console.warn(
         JSON.stringify({

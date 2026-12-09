@@ -2922,7 +2922,7 @@ describe('main default dependency coverage', () => {
       t.defaultPublishGatewayReply(buildSettings({ publisherMode: 'webhook' }), payload),
     ).resolves.toMatchObject({
       published: false,
-      reason: 'webhook boom',
+      reason: 'webhook_failed',
       status: 'failed',
     });
 

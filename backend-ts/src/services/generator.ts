@@ -271,7 +271,7 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
         scope: 'generator',
         role_profile: role_profile,
         style_mode: style_mode,
-        error: error instanceof Error ? error.message : String(error),
+        error_class: error instanceof Error ? error.name : typeof error,
       },
     }).catch((err: unknown) => {
       console.warn(
