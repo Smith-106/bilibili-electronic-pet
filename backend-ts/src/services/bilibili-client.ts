@@ -300,7 +300,7 @@ export interface VisibilityProbeConfig {
 const MAX_PROBE_PAGES = (() => {
   const raw = process.env.VISIBILITY_PROBE_MAX_PAGES ?? '';
   const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 20 ? parsed : 5;
 })();
 
 /**

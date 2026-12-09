@@ -175,7 +175,11 @@ export async function defaultIsPassiveResponseViolationExceeded(): Promise<boole
 // so a DB blip must NOT be assumed safe — unlike the backoff_active_rate /
 // passive_response_violation gates which are soft signals (fail-open). The window
 // default (86400s / 24h) is a conservative placeholder tunable by SME DD-03.
-const BEHAVIOR_ANOMALY_WINDOW_SECONDS = Number.parseInt(process.env.BEHAVIOR_ANOMALY_WINDOW_SECONDS ?? '', 10) || 86400;
+const rawBehaviorAnomalyWindow = Number.parseInt(process.env.BEHAVIOR_ANOMALY_WINDOW_SECONDS ?? '', 10);
+const BEHAVIOR_ANOMALY_WINDOW_SECONDS =
+  Number.isFinite(rawBehaviorAnomalyWindow) && rawBehaviorAnomalyWindow >= 60 && rawBehaviorAnomalyWindow <= 2_592_000
+    ? rawBehaviorAnomalyWindow
+    : 86400;
 
 export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
   const prisma = getPrisma();
@@ -230,7 +234,11 @@ export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
 // window OR on DB error): mirrors isBehaviorAnomalyCountZero — a DB blip must NOT be assumed
 // safe. probe_failed verdicts are NOT counted here (they record no antirisk signal, C-004
 // fail-open), so a transient probe glitch cannot flip this red.
-const REPLY_VISIBILITY_WINDOW_SECONDS = Number.parseInt(process.env.REPLY_VISIBILITY_WINDOW_SECONDS ?? '', 10) || 86400;
+const rawReplyVisibilityWindow = Number.parseInt(process.env.REPLY_VISIBILITY_WINDOW_SECONDS ?? '', 10);
+const REPLY_VISIBILITY_WINDOW_SECONDS =
+  Number.isFinite(rawReplyVisibilityWindow) && rawReplyVisibilityWindow >= 60 && rawReplyVisibilityWindow <= 2_592_000
+    ? rawReplyVisibilityWindow
+    : 86400;
 
 export async function defaultIsReplyVisibilityHealthy(): Promise<boolean> {
   const prisma = getPrisma();

@@ -30,7 +30,7 @@ function loadSearchConfig(): SearchConfig | null {
   const maxResultsRaw = parseInt(process.env.SEARCH_MAX_RESULTS || '5', 10);
   const maxResults = Number.isFinite(maxResultsRaw) && maxResultsRaw > 0 && maxResultsRaw <= 10 ? maxResultsRaw : 5;
   const timeoutRaw = parseInt(process.env.SEARCH_TIMEOUT || '10000', 10);
-  const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 10000;
+  const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && timeoutRaw <= 60_000 ? timeoutRaw : 10000;
 
   if (!apiKey) {
     return null;

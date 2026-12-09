@@ -43,9 +43,9 @@ type ActiveBilibiliCredential = {
   buvid4: string | null;
 };
 
-function readIntegerEnv(name: string, fallback: number): number {
+function readIntegerEnv(name: string, fallback: number, min: number, max: number): number {
   const parsed = Number.parseInt(process.env[name] ?? '', 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 }
 
 function buildCommonConfig(): Omit<
@@ -58,8 +58,8 @@ function buildCommonConfig(): Omit<
     userAgent:
       process.env.BILIBILI_USER_AGENT ||
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0',
-    timeout: readIntegerEnv('BILIBILI_TIMEOUT', 30000),
-    retries: readIntegerEnv('BILIBILI_RETRIES', 3),
+    timeout: readIntegerEnv('BILIBILI_TIMEOUT', 30000, 100, 120_000),
+    retries: readIntegerEnv('BILIBILI_RETRIES', 3, 1, 10),
   };
 }
 
