@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = join(ROOT, 'backend-ts/src/server/contracts.ts');
-const PLATFORM_SRC = join(ROOT, 'backend-ts/src/server/platform-contracts.ts');
+const PLATFORM_SRC = join(ROOT, 'backend-ts/src/domain/contracts/platform.ts');
 const OUT = join(ROOT, 'frontend/src/lib/contracts.generated.ts');
 
 // 需要从后端契约抽取的类型名 -> 前端导出别名

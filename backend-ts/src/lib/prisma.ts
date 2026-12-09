@@ -4,7 +4,7 @@ import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { PrismaLibSql } from '@prisma/adapter-libsql';
 
-import type { ConnectionStatus } from '../server/contracts.js';
+import type { ConnectionStatus } from '../domain/contracts/runtime.js';
 import { parseOptionalEnvInt } from './env-parse.js';
 import { createLogger } from './logger.js';
 

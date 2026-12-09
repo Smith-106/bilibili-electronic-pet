@@ -1,7 +1,7 @@
 import { Redis } from 'ioredis';
 
-import type { ConnectionStatus } from '../server/contracts.js';
-import { buildRedisConnectionConfig } from '../workers/config.js';
+import type { ConnectionStatus } from '../domain/contracts/runtime.js';
+import { buildRedisConnectionConfig } from './redis-config.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('redis');

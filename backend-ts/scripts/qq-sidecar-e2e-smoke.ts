@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { createServer as createBackendServer } from '../src/main.js';
+import { closeSharedRuntimeState } from '../src/lib/shared-runtime-state.js';
 import type { RuntimeSettings, ServerDependencies } from '../src/server/contracts.js';
 import { createServer as createQqSidecarServer } from '../../qq-sidecar/src/server.js';
 import { resolveReportOutputPath } from '../../qq-sidecar/src/report-path.js';
@@ -244,6 +245,7 @@ async function main(): Promise<void> {
     );
   } finally {
     await backend.close();
+    await closeSharedRuntimeState();
     await sidecar.close();
     await new Promise<void>((resolve, reject) => {
       onebotServer.close((error) => {

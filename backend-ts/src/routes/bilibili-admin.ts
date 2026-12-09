@@ -2,21 +2,11 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { DuplicateKeyError } from '../lib/duplicate-key-error.js';
 import { parseEnvInt } from '../lib/env-parse.js';
-import {
-  activateBilibiliCredential,
-  countBilibiliCredentials,
-  countCommentsByVideoId,
-  createBilibiliCredential,
-  deleteBilibiliCredential,
-  deleteBilibiliVideo,
-  getBilibiliCredentialById,
-  getBilibiliVideoById,
-  listBilibiliCredentials,
-  updateBilibiliVideoPollEnabled,
-} from '../services/db-queries.js';
-import { pollAllVideos, pollVideoById } from '../services/bilibili-poller.js';
 import type { RuntimeSettings } from '../server/contracts.js';
-import { encrypt } from '../services/credential-crypto.js';
+import {
+  getDefaultBilibiliAdminRouteServiceDeps,
+  type BilibiliAdminRouteServiceDeps,
+} from '../server/route-defaults.js';
 
 type BilibiliStatusResponse = {
   ok: boolean;
@@ -58,9 +48,27 @@ export type BilibiliAdminRouteDependencies = {
     row: Record<string, unknown>,
     options?: { commentCount?: number },
   ) => Record<string, unknown>;
-};
+} & Partial<BilibiliAdminRouteServiceDeps>;
 
 export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: BilibiliAdminRouteDependencies): void {
+  const resolveServices = (): BilibiliAdminRouteServiceDeps => ({
+    ...getDefaultBilibiliAdminRouteServiceDeps(),
+    ...(deps.activateBilibiliCredential ? { activateBilibiliCredential: deps.activateBilibiliCredential } : {}),
+    ...(deps.countBilibiliCredentials ? { countBilibiliCredentials: deps.countBilibiliCredentials } : {}),
+    ...(deps.countCommentsByVideoId ? { countCommentsByVideoId: deps.countCommentsByVideoId } : {}),
+    ...(deps.createBilibiliCredential ? { createBilibiliCredential: deps.createBilibiliCredential } : {}),
+    ...(deps.deleteBilibiliCredential ? { deleteBilibiliCredential: deps.deleteBilibiliCredential } : {}),
+    ...(deps.deleteBilibiliVideo ? { deleteBilibiliVideo: deps.deleteBilibiliVideo } : {}),
+    ...(deps.getBilibiliCredentialById ? { getBilibiliCredentialById: deps.getBilibiliCredentialById } : {}),
+    ...(deps.getBilibiliVideoById ? { getBilibiliVideoById: deps.getBilibiliVideoById } : {}),
+    ...(deps.listBilibiliCredentials ? { listBilibiliCredentials: deps.listBilibiliCredentials } : {}),
+    ...(deps.updateBilibiliVideoPollEnabled
+      ? { updateBilibiliVideoPollEnabled: deps.updateBilibiliVideoPollEnabled }
+      : {}),
+    ...(deps.pollAllVideos ? { pollAllVideos: deps.pollAllVideos } : {}),
+    ...(deps.pollVideoById ? { pollVideoById: deps.pollVideoById } : {}),
+    ...(deps.encrypt ? { encrypt: deps.encrypt } : {}),
+  });
   app.get('/api/admin/bilibili/status', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
     const response = await deps.getBilibiliStatus();
@@ -123,7 +131,8 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
-    const video = await getBilibiliVideoById(videoId);
+    const svc = resolveServices();
+    const video = await svc.getBilibiliVideoById(videoId);
     if (!video) return reply.code(404).send({ detail: 'video_not_found' });
 
     const body = request.body as Record<string, unknown> | undefined;
@@ -133,7 +142,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
       return reply.code(400).send({ detail: 'invalid_poll_enabled' });
     }
     const pollEnabled = requestedPollEnabled ?? !video.poll_enabled;
-    await updateBilibiliVideoPollEnabled(videoId, pollEnabled);
+    await svc.updateBilibiliVideoPollEnabled(videoId, pollEnabled);
 
     return reply.send({ ok: true, item: { id: videoId, bvid: video.bvid, poll_enabled: pollEnabled } });
   });
@@ -143,10 +152,11 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
-    const video = await getBilibiliVideoById(videoId);
+    const svc = resolveServices();
+    const video = await svc.getBilibiliVideoById(videoId);
     if (!video) return reply.code(404).send({ detail: 'video_not_found' });
 
-    await deleteBilibiliVideo(videoId);
+    await svc.deleteBilibiliVideo(videoId);
     return reply.send({ ok: true, deleted_id: videoId });
   });
 
@@ -155,10 +165,11 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
-    const video = await getBilibiliVideoById(videoId);
+    const svc = resolveServices();
+    const video = await svc.getBilibiliVideoById(videoId);
     if (!video) return reply.code(404).send({ detail: 'video_not_found' });
 
-    const result = await pollVideoById(videoId);
+    const result = await svc.pollVideoById(videoId);
     if (result.status === 'disabled') {
       return reply.code(409).send({ detail: 'bilibili_not_configured', result });
     }
@@ -169,9 +180,9 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
       return reply.code(502).send({ detail: 'bilibili_sync_failed', result });
     }
 
-    const refreshedVideo = await getBilibiliVideoById(videoId);
+    const refreshedVideo = await svc.getBilibiliVideoById(videoId);
     const resolvedVideo = refreshedVideo ?? video;
-    const commentCount = await countCommentsByVideoId(resolvedVideo.bvid);
+    const commentCount = await svc.countCommentsByVideoId(resolvedVideo.bvid);
 
     return reply.send({
       ok: true,
@@ -182,7 +193,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
 
   app.post('/api/admin/bilibili/poll', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
-    const result = await pollAllVideos();
+    const result = await resolveServices().pollAllVideos();
     if (result.status === 'disabled') {
       return reply.code(409).send({ detail: 'bilibili_not_configured', result });
     }
@@ -192,7 +203,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   app.get('/api/admin/bilibili/credentials', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
     const credLimit = parseEnvInt(process.env.BILIBILI_CREDENTIAL_LIST_LIMIT, 100, 1, 1000);
-    const items = await listBilibiliCredentials(credLimit);
+    const items = await resolveServices().listBilibiliCredentials(credLimit);
 
     return reply.send({
       ok: true,
@@ -239,14 +250,15 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
       return reply.code(400).send({ detail: 'invalid_expires_at' });
     }
 
-    const existingCount = await countBilibiliCredentials();
+    const svc = resolveServices();
+    const existingCount = await svc.countBilibiliCredentials();
     const isActive = existingCount === 0;
-    const encSessdata = encrypt(sessdata);
-    const encBiliJct = encrypt(biliJct);
-    const encBuvid3 = encrypt(buvid3);
-    const encBuvid4 = buvid4 ? encrypt(buvid4) : null;
+    const encSessdata = svc.encrypt(sessdata);
+    const encBiliJct = svc.encrypt(biliJct);
+    const encBuvid3 = svc.encrypt(buvid3);
+    const encBuvid4 = buvid4 ? svc.encrypt(buvid4) : null;
 
-    const credential = await createBilibiliCredential({
+    const credential = await svc.createBilibiliCredential({
       name,
       sessdata: encSessdata,
       bili_jct: encBiliJct,
@@ -272,10 +284,11 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const credentialId = Number((request.params as Record<string, string>).credentialId);
     if (!Number.isFinite(credentialId)) return reply.code(400).send({ detail: 'invalid_credential_id' });
 
-    const credential = await getBilibiliCredentialById(credentialId);
+    const svc = resolveServices();
+    const credential = await svc.getBilibiliCredentialById(credentialId);
     if (!credential) return reply.code(404).send({ detail: 'credential_not_found' });
 
-    await activateBilibiliCredential(credentialId);
+    await svc.activateBilibiliCredential(credentialId);
 
     return reply.send({ ok: true, active_credential_id: credentialId });
   });
@@ -285,10 +298,11 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const credentialId = Number((request.params as Record<string, string>).credentialId);
     if (!Number.isFinite(credentialId)) return reply.code(400).send({ detail: 'invalid_credential_id' });
 
-    const credential = await getBilibiliCredentialById(credentialId);
+    const svc = resolveServices();
+    const credential = await svc.getBilibiliCredentialById(credentialId);
     if (!credential) return reply.code(404).send({ detail: 'credential_not_found' });
 
-    await deleteBilibiliCredential(credentialId);
+    await svc.deleteBilibiliCredential(credentialId);
     return reply.send({ ok: true, deleted_id: credentialId });
   });
 }

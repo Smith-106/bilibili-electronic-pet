@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { listComments } from '../services/db-queries.js';
 import type { ReplyJob, RuntimeSettings } from '../server/contracts.js';
 import { buildCommentRouteContext } from '../server/comment-job-queries.js';
+import { getDefaultCommentRouteServiceDeps, type CommentRouteServiceDeps } from '../server/route-defaults.js';
 
 export type CommentRoutesDependencies = {
   settings: RuntimeSettings;
@@ -14,16 +14,18 @@ export type CommentRoutesDependencies = {
   }) =>
     | Promise<{ ok: boolean; comment: Record<string, unknown>; jobs: ReplyJob[] }>
     | { ok: boolean; comment: Record<string, unknown>; jobs: ReplyJob[] };
-};
+} & Partial<CommentRouteServiceDeps>;
 
 export function registerCommentRoutes(app: FastifyInstance, deps: CommentRoutesDependencies): void {
+  const resolveListComments = () => deps.listComments ?? getDefaultCommentRouteServiceDeps().listComments;
+
   app.get('/comments', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
 
     const query = request.query as Record<string, unknown>;
     const limit = deps.parseAdminLimit(query.limit, 50, 1, 500);
     const offset = deps.parseAdminOffset(query.offset, 0, 0, 100000);
-    const { total, items } = await listComments({ offset, limit });
+    const { total, items } = await resolveListComments()({ offset, limit });
     return reply.send({
       ok: true,
       total,

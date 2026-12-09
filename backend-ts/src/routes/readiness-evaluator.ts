@@ -6,8 +6,10 @@ import type {
   PlatformConnectionSnapshot,
   RuntimeSettings,
 } from '../server/contracts.js';
-import { isCompliancePassive } from '../services/compliance-mode.js';
-import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
+import {
+  getDefaultReadinessRouteServiceDeps,
+  type ReadinessRouteServiceDeps,
+} from '../server/route-defaults.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('readiness');
@@ -52,29 +54,40 @@ export type ReadinessRouteDependencies = {
   isReplyVisibilityHealthy: () => Promise<boolean> | boolean;
   isComplianceModePassive?: () => boolean;
   isReadinessAuthenticated?: (request: FastifyRequest, settings: RuntimeSettings) => boolean;
-};
+} & Partial<Pick<ReadinessRouteServiceDeps, 'ensureTraceId' | 'recordObservabilityEvent'>>;
+
+function resolveReadinessServices(deps: ReadinessRouteDependencies): ReadinessRouteServiceDeps {
+  const defaults = getDefaultReadinessRouteServiceDeps();
+  return {
+    isCompliancePassive: deps.isComplianceModePassive ?? defaults.isCompliancePassive,
+    ensureTraceId: deps.ensureTraceId ?? defaults.ensureTraceId,
+    recordObservabilityEvent: deps.recordObservabilityEvent ?? defaults.recordObservabilityEvent,
+  };
+}
 
 function isPublishingReady(snapshot: PlatformConnectionSnapshot): boolean {
   const publishCapability = snapshot.capabilities.find((entry) => entry.key === 'publish');
   return publishCapability?.status === 'available' || publishCapability?.status === 'partial';
 }
 
-function emitProbeError(probe: string, error: unknown): void {
-  void recordObservabilityEvent({
-    event_type: 'readiness_probe_error',
-    trace_id: ensureTraceId(),
-    status: 'failed',
-    metadata: {
-      probe,
-      error_class: error instanceof Error ? error.name : typeof error,
-    },
-  }).catch(() => {});
+function emitProbeError(svc: ReadinessRouteServiceDeps, probe: string, error: unknown): void {
+  void svc
+    .recordObservabilityEvent({
+      event_type: 'readiness_probe_error',
+      trace_id: svc.ensureTraceId(),
+      status: 'failed',
+      metadata: {
+        probe,
+        error_class: error instanceof Error ? error.name : typeof error,
+      },
+    })
+    .catch(() => {});
 }
 
-async function recordComplianceModeCheck(passive: boolean): Promise<void> {
-  await recordObservabilityEvent({
+async function recordComplianceModeCheck(svc: ReadinessRouteServiceDeps, passive: boolean): Promise<void> {
+  await svc.recordObservabilityEvent({
     event_type: 'compliance_mode_check',
-    trace_id: ensureTraceId(),
+    trace_id: svc.ensureTraceId(),
     status: passive ? 'passive' : 'off',
     metadata: { compliance_mode: passive ? 'passive' : 'off' },
   });
@@ -87,6 +100,7 @@ export async function evaluateFullReadiness(
   foundationBlockers: string[],
   foundationReady: boolean,
 ): Promise<Record<string, unknown>> {
+  const svc = resolveReadinessServices(deps);
   const configStatus = deps.buildDefaultReadinessSummary(deps.settings);
 
   let bilibiliDiagnostics: BilibiliDiagnostics;
@@ -94,7 +108,7 @@ export async function evaluateFullReadiness(
     try {
       bilibiliDiagnostics = await deps.buildBilibiliDiagnostics();
     } catch (error) {
-      emitProbeError('bilibili_diagnostics', error);
+      emitProbeError(svc, 'bilibili_diagnostics', error);
       bilibiliDiagnostics = {
         ...(await deps.defaultBilibiliDiagnostics(deps.settings)),
         ready: false,
@@ -142,7 +156,7 @@ export async function evaluateFullReadiness(
   );
 
   const pollingRequested = deps.settings.bilibiliEnabled && deps.settings.bilibiliPollEnabled;
-  const compliancePassive = deps.isComplianceModePassive ? deps.isComplianceModePassive() : isCompliancePassive();
+  const compliancePassive = svc.isCompliancePassive();
 
   const deliverySignals = {
     kill_switch_enabled: deps.settings.killSwitch,
@@ -203,7 +217,7 @@ export async function evaluateFullReadiness(
   try {
     companionState = await deps.getCompanionStateV2();
   } catch (error) {
-    emitProbeError('companion_state', error);
+    emitProbeError(svc, 'companion_state', error);
     companionState = null;
   }
 
@@ -213,7 +227,7 @@ export async function evaluateFullReadiness(
     const platformResponse = await deps.listPlatformConnections();
     platformConnections = Array.isArray(platformResponse.items) ? platformResponse.items : [];
   } catch (error) {
-    emitProbeError('platform_connections', error);
+    emitProbeError(svc, 'platform_connections', error);
     platformStatusAvailable = false;
     deps.addBlocker(productBlockers, 'admin_control_plane:platform_status_unavailable');
   }
@@ -290,7 +304,7 @@ export async function evaluateFullReadiness(
     deps.addBlocker(productBlockers, 'antirisk:reply_visibility_verified');
   }
 
-  void recordComplianceModeCheck(compliancePassive).catch((error: unknown) => {
+  void recordComplianceModeCheck(svc, compliancePassive).catch((error: unknown) => {
     log.warn('compliance_mode_check_record_failed', {
       error: error instanceof Error ? error.message : String(error),
     });

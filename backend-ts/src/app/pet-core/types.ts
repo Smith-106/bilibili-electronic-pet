@@ -1,4 +1,4 @@
-import type { CompanionState, CompanionStateV2, PetActionName } from '../../server/contracts.js';
+import type { CompanionState, CompanionStateV2, PetActionName } from '../../domain/contracts/pet.js';
 
 export type StoredPetNeed = {
   key: string;

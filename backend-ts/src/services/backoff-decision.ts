@@ -24,8 +24,13 @@ import type { AntiriskSubclass } from './publisher-failure.js';
 import { prisma as getPrisma } from './db-queries.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
+import { getSharedJson, setSharedJson } from '../lib/shared-runtime-state.js';
 
 const log = createLogger('backoff-decision');
+
+function backoffSharedKey(persona_id: string): string {
+  return `backoff:${persona_id}`;
+}
 
 // ── Backoff state (per-persona) ───────────────────────────
 
@@ -179,6 +184,23 @@ export function isPersonaInBackoff(persona_id: string | null | undefined): boole
 }
 
 /**
+ * Cross-process per-persona backoff check (ISS-002): checks local map first,
+ * then queries Redis shared store so Worker-triggered backoff blocks Gateway HTTP
+ * (and vice-versa) immediately across containers.
+ */
+export async function isPersonaInBackoffShared(persona_id: string | null | undefined): Promise<boolean> {
+  if (!isBackoffEnabled() || !persona_id) return false;
+  if (isPersonaInBackoff(persona_id)) return true;
+
+  const remote = await getSharedJson<BackoffState>(backoffSharedKey(persona_id));
+  if (remote && typeof remote.backoffUntil === 'number' && remote.backoffUntil > Date.now()) {
+    backoffState.set(persona_id, remote);
+    return true;
+  }
+  return false;
+}
+
+/**
  * Apply per-persona backoff for the given subclass. Sets backoffUntil =
  * Date.now() + cap*1000 (cap 600s behavior_anomaly / 60s rate_limit, L6),
  * stores in backoffState, and synchronously writes an ObservabilityEvent
@@ -204,12 +226,14 @@ export async function applyBackoff(
   const backoffUntil = now + capSeconds * 1000;
 
   if (persona_id) {
-    backoffState.set(persona_id, {
+    const nextState: BackoffState = {
       persona_id,
       backoffUntil,
       subclass,
       startedAt: now,
-    });
+    };
+    backoffState.set(persona_id, nextState);
+    await setSharedJson(backoffSharedKey(persona_id), nextState, capSeconds * 1000);
   }
 
   // First landing point: structured log for immediate operator visibility
@@ -335,6 +359,10 @@ export async function rebuildBackoffFromDb(): Promise<void> {
     const live = backoffState.get(personaId);
     if (!live || live.backoffUntil < state.backoffUntil) {
       backoffState.set(personaId, state);
+      const remainingMs = state.backoffUntil - now;
+      if (remainingMs > 0) {
+        void setSharedJson(backoffSharedKey(personaId), state, remainingMs);
+      }
     }
   }
   // Evict expired entries the rebuild did not surface (memory-bounded property, mirrors

@@ -25,9 +25,19 @@
 import { probeBilibiliAuth } from './bilibili-client.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
+import { getSharedJson, setSharedJson } from '../lib/shared-runtime-state.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 
 const log = createLogger('probe-scheduler');
+const PROBE_AUTH_STATE_KEY = 'probe:auth';
+
+type PersistedAuthProbeState = {
+  unhealthy: boolean;
+  consecutiveHealthyProbes: number;
+  lastHealthyProbeAt: string | null;
+  firstHealthyProbeAt: string | null;
+  updatedAt: string;
+};
 import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { isCompliancePassive } from './compliance-mode.js';
 
@@ -62,6 +72,45 @@ export function isAuthProbeHealthy(): boolean {
 
 function setAuthProbeUnhealthy(value: boolean): void {
   authProbeUnhealthy = value;
+}
+
+function persistAuthProbeState(): void {
+  const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
+  const ttlMs = Math.max(probeIntervalSeconds * 3, 86_400) * 1000;
+  const snapshot: PersistedAuthProbeState = {
+    unhealthy: authProbeUnhealthy,
+    consecutiveHealthyProbes,
+    lastHealthyProbeAt: lastHealthyProbeAt ? lastHealthyProbeAt.toISOString() : null,
+    firstHealthyProbeAt: firstHealthyProbeAt ? firstHealthyProbeAt.toISOString() : null,
+    updatedAt: new Date().toISOString(),
+  };
+  void setSharedJson(PROBE_AUTH_STATE_KEY, snapshot, ttlMs);
+}
+
+/**
+ * Cross-process auth probe health check (ISS-002): reads Redis shared state
+ * written by either Worker or API probe schedulers, falling back to local state.
+ */
+export async function isAuthProbeHealthyShared(): Promise<boolean> {
+  const remote = await getSharedJson<PersistedAuthProbeState>(PROBE_AUTH_STATE_KEY);
+  if (remote && typeof remote.unhealthy === 'boolean') {
+    authProbeUnhealthy = remote.unhealthy;
+    if (typeof remote.consecutiveHealthyProbes === 'number') {
+      consecutiveHealthyProbes = remote.consecutiveHealthyProbes;
+    }
+    if (remote.lastHealthyProbeAt) {
+      const parsed = new Date(remote.lastHealthyProbeAt);
+      if (!Number.isNaN(parsed.getTime())) lastHealthyProbeAt = parsed;
+    }
+    if (remote.firstHealthyProbeAt) {
+      const parsed = new Date(remote.firstHealthyProbeAt);
+      if (!Number.isNaN(parsed.getTime())) firstHealthyProbeAt = parsed;
+    } else if (remote.unhealthy) {
+      firstHealthyProbeAt = null;
+    }
+    return !remote.unhealthy;
+  }
+  return !authProbeUnhealthy;
 }
 
 /**
@@ -108,11 +157,13 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
   // 被动响应不依赖账号存活探活.
   if (process.env.BILIBILI_ENABLED !== 'true' || isCompliancePassive()) {
     setAuthProbeUnhealthy(false);
+    persistAuthProbeState();
     return;
   }
   const config = await loadBilibiliRuntimeConfig();
   if (!config) {
     setAuthProbeUnhealthy(true);
+    persistAuthProbeState();
     // H6 fix: readiness-red-without-event — no_credential 仅 console 不持久化, 加 fire-and-forget
     // ObservabilityEvent 使 readiness red 有 event trail 可追溯 (非 antirisk 信号, 走 observation buffer).
     void recordObservabilityEvent({
@@ -140,6 +191,7 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
     if (firstHealthyProbeAt === null) {
       firstHealthyProbeAt = now;
     }
+    persistAuthProbeState();
     log.info('probe_scheduler_healthy', {
       consecutive_healthy_probes: consecutiveHealthyProbes,
       persona_id: personaId,
@@ -153,6 +205,7 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
     consecutiveHealthyProbes = 0;
     // CORR-001: 连续性中断重置 14 天窗口基准.
     firstHealthyProbeAt = null;
+    persistAuthProbeState();
     log.error('probe_scheduler_not_logged_in', {
       persona_id: personaId,
     });
@@ -169,6 +222,7 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
   setAuthProbeUnhealthy(true);
   // CORR-001: 连续性中断重置 14 天窗口基准.
   firstHealthyProbeAt = null;
+  persistAuthProbeState();
   // SEC-002 fix: reason 归一化为枚举类别, 不泄露 Bilibili API 原始 message
   // (payload.message 可能含账号上下文; fetch error.message 可能含 URL 片段).
   // 已知枚举 (not_logged_in/http_*/api_error/probe_failed) 保留; 未知原始文本归一为 'api_error'.
@@ -210,4 +264,5 @@ export function __resetProbeSchedulerForTest(): void {
   authProbeUnhealthy = false;
   consecutiveHealthyProbes = 0;
   lastHealthyProbeAt = null;
+  firstHealthyProbeAt = null;
 }

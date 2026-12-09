@@ -9,7 +9,9 @@ import { registerCommentRoutes } from './routes/comments.js';
 import { registerCompanionRoutes } from './routes/companion.js';
 import { registerGatewayPublishRoutes } from './routes/gateway-publish.js';
 import { registerJobRoutes } from './routes/jobs.js';
-import { registerReadinessRoute, threeLayerFlagsAllOn } from './routes/readiness.js';
+import { registerReadinessRoute } from './routes/readiness.js';
+import { threeLayerFlagsAllOn } from './lib/three-layer-flags.js';
+import { hydratePlatformControlStateFromSharedStore } from './platforms/control-state.js';
 import { type ServerDependencies } from './server/dependencies.js';
 import { issueAdminSession } from './server/admin-auth.js';
 import {
@@ -48,12 +50,20 @@ import {
 import { csvEscape, getAuditLogDetail, writeAuditLog } from './server/audit-log.js';
 import { checkApiKey, checkCommentIngressAuth, getHeaderValue, isAdminRequestAuthenticated } from './server/auth-prehandler.js';
 import { normalizePublishMode } from './server/runtime-platform.js';
-import { isDropCountThresholdExceeded } from './services/observability.js';
-import { isAuthProbeHealthy } from './services/probe-scheduler.js';
+import { isSharedDropCountThresholdExceeded } from './services/observability.js';
+import { isAuthProbeHealthyShared } from './services/probe-scheduler.js';
 import { isCompliancePassive } from './services/compliance-mode.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
 import { createConfiguredFastifyApp } from './server/fastify-setup.js';
 import { registerCommentIngressRoutes } from './server/comment-ingress-routes.js';
+import {
+  getDefaultAdminReportingRouteServiceDeps,
+  getDefaultBilibiliAdminRouteServiceDeps,
+  getDefaultCommentRouteServiceDeps,
+  getDefaultGatewayPublishRouteServiceDeps,
+  getDefaultJobRouteServiceDeps,
+  getDefaultReadinessRouteServiceDeps,
+} from './server/route-defaults.js';
 
 export type {
   AdminAuditSummaryResponse,
@@ -174,7 +184,12 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   const addBilibiliVideo = overrides.addBilibiliVideo ?? defaults.addBilibiliVideo;
   const getCompanionState = overrides.getCompanionState ?? defaults.getCompanionState;
   const recordCompanionAction = overrides.recordCompanionAction ?? defaults.recordCompanionAction;
-  const listPlatformConnections = overrides.listPlatformConnections ?? (() => defaultListPlatformConnections(settings));
+  const listPlatformConnections =
+    overrides.listPlatformConnections ??
+    (async () => {
+      await hydratePlatformControlStateFromSharedStore();
+      return defaultListPlatformConnections(settings);
+    });
   const updatePlatformConnectionControl =
     overrides.updatePlatformConnectionControl ?? ((input) => defaultUpdatePlatformConnectionControl(settings, input));
   const getCompanionStateV2Compat = async () => {
@@ -194,6 +209,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   const app = createConfiguredFastifyApp();
 
   registerReadinessRoute(app, {
+    ...getDefaultReadinessRouteServiceDeps(),
     settings,
     checkDatabaseConnection,
     checkRedisConnection,
@@ -206,18 +222,19 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
     addBlocker,
     buildDeliveryCapabilityMatrix,
     isEncryptionAvailable,
-    isDropCountThresholdExceeded,
+    isDropCountThresholdExceeded: isSharedDropCountThresholdExceeded,
     isBackoffActiveRateExceeded: defaultIsBackoffActiveRateExceeded,
     isPassiveResponseViolationExceeded: defaultIsPassiveResponseViolationExceeded,
     threeLayerFlagsAllOn: () => threeLayerFlagsAllOn(),
     isBehaviorAnomalyCountZero: defaultIsBehaviorAnomalyCountZero,
-    isAuthProbeHealthy: () => isAuthProbeHealthy(),
+    isAuthProbeHealthy: () => isAuthProbeHealthyShared(),
     isReplyVisibilityHealthy: defaultIsReplyVisibilityHealthy,
     isComplianceModePassive: () => isCompliancePassive(),
     isReadinessAuthenticated: isAdminRequestAuthenticated,
   });
 
   registerGatewayPublishRoutes(app, {
+    ...getDefaultGatewayPublishRouteServiceDeps(),
     settings,
     checkApiKey,
     getHeaderValue,
@@ -259,6 +276,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   });
 
   registerAdminReportingRoutes(app, {
+    ...getDefaultAdminReportingRouteServiceDeps(),
     settings,
     checkApiKey,
     parseAdminString,
@@ -310,6 +328,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   });
 
   registerCommentRoutes(app, {
+    ...getDefaultCommentRouteServiceDeps(),
     settings,
     checkApiKey,
     parseAdminLimit,
@@ -318,6 +337,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   });
 
   registerJobRoutes(app, {
+    ...getDefaultJobRouteServiceDeps(),
     settings,
     checkApiKey,
     parseAdminString,
@@ -333,6 +353,7 @@ export function createServer(overrides: Partial<ServerDependencies> = {}): Fasti
   });
 
   registerBilibiliAdminRoutes(app, {
+    ...getDefaultBilibiliAdminRouteServiceDeps(),
     settings,
     checkApiKey,
     parseAdminBoolean,

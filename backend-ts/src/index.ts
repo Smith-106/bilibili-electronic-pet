@@ -3,6 +3,8 @@ import { createServer } from './main.js';
 import { disconnectPrisma } from './lib/prisma.js';
 import { parseEnvInt } from './lib/env-parse.js';
 import { createLogger } from './lib/logger.js';
+import { closeSharedRuntimeState } from './lib/shared-runtime-state.js';
+import { hydratePlatformControlStateFromSharedStore } from './platforms/control-state.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
 
 const log = createLogger('server');
@@ -51,6 +53,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     log.error('[server] Error flushing observability buffer', error);
   }
   try {
+    await closeSharedRuntimeState();
+  } catch (error) {
+    log.error('[server] Error closing shared runtime state', error);
+  }
+  try {
     await disconnectPrisma();
     log.info('[server] Prisma disconnected successfully');
   } catch (error) {
@@ -71,6 +78,12 @@ async function start(): Promise<void> {
   activeApp = app;
   const port = parseEnvInt(process.env.PORT, 8000, 1, 65535);
   const host = process.env.HOST ?? '0.0.0.0';
+
+  void hydratePlatformControlStateFromSharedStore().catch((error) => {
+    log.warn('control_state_hydrate_at_boot_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 
   // A 层 backoff rebuild (TASK-004, F4): fire-and-forget so a slow/unavailable DB
   // does not block boot. The in-memory backoffMap starts empty and rebuilds

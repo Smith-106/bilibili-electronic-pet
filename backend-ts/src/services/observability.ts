@@ -14,10 +14,13 @@
 import { randomUUID } from 'node:crypto';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger, emitStructuredLog } from '../lib/logger.js';
+import { getSharedValue, incrSharedCounter } from '../lib/shared-runtime-state.js';
 import type { EnsureTraceIdService, RecordObservabilityEventService, BuildLogContextService } from './interfaces.js';
 import { prisma as getPrisma } from './db-queries.js';
 
 const log = createLogger('observability');
+const SHARED_DROP_COUNT_KEY = 'obs:drop_count';
+const SHARED_DROP_COUNT_TTL_MS = 86_400_000;
 
 /**
  * Memory-bounded buffer capacity for observability events.
@@ -85,6 +88,11 @@ let flushInFlight = false;
 let flushTimer: NodeJS.Timeout | null = null;
 let dropCountAlertTimer: NodeJS.Timeout | null = null;
 
+function recordDrop(delta: number): void {
+  dropCount += delta;
+  void incrSharedCounter(SHARED_DROP_COUNT_KEY, delta, SHARED_DROP_COUNT_TTL_MS).catch(() => {});
+}
+
 /**
  * Generate or ensure trace ID
  * Migrated from: app.services.observability.ensure_trace_id
@@ -103,7 +111,7 @@ function scheduleBackgroundFlush(): void {
   }
   flushTimer = setInterval(() => {
     void flushObservabilityBuffer().catch((error: unknown) => {
-      dropCount += 1;
+      recordDrop(1);
       log.warn('observability_background_flush_failed', {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -144,7 +152,7 @@ function scheduleDropCountAlert(): void {
     }).catch((error: unknown) => {
       // Last-resort: even the structured-log landing point of recordObservabilityEvent
       // could throw (e.g. JSON.stringify on a thrown proxy). Never unhandledRejection.
-      dropCount += 1;
+      recordDrop(1);
       log.warn('observability_drop_count_alert_failed', {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -177,7 +185,7 @@ export async function flushObservabilityBuffer(): Promise<void> {
     await prisma.observabilityEvent.createMany({ data: batch });
   } catch (error: unknown) {
     // Entire batch lost — count every event so drop_count reflects real loss.
-    dropCount += batch.length;
+    recordDrop(batch.length);
     scheduleDropCountAlert();
     log.warn('observability_flush_failed', {
       dropped: batch.length,
@@ -224,6 +232,22 @@ export function isDropCountThresholdExceeded(): boolean {
 }
 
 /**
+ * Cross-process drop count combining in-process memory and Redis shared counter (ISS-002).
+ */
+export async function getSharedObservabilityDropCount(): Promise<number> {
+  const raw = await getSharedValue(SHARED_DROP_COUNT_KEY);
+  const remote = raw !== null ? Number.parseInt(raw, 10) : 0;
+  return Math.max(dropCount, Number.isFinite(remote) && remote > 0 ? remote : 0);
+}
+
+/**
+ * Cross-process drop count threshold check consumed by /readiness (ISS-002).
+ */
+export async function isSharedDropCountThresholdExceeded(): Promise<boolean> {
+  return (await getSharedObservabilityDropCount()) >= DROP_COUNT_THRESHOLD;
+}
+
+/**
  * Reset drop count and buffer. Test-only helper; readiness probes should read
  * getObservabilityDropCount() instead.
  */
@@ -243,7 +267,7 @@ export function __resetObservabilityBufferForTest(): void {
 
 function pushToBuffer(event: BufferedObservabilityEvent): void {
   if (eventBuffer.length >= OBSERVABILITY_BUFFER_CAPACITY) {
-    dropCount += 1;
+    recordDrop(1);
     // Overflow arms the drop-count alert scheduler so the threshold breach surfaces
     // as an observability_drop_count event (and, via TASK-005, a readiness blocker).
     scheduleDropCountAlert();
@@ -255,7 +279,7 @@ function pushToBuffer(event: BufferedObservabilityEvent): void {
   // ISS-003); this .catch is a defensive backstop for unexpected sync throws only —
   // normal flush failures are already counted inside flushObservabilityBuffer.
   void flushObservabilityBuffer().catch((error: unknown) => {
-    dropCount += 1;
+    recordDrop(1);
     scheduleDropCountAlert();
     log.warn('observability_flush_unexpected_error', {
       error: error instanceof Error ? error.message : String(error),
@@ -384,7 +408,7 @@ export const recordAntiriskSignal = async (event: RecordAntiriskSignalInput): Pr
     // publisher.ts's catch block. The lost signal is accounted into dropCount (same
     // channel as normal-buffer overflow) so the readiness drop_count blocker (TASK-005)
     // flags red, and the structured error log gives operators an immediate trail.
-    dropCount += 1;
+    recordDrop(1);
     scheduleDropCountAlert();
     log.error('antirisk_signal_persist_failed', {
       event_type: event.event_type,

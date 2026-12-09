@@ -1,5 +1,5 @@
-import type { RuntimeSettings } from '../server/contracts.js';
-import { PLATFORM_NAMES, type PlatformAdapterContract, type PlatformName } from '../server/platform-contracts.js';
+import type { RuntimeSettings } from '../domain/contracts/runtime.js';
+import { PLATFORM_NAMES, type PlatformAdapterContract, type PlatformName } from '../domain/contracts/platform.js';
 import type { CollectorSource } from '../services/collector.js';
 
 export type PlatformIngressRoute = {

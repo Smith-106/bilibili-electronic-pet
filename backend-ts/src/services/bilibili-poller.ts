@@ -11,6 +11,8 @@ import { getPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { loadBilibiliRuntimeConfig, type BilibiliRuntimeConfig } from './bilibili-runtime-config.js';
+import { normalizeCommentEventToInteractionEvent } from './collector.js';
+import { buildCommentEventQueuePayload, dispatchPersistedCommentToQueue } from './comment-ingest-pipeline.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import {
   fetchCommentsPage,
@@ -163,10 +165,14 @@ async function pollVideoComments(
         content: c.content,
         parent_id: c.parent_rpid ? String(c.parent_rpid) : null,
       }));
+    const persistedRows: Prisma.CommentCreateManyInput[] = [];
     if (newComments.length > 0) {
       try {
         const result = await prisma.comment.createMany({ data: newComments });
         injected = result.count;
+        if (result.count > 0) {
+          persistedRows.push(...newComments);
+        }
       } catch (error) {
         if (!isPrismaUniqueViolation(error)) {
           throw error;
@@ -175,6 +181,7 @@ async function pollVideoComments(
           try {
             await prisma.comment.create({ data: row });
             injected += 1;
+            persistedRows.push(row);
           } catch (rowError) {
             if (!isPrismaUniqueViolation(rowError)) {
               throw rowError;
@@ -183,9 +190,60 @@ async function pollVideoComments(
         }
       }
     }
+
+    // ISS-002: route newly persisted comments through the unified ingest pipeline
+    // (C-layer passive-response gate + BullMQ comment-event enqueue + backlog fallback)
+    // BEFORE advancing the last_rpid watermark so no eligible comment is ever silently dropped.
+    const personaId = config.credentialName ?? null;
+    let queuedCount = 0;
+    let gatedCount = 0;
+    let backlogCount = 0;
+    for (const row of persistedRows) {
+      const traceId = ensureTraceId();
+      const interaction = normalizeCommentEventToInteractionEvent({
+        comment_id: row.comment_id,
+        video_id: row.video_id,
+        user_id: row.user_id,
+        content: row.content,
+        parent_id: row.parent_id ?? undefined,
+        platform: 'bilibili',
+        source: 'poller',
+        trace_id: traceId,
+      });
+      const queuePayload = buildCommentEventQueuePayload({
+        event: interaction,
+        source: 'poller',
+        traceId,
+      });
+      if (personaId) {
+        queuePayload.persona_id = personaId;
+      }
+      try {
+        const dispatch = await dispatchPersistedCommentToQueue(prisma, {
+          platform: 'bilibili',
+          canonicalCommentId: row.canonical_comment_id,
+          commentId: row.comment_id,
+          content: row.content,
+          source: 'poller',
+          traceId,
+          personaId,
+          queuePayload,
+        });
+        if (dispatch.status === 'queued') queuedCount += 1;
+        else if (dispatch.status === 'gated_out') gatedCount += 1;
+        else backlogCount += 1;
+      } catch (dispatchError) {
+        log.warn('poller_comment_dispatch_failed', {
+          bvid: video.bvid,
+          comment_id: row.comment_id,
+          error: dispatchError instanceof Error ? dispatchError.message : String(dispatchError),
+        });
+      }
+    }
+
     const skipped = allComments.length - injected;
     log.info(
-      `[bilibili-poller] bvid=${video.bvid} total=${allComments.length} injected=${injected} duplicates_skipped=${skipped}`,
+      `[bilibili-poller] bvid=${video.bvid} total=${allComments.length} injected=${injected} duplicates_skipped=${skipped} queued=${queuedCount} gated=${gatedCount} backlog=${backlogCount}`,
     );
 
     const maxRpid = Math.max(...allComments.map((c) => c.rpid));

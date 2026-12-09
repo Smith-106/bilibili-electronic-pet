@@ -97,6 +97,60 @@ export default tseslint.config(
     },
   },
   {
+    // ISS-002: 严禁底层模块（domain/lib/infra/app/platforms/services/workers）反向依赖 server/ 或 routes/。
+    files: [
+      'src/domain/**/*.ts',
+      'src/lib/**/*.ts',
+      'src/infra/**/*.ts',
+      'src/app/**/*.ts',
+      'src/platforms/**/*.ts',
+      'src/services/**/*.ts',
+      'src/workers/**/*.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/server/*', '../server/*', '../../server/*', '**/routes/*', '../routes/*', '../../routes/*'],
+              message:
+                'ISS-002: Lower layers must not import from server/ or routes/. Extract shared types into domain/contracts/ or lib/.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    // ISS-002: 路由层禁止直接 import services/、platforms/ 或 lib/prisma，统一经 *RouteDependencies DI 注入。
+    files: ['src/routes/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '**/services/*',
+                '../services/*',
+                '../../services/*',
+                '**/platforms/*',
+                '../platforms/*',
+                '../../platforms/*',
+                '**/lib/prisma*',
+                '../lib/prisma*',
+                '../../lib/prisma*',
+              ],
+              message:
+                'ISS-002: Routes must not directly import services/, platforms/, or lib/prisma. Inject dependencies via *RouteDependencies (with server/route-defaults.ts fallbacks).',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['test/**/*.{js,ts}'],
     languageOptions: {
       globals: {

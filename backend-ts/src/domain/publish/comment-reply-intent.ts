@@ -1,4 +1,4 @@
-import type { PublishGatewayInput, PublishPlatformInput } from '../../server/contracts.js';
+import type { PublishGatewayInput, PublishPlatformInput } from '../contracts/publish.js';
 import type { PublishIntent, PublishTargetRoute } from './types.js';
 
 export function buildCommentReplyPublishIntent(input: {

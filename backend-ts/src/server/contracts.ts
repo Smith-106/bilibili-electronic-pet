@@ -1,4 +1,18 @@
 import type {
+  BilibiliDiagnostics,
+  ConnectionStatus,
+  RuntimeSettings,
+} from '../domain/contracts/runtime.js';
+import type {
+  GatewayPublishPayload,
+  PublishExecutionResult,
+  PublishFinalizeInput,
+  PublishGatewayInput,
+  PublishPlatformInput,
+  PublishReservationInput,
+  ReservePublishLogResult,
+} from '../domain/contracts/publish.js';
+import type {
   CompanionActionEnvelope,
   CompanionInteraction,
   CompanionInteractionKind,
@@ -32,115 +46,17 @@ import type {
   LegacyCommentReference,
 } from '../domain/interaction/types.js';
 
-export type ConnectionStatus = {
-  connected: boolean;
-  error?: string;
-};
-
-export type RuntimeSettings = {
-  databaseUrl: string;
-  celeryBrokerUrl: string;
-  celeryResultBackend: string;
-  apiKey: string;
-  adminSessionSecret?: string;
-  adminSessionTtlSeconds?: number;
-  llmProvider: string;
-  llmApiKeyConfigured: boolean;
-  llmFallbackToMock: boolean;
-  searchProvider: string;
-  searchApiKeyConfigured: boolean;
-  searchCxConfigured: boolean;
-  publisherMode: string;
-  publisherWebhookUrlConfigured: boolean;
-  bilibiliEnabled: boolean;
-  bilibiliPollEnabled: boolean;
-  bilibiliPollIntervalSeconds: number;
-  bilibiliPublishEnabled: boolean;
-  bilibiliEnvCredentialConfigured: boolean;
-  killSwitch: boolean;
-  gatewayToken: string;
-  gatewayHmacSecret: string;
-  commentIngressToken: string;
-  publicCompanionActionsEnabled?: boolean;
-  platformBilibiliEnabled: boolean;
-  platformQqEnabled: boolean;
-  platformDouyinEnabled: boolean;
-  platformKuaishouEnabled: boolean;
-  platformBilibiliPublishSource: string;
-  platformQqPublishSource: string;
-  platformDouyinPublishSource: string;
-  platformKuaishouPublishSource: string;
-};
-
-export type BilibiliDiagnostics = {
-  ready: boolean;
-  blocking_reasons: string[];
-  effective_publish_mode: string;
-  signals: Record<string, unknown>;
-  checks?: Record<string, unknown>;
-  release_gates?: Record<string, unknown>;
-};
-
-export type GatewayPublishPayload = {
-  comment_id: string;
-  reply_text: string;
-  force_publish: boolean;
-  source: string;
-  trace_id?: string;
-  canonical_id?: string;
-  container_id?: string;
-  user_id?: string;
-  parent_external_id?: string;
-  routing_metadata?: Record<string, string>;
-};
-
-export type PublishExecutionResult = {
-  published: boolean;
-  reason: string;
-  publishedAt?: Date;
-  status?: 'published' | 'failed' | 'pending' | 'pending_review';
-};
-
-export type PublishReservationInput = {
-  platform: PlatformName;
-  canonicalCommentId: string;
-  commentId: string;
-  replyHash: string;
-  source: string;
-};
-
-export type PublishFinalizeInput = {
-  reservationKey: string;
-  status: 'published' | 'failed' | 'pending' | 'pending_review';
-  source: string;
-  failureReason?: string;
-  publishedAt?: Date;
-};
-
-export type ReservePublishLogResult = {
-  duplicate: boolean;
-  reservationKey: string;
-};
-
-export type PublishGatewayInput = {
-  commentId: string;
-  replyText: string;
-  forcePublish: boolean;
-  source: string;
-  traceId: string;
-};
-
-export type PublishPlatformInput = {
-  platform: PlatformName;
-  commentId: string;
-  replyText: string;
-  forcePublish: boolean;
-  traceId: string;
-  canonicalId?: string;
-  containerId?: string;
-  userId?: string;
-  parentExternalId?: string;
-  routingMetadata?: Record<string, string>;
+export type {
+  BilibiliDiagnostics,
+  ConnectionStatus,
+  GatewayPublishPayload,
+  PublishExecutionResult,
+  PublishFinalizeInput,
+  PublishGatewayInput,
+  PublishPlatformInput,
+  PublishReservationInput,
+  ReservePublishLogResult,
+  RuntimeSettings,
 };
 
 export type AdminJobsResponse = {

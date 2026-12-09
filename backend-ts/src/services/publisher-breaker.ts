@@ -6,8 +6,14 @@
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
+import { deleteSharedValue, getSharedJson, setSharedJson } from '../lib/shared-runtime-state.js';
 
 const log = createLogger('publisher-breaker');
+const FAILURE_WINDOW_TTL_MS = 600_000;
+
+function breakerSharedKey(platform: string): string {
+  return `breaker:${platform}`;
+}
 
 interface CircuitBreaker {
   failureCount: number;
@@ -29,6 +35,25 @@ export function isCircuitBreakerOpen(platform: string): boolean {
   if (!isCircuitBreakerEnabled()) return false;
   const breaker = getPlatformBreaker(platform);
   if (breaker.openUntil > Date.now()) return true;
+  return false;
+}
+
+/**
+ * Cross-process circuit breaker check (ISS-002): checks local map first, then
+ * falls back to Redis shared store so an open breaker in Worker immediately
+ * shields Gateway HTTP (and vice-versa).
+ */
+export async function isCircuitBreakerOpenShared(platform: string): Promise<boolean> {
+  if (!isCircuitBreakerEnabled()) return false;
+  if (isCircuitBreakerOpen(platform)) return true;
+
+  const remote = await getSharedJson<CircuitBreaker>(breakerSharedKey(platform));
+  if (remote && typeof remote.openUntil === 'number' && remote.openUntil > Date.now()) {
+    const breaker = getPlatformBreaker(platform);
+    breaker.failureCount = Math.max(breaker.failureCount, Number(remote.failureCount) || 0);
+    breaker.openUntil = remote.openUntil;
+    return true;
+  }
   return false;
 }
 
@@ -66,6 +91,8 @@ export function recordFailure(platform: string): void {
       { platform, open_seconds: openSeconds, failure_count: breaker.failureCount },
     );
   }
+  const ttlMs = breaker.openUntil > Date.now() ? Math.max(1000, breaker.openUntil - Date.now()) : FAILURE_WINDOW_TTL_MS;
+  void setSharedJson(breakerSharedKey(platform), breaker, ttlMs);
 }
 
 export function recordSuccess(platform: string): void {
@@ -73,6 +100,7 @@ export function recordSuccess(platform: string): void {
   const wasOpen = breaker.openUntil > 0;
   breaker.failureCount = 0;
   breaker.openUntil = 0;
+  void deleteSharedValue(breakerSharedKey(platform));
   if (wasOpen) {
     void recordObservabilityEvent({
       event_type: 'circuit_breaker_closed',

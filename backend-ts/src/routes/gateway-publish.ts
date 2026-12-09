@@ -1,10 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { listPublishLogs } from '../services/db-queries.js';
 import { timingSafeStringCompare } from '../lib/timing-safe-compare.js';
-import { listPublishingPlatforms } from '../platforms/registry.js';
-import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
 import { createLogger } from '../lib/logger.js';
+import {
+  getDefaultGatewayPublishRouteServiceDeps,
+  type GatewayPublishRouteServiceDeps,
+} from '../server/route-defaults.js';
 
 const log = createLogger('gateway-publish');
 import type {
@@ -44,7 +45,7 @@ export type GatewayPublishRouteDependencies = {
     limit: number;
   }) => Promise<AdminGatewayLogsResponse> | AdminGatewayLogsResponse;
   normalizeIsoTimestamp: (value: Date | string | undefined) => string;
-};
+} & Partial<GatewayPublishRouteServiceDeps>;
 
 function normalizeGatewayLogItems(
   items: Array<Record<string, unknown>>,
@@ -66,6 +67,14 @@ function isProductionRuntime(): boolean {
 }
 
 export function registerGatewayPublishRoutes(app: FastifyInstance, deps: GatewayPublishRouteDependencies): void {
+  const resolveServices = () => ({
+    ...getDefaultGatewayPublishRouteServiceDeps(),
+    ...(deps.listPublishLogs ? { listPublishLogs: deps.listPublishLogs } : {}),
+    ...(deps.listPublishingPlatforms ? { listPublishingPlatforms: deps.listPublishingPlatforms } : {}),
+    ...(deps.ensureTraceId ? { ensureTraceId: deps.ensureTraceId } : {}),
+    ...(deps.recordObservabilityEvent ? { recordObservabilityEvent: deps.recordObservabilityEvent } : {}),
+  });
+
   const publishCore = async (
     requestBody: unknown,
     headers: Record<string, string | string[] | undefined>,
@@ -165,22 +174,25 @@ export function registerGatewayPublishRoutes(app: FastifyInstance, deps: Gateway
       // webhook non-2xx) 原仅返回 tuple, 失败瞬时证据 (error.message/reason) 在此函数内丢失, 运营无法
       // 从 observability 流追踪单次发布为何失败. 对照 publisher.ts worker 路径每 catch 配 event.
       // defaultPublishGatewayReply 纯函数无 deps 注入, event emit 在此调用方完成 (H9 pattern, 非阻塞).
-      void recordObservabilityEvent({
-        event_type: 'gateway_publish_failed',
-        trace_id: ensureTraceId(traceId),
-        comment_id: payload.comment_id,
-        status: 'failed',
-        metadata: {
-          reason: normalizedReason,
-          mode: platform ? 'platform' : 'gateway',
-          ...(platform ? { platform } : {}),
-        },
-      }).catch((error: unknown) => {
-        log.warn('gateway_publish_failed_event_record_failed', {
-          trace_id: traceId,
-          error: error instanceof Error ? error.message : String(error),
+      const svc = resolveServices();
+      void svc
+        .recordObservabilityEvent({
+          event_type: 'gateway_publish_failed',
+          trace_id: svc.ensureTraceId(traceId),
+          comment_id: payload.comment_id,
+          status: 'failed',
+          metadata: {
+            reason: normalizedReason,
+            mode: platform ? 'platform' : 'gateway',
+            ...(platform ? { platform } : {}),
+          },
+        })
+        .catch((error: unknown) => {
+          log.warn('gateway_publish_failed_event_record_failed', {
+            trace_id: traceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
       await deps.finalizePublishLog({
         reservationKey: reservation.reservationKey,
         status: 'failed',
@@ -226,7 +238,7 @@ export function registerGatewayPublishRoutes(app: FastifyInstance, deps: Gateway
     return reply.code(result.statusCode).send(result.body);
   });
 
-  const platformRoutes: PlatformName[] = listPublishingPlatforms();
+  const platformRoutes: PlatformName[] = resolveServices().listPublishingPlatforms();
   for (const platform of platformRoutes) {
     app.post(`/gateway/publish/${platform}`, async (request, reply) => {
       if (!deps.isPlatformEnabled(platform, deps.settings)) {
@@ -248,7 +260,7 @@ export function registerGatewayPublishRoutes(app: FastifyInstance, deps: Gateway
     const limit = deps.parseAdminLimit(query.limit, 50, 1, 500);
     const offset = deps.parseAdminOffset(query.offset, 0, 0, 100000);
     const status = deps.parseAdminString(query.status);
-    const { total, items } = await listPublishLogs({ status, offset, limit });
+    const { total, items } = await resolveServices().listPublishLogs({ status, offset, limit });
 
     return reply.send({
       ok: true,

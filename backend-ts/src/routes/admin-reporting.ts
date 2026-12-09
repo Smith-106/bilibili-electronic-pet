@@ -1,17 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import {
-  countAuditLogs,
-  countAuditLogsSince,
-  countComments,
-  countObservabilityEventsBySubclass,
-  countReplyJobs,
-  countReplyJobsByStatus,
-  listAuditLogs,
-  listCommentDatesSince,
-  listJobDatesStatusSince,
-} from '../services/db-queries.js';
 import type { RuntimeSettings } from '../server/contracts.js';
+import {
+  getDefaultAdminReportingRouteServiceDeps,
+  type AdminReportingRouteServiceDeps,
+} from '../server/route-defaults.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 
 export type AdminReportingRouteDependencies = {
@@ -33,9 +26,23 @@ export type AdminReportingRouteDependencies = {
   getObservabilitySummary: (input: {
     windowMinutes: number;
   }) => Promise<{ ok: boolean; summary: Record<string, unknown> }> | { ok: boolean; summary: Record<string, unknown> };
-};
+} & Partial<AdminReportingRouteServiceDeps>;
 
 export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminReportingRouteDependencies): void {
+  const resolveServices = (): AdminReportingRouteServiceDeps => ({
+    ...getDefaultAdminReportingRouteServiceDeps(),
+    ...(deps.countAuditLogs ? { countAuditLogs: deps.countAuditLogs } : {}),
+    ...(deps.countAuditLogsSince ? { countAuditLogsSince: deps.countAuditLogsSince } : {}),
+    ...(deps.countComments ? { countComments: deps.countComments } : {}),
+    ...(deps.countObservabilityEventsBySubclass
+      ? { countObservabilityEventsBySubclass: deps.countObservabilityEventsBySubclass }
+      : {}),
+    ...(deps.countReplyJobs ? { countReplyJobs: deps.countReplyJobs } : {}),
+    ...(deps.countReplyJobsByStatus ? { countReplyJobsByStatus: deps.countReplyJobsByStatus } : {}),
+    ...(deps.listAuditLogs ? { listAuditLogs: deps.listAuditLogs } : {}),
+    ...(deps.listCommentDatesSince ? { listCommentDatesSince: deps.listCommentDatesSince } : {}),
+    ...(deps.listJobDatesStatusSince ? { listJobDatesStatusSince: deps.listJobDatesStatusSince } : {}),
+  });
   app.get('/api/admin/audit/summary', async (request, reply) => {
     if (!deps.checkApiKey(request, reply, deps.settings)) return;
 
@@ -86,8 +93,9 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     const limit = deps.parseAdminLimit(query.limit, 200, 1, 5000);
     const offset = deps.parseAdminOffset(query.offset, 0, 0, 100000);
 
+    const svc = resolveServices();
     let total: number;
-    let items: Awaited<ReturnType<typeof listAuditLogs>>;
+    let items: Awaited<ReturnType<AdminReportingRouteServiceDeps['listAuditLogs']>>;
 
     if (traceId) {
       // IMP-H10: OperationAuditLog has no top-level trace_id column (trace_id is stored
@@ -95,7 +103,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
       // exact-match post-filter on parsed payload.trace_id to prevent Prisma 500 errors
       // and avoid substring false positives (e.g. trace-1 matching trace-10).
       where.payload = { contains: traceId };
-      const candidates = await listAuditLogs(where, { take: Math.min(offset + limit + 500, 10000) });
+      const candidates = await svc.listAuditLogs(where, { take: Math.min(offset + limit + 500, 10000) });
       const matched = candidates.filter((item) => {
         const payload = deps.parseJsonRecord(item.payload);
         return String(payload.trace_id ?? '').trim() === traceId;
@@ -104,8 +112,8 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
       items = matched.slice(offset, offset + limit);
     } else {
       [total, items] = await Promise.all([
-        countAuditLogs(where),
-        listAuditLogs(where, { offset, take: limit }),
+        svc.countAuditLogs(where),
+        svc.listAuditLogs(where, { offset, take: limit }),
       ]);
     }
 
@@ -150,7 +158,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     if (traceId) where.payload = { contains: traceId };
 
     const limit = deps.parseAdminLimit(query.limit, 1000, 1, 5000);
-    const rawItems = await listAuditLogs(where, { take: limit });
+    const rawItems = await resolveServices().listAuditLogs(where, { take: limit });
     const items = traceId
       ? rawItems.filter((item) => String(deps.parseJsonRecord(item.payload).trace_id ?? '').trim() === traceId)
       : rawItems;
@@ -193,7 +201,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     // PERF-003 sibling: audit-log summary 聚合遍历完整结果集, 加 take 上界防 OOM (spec coding-conventions-012).
     // 完整 GROUP BY 重构见 issue. 同 handleDailyMetricsRoute metricsLimit env 守护.
     const auditSummaryLimit = parseEnvInt(process.env.DAILY_METRICS_LIMIT, 50000, 1, 200000);
-    const items = await listAuditLogs(where, { take: auditSummaryLimit, orderBy: false });
+    const items = await resolveServices().listAuditLogs(where, { take: auditSummaryLimit, orderBy: false });
 
     const byAction: Record<string, number> = {};
     const byStatus: Record<string, number> = {};
@@ -226,10 +234,11 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     const startUtc = new Date(Date.now() - days * 24 * 3600 * 1000);
     // PERF-003: 双 findMany 无数据依赖, Promise.all 并行化; 加 take env 守护上界防 OOM
     // (spec coding-conventions-012). 完整 SQL GROUP BY date 重构见 issue (复杂, 需 libsql 验证).
+    const svc = resolveServices();
     const metricsLimit = parseEnvInt(process.env.DAILY_METRICS_LIMIT, 50000, 1, 200000);
     const [comments, jobs] = await Promise.all([
-      listCommentDatesSince(startUtc, metricsLimit),
-      listJobDatesStatusSince(startUtc, metricsLimit),
+      svc.listCommentDatesSince(startUtc, metricsLimit),
+      svc.listJobDatesStatusSince(startUtc, metricsLimit),
     ]);
 
     const commentsByDay: Record<string, number> = {};
@@ -295,12 +304,13 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
 
     // TASK-007: antirisk subclass aggregation (parallel to by_status). Mirrors the
     // Phase 1 main.ts eval groupBy precedent.
+    const svc = resolveServices();
     const since24h = new Date(Date.now() - 24 * 3600 * 1000);
     const [totalJobs, totalComments, byStatus, byAntiriskSubclass] = await Promise.all([
-      countReplyJobs(),
-      countComments(),
-      countReplyJobsByStatus(),
-      countObservabilityEventsBySubclass(since24h),
+      svc.countReplyJobs(),
+      svc.countComments(),
+      svc.countReplyJobsByStatus(),
+      svc.countObservabilityEventsBySubclass(since24h),
     ]);
 
     return reply.send({
@@ -317,7 +327,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     const query = request.query as Record<string, unknown>;
     const days = deps.parseAdminLimit(query.days, 7, 1, 90);
     const since = new Date(Date.now() - days * 86400000);
-    const total = await countAuditLogsSince(since);
+    const total = await resolveServices().countAuditLogsSince(since);
     return reply.send({ ok: true, days, total });
   });
 }

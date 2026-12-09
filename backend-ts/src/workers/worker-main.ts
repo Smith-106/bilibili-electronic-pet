@@ -12,15 +12,18 @@ import { pathToFileURL } from 'node:url';
 import { disconnectPrisma } from '../lib/prisma.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
+import { closeSharedRuntimeState } from '../lib/shared-runtime-state.js';
+import { hydratePlatformControlStateFromSharedStore } from '../platforms/control-state.js';
 import { resolvePlatformPollingRuntime } from '../platforms/registry.js';
 import { buildWorkerServices } from '../services/index.js';
 import { isEncryptionAvailable } from '../services/credential-crypto.js';
 import { rebuildBackoffFromDb } from '../services/backoff-decision.js';
 import { probeBilibiliAuthScheduler } from '../services/probe-scheduler.js';
 import { pollAllVideos } from '../services/bilibili-poller.js';
+import { closeCommentEventQueue } from '../services/comment-ingest-pipeline.js';
 import { drainObservabilityBuffer, recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
 import { setStageReadyResolver } from '../services/publisher.js';
-import { threeLayerFlagsAllOn } from '../routes/readiness.js';
+import { threeLayerFlagsAllOn } from '../services/three-layer-flags.js';
 import { createCommentEventWorker } from './tasks/comment-event.task.js';
 
 const log = createLogger('worker');
@@ -61,6 +64,12 @@ export async function main(): Promise<void> {
   });
 
   log.info('[worker] Starting worker process...');
+
+  void hydratePlatformControlStateFromSharedStore().catch((error) => {
+    log.warn('worker_control_state_hydrate_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 
   // A 层 backoff rebuild (TASK-004, F4): fire-and-forget so a slow/unavailable DB
   // does not block boot. The in-memory backoffMap starts empty and rebuilds
@@ -265,9 +274,21 @@ export async function main(): Promise<void> {
     }
 
     try {
+      await closeCommentEventQueue();
+    } catch (error) {
+      log.error('[worker] Error closing comment event queue', error);
+    }
+
+    try {
       await drainObservabilityBuffer();
     } catch (error) {
       log.error('[worker] Error flushing observability buffer', error);
+    }
+
+    try {
+      await closeSharedRuntimeState();
+    } catch (error) {
+      log.error('[worker] Error closing shared runtime state', error);
     }
 
     try {

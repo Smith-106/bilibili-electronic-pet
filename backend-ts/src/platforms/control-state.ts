@@ -2,11 +2,13 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { PlatformName } from '../server/platform-contracts.js';
+import type { PlatformName } from '../domain/contracts/platform.js';
 import { ensureTraceId, recordObservabilityEvent } from '../services/observability.js';
 import { createLogger } from '../lib/logger.js';
+import { deleteSharedValue, getSharedJson, setSharedJson } from '../lib/shared-runtime-state.js';
 
 const log = createLogger('platform-control-state');
+const SHARED_CONTROL_STATE_KEY = 'control:platform_overrides';
 
 type PlatformControlState = {
   enabled: boolean;
@@ -88,6 +90,41 @@ function persistOverrides(): void {
   writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
+function syncOverridesToSharedStore(): void {
+  if (overrides.size === 0) {
+    void deleteSharedValue(SHARED_CONTROL_STATE_KEY);
+    return;
+  }
+  const payload = Object.fromEntries([...overrides.entries()].sort(([left], [right]) => left.localeCompare(right)));
+  void setSharedJson(SHARED_CONTROL_STATE_KEY, payload);
+}
+
+/**
+ * Hydrate platform rollout overrides from Redis shared store (ISS-002) so API and
+ * Worker processes see identical trial/paused states across containers.
+ */
+export async function hydratePlatformControlStateFromSharedStore(): Promise<void> {
+  ensureHydrated();
+  const remote = await getSharedJson<Record<string, PlatformControlState>>(SHARED_CONTROL_STATE_KEY);
+  if (!remote || typeof remote !== 'object') {
+    return;
+  }
+  for (const [platform, state] of Object.entries(remote)) {
+    if (!state || typeof state !== 'object') {
+      continue;
+    }
+    const existing = overrides.get(platform as PlatformName);
+    const remoteUpdatedAt = typeof state.updatedAt === 'string' ? state.updatedAt : '';
+    if (!existing || !existing.updatedAt || remoteUpdatedAt >= existing.updatedAt) {
+      overrides.set(platform as PlatformName, {
+        enabled: Boolean(state.enabled),
+        stage: state.enabled ? 'trial' : 'paused',
+        updatedAt: remoteUpdatedAt || new Date().toISOString(),
+      });
+    }
+  }
+}
+
 export function getPlatformControlState(platform: PlatformName): PlatformControlState | null {
   ensureHydrated();
   return overrides.get(platform) ?? null;
@@ -105,6 +142,7 @@ export function setPlatformControlState(
   };
   overrides.set(platform, next);
   persistOverrides();
+  syncOverridesToSharedStore();
   return next;
 }
 
@@ -124,4 +162,5 @@ export function resetPlatformControlState(platform?: PlatformName): void {
     overrides.clear();
   }
   persistOverrides();
+  syncOverridesToSharedStore();
 }

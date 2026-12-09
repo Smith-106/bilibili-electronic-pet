@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { listReplyJobs } from '../services/db-queries.js';
 import type { ReplyJob, RuntimeSettings } from '../server/contracts.js';
+import { getDefaultJobRouteServiceDeps, type JobRouteServiceDeps } from '../server/route-defaults.js';
 
 export type JobsRouteDependencies = {
   settings: RuntimeSettings;
@@ -59,7 +59,7 @@ export type JobsRouteDependencies = {
     offset: number;
   }) => Promise<{ ok: boolean; items: ReplyJob[] }> | { ok: boolean; items: ReplyJob[] };
   exportJobsCsv: (input: { status?: string; limit: number }) => Promise<string> | string;
-};
+} & Partial<JobRouteServiceDeps>;
 
 function parseJobId(value: unknown): number | null {
   const jobId = Number.parseInt(String(value), 10);
@@ -209,7 +209,8 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
     const query = request.query as Record<string, unknown>;
     const limit = deps.parseAdminLimit(query.limit, 50, 1, 500);
     const offset = deps.parseAdminOffset(query.offset, 0, 0, 100000);
-    const { total, items } = await listReplyJobs({ offset, limit });
+    const listReplyJobsFn = deps.listReplyJobs ?? getDefaultJobRouteServiceDeps().listReplyJobs;
+    const { total, items } = await listReplyJobsFn({ offset, limit });
 
     return reply.send({ ok: true, total, items });
   });

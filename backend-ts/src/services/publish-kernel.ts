@@ -15,15 +15,16 @@
  */
 
 import type { PublishTargetKind, PublishTargetRoute } from '../domain/publish/types.js';
-import type { PlatformName, PublishExecutionResult } from '../server/contracts.js';
+import type { PlatformName } from '../domain/contracts/platform.js';
+import type { PublishExecutionResult } from '../domain/contracts/publish.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { publishViaSidecarWebhook } from '../platforms/sidecar-webhook.js';
 import { postReply } from './bilibili-client.js';
 import { isCompliancePassive } from './compliance-mode.js';
-import { applyBackoff, isPersonaInBackoff } from './backoff-decision.js';
+import { applyBackoff, isPersonaInBackoffShared } from './backoff-decision.js';
 import { recordAntiriskSignal, recordObservabilityEvent } from './observability.js';
-import { isCircuitBreakerOpen, recordFailure, recordSuccess } from './publisher-breaker.js';
+import { isCircuitBreakerOpenShared, recordFailure, recordSuccess } from './publisher-breaker.js';
 import {
   classifyAntiriskSubclass,
   normalizeFailureReason,
@@ -64,7 +65,7 @@ export async function checkUnifiedPublishGuards(input: {
 }): Promise<PublishGuardResult> {
   if (input.checkPersonaBackoff !== false) {
     const personaId = await resolveActivePersonaId();
-    if (isPersonaInBackoff(personaId)) {
+    if (await isPersonaInBackoffShared(personaId)) {
       void recordObservabilityEvent({
         event_type: 'publish_blocked_by_backoff',
         trace_id: input.traceId,
@@ -86,7 +87,7 @@ export async function checkUnifiedPublishGuards(input: {
     }
   }
 
-  if (input.checkCircuitBreaker !== false && isCircuitBreakerOpen(input.platform)) {
+  if (input.checkCircuitBreaker !== false && (await isCircuitBreakerOpenShared(input.platform))) {
     void recordObservabilityEvent({
       event_type: 'circuit_breaker_blocked',
       trace_id: input.traceId,

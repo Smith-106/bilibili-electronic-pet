@@ -1,4 +1,4 @@
-import type { CompanionInteraction, CompanionState, CompanionStateV2, PetActionName } from '../../server/contracts.js';
+import type { CompanionInteraction, CompanionState, CompanionStateV2, PetActionName } from '../../domain/contracts/pet.js';
 import { createPetCoreRepository } from '../../infra/db/repositories/pet-core-repository.js';
 import type {
   PetActionRecord,

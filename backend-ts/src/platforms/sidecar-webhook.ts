@@ -1,4 +1,5 @@
-import type { PlatformName, PublishExecutionResult } from '../server/contracts.js';
+import type { PlatformName } from '../domain/contracts/platform.js';
+import type { PublishExecutionResult } from '../domain/contracts/publish.js';
 import type { PublishTargetKind, PublishTargetRoute } from '../domain/publish/types.js';
 import { parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
