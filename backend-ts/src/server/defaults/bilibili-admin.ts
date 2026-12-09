@@ -1,7 +1,7 @@
 import { getPrisma } from '../../lib/prisma.js';
 import { DuplicateKeyError, isPrismaP2002 } from '../../lib/duplicate-key-error.js';
 import type { BilibiliDiagnostics, BilibiliVideo, RuntimeSettings } from '../contracts.js';
-import { normalizeBilibiliVideoRecord } from '../normalizers.js';
+import { getGroupCount, normalizeBilibiliVideoRecord } from '../normalizers.js';
 
 export async function defaultGetBilibiliStatus(input: {
   settings: RuntimeSettings;
@@ -70,20 +70,21 @@ export async function defaultListBilibiliVideos(input: {
     }),
   ]);
   const bvids = items.map((item) => item.bvid).filter((value): value is string => Boolean(value));
-  const comments =
+  const commentGroups =
     bvids.length === 0
       ? []
-      : await prisma.comment.findMany({
+      : await prisma.comment.groupBy({
+          by: ['video_id'],
           where: { video_id: { in: bvids } },
-          select: { video_id: true },
+          _count: { _all: true },
         });
   const commentCounts = new Map<string, number>();
-  for (const comment of comments) {
-    const videoId = String(comment.video_id ?? '');
+  for (const row of commentGroups) {
+    const videoId = String(row.video_id ?? '');
     if (!videoId) {
       continue;
     }
-    commentCounts.set(videoId, (commentCounts.get(videoId) ?? 0) + 1);
+    commentCounts.set(videoId, getGroupCount(row._count));
   }
 
   return {

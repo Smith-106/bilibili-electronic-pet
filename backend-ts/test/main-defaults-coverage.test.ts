@@ -57,6 +57,7 @@ const {
     comment: {
       count: vi.fn(),
       findMany: vi.fn(),
+      groupBy: vi.fn(),
     },
     knowledgeEntry: {
       findMany: vi.fn(),
@@ -1901,7 +1902,10 @@ describe('main default dependency coverage', () => {
         updated_at: null,
       },
     ]);
-    prismaMock.comment.findMany.mockResolvedValueOnce([{ video_id: '' }, { video_id: 'BV1GJ411x7fD' }]);
+    prismaMock.comment.groupBy.mockResolvedValueOnce([
+      { video_id: '', _count: { _all: 2 } },
+      { video_id: 'BV1GJ411x7fD', _count: { _all: 1 } },
+    ]);
     await expect(defaults.listBilibiliVideos({ pollEnabled: false, limit: 2, offset: 1 })).resolves.toMatchObject({
       total: 2,
       items: [
@@ -1924,6 +1928,11 @@ describe('main default dependency coverage', () => {
         },
       ],
     });
+    expect(prismaMock.comment.groupBy).toHaveBeenLastCalledWith({
+      by: ['video_id'],
+      where: { video_id: { in: ['BV1GJ411x7fD'] } },
+      _count: { _all: true },
+    });
     expect(prismaMock.bilibiliVideo.findMany).toHaveBeenLastCalledWith(
       expect.objectContaining({
         where: { poll_enabled: false },
@@ -1936,7 +1945,10 @@ describe('main default dependency coverage', () => {
     prismaMock.bilibiliVideo.findMany.mockResolvedValueOnce([
       { id: 65, bvid: 'BV-with-null-comment', poll_enabled: true },
     ]);
-    prismaMock.comment.findMany.mockResolvedValueOnce([{ video_id: null }, { video_id: 'BV-with-null-comment' }]);
+    prismaMock.comment.groupBy.mockResolvedValueOnce([
+      { video_id: null, _count: { _all: 3 } },
+      { video_id: 'BV-with-null-comment', _count: { _all: 1 } },
+    ]);
     await expect(defaults.listBilibiliVideos({ limit: 1, offset: 0 })).resolves.toMatchObject({
       items: [{ id: 65, bvid: 'BV-with-null-comment', comment_count: 1 }],
     });
