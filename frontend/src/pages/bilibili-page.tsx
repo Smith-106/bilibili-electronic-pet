@@ -79,7 +79,12 @@ export function BilibiliPage() {
   const bvidInputRef = useRef<HTMLInputElement>(null)
   const credNameInputRef = useRef<HTMLInputElement>(null)
 
-  const invalidateAll = () => queryClient.invalidateQueries({ queryKey: ['bili-status', 'bili-videos', 'bili-creds'] })
+  const invalidateAll = () =>
+    Promise.all(
+      (['bili-status', 'bili-videos', 'bili-creds'] as const).map((key) =>
+        queryClient.invalidateQueries({ queryKey: [key] }),
+      ),
+    )
 
   // --- Queries ---
   const { data: statusData, isLoading: statusLoading } = useQuery({
