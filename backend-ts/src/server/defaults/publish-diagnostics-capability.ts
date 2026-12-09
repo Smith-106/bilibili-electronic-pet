@@ -259,6 +259,35 @@ export function buildDeliveryCapabilityMatrix(
   };
 }
 
+const BILIBILI_AUTH_PROBE_CACHE_TTL_MS = 30_000;
+let bilibiliAuthProbeCache: { key: string; expiresAt: number; result: BilibiliAuthProbeResult } | null = null;
+
+export function __resetBilibiliAuthProbeCacheForTest(): void {
+  bilibiliAuthProbeCache = null;
+}
+
+async function runCachedBilibiliAuthProbe(
+  credential: BilibiliRuntimeConfig,
+  probeFn: (config: BilibiliRuntimeConfig) => Promise<BilibiliAuthProbeResult> | BilibiliAuthProbeResult,
+): Promise<BilibiliAuthProbeResult> {
+  // Only cache the live default probe (custom test probes run directly) and never cache across credential rotation.
+  if (probeFn !== probeBilibiliRuntimeAuth || process.env.NODE_ENV === 'test') {
+    return probeFn(credential);
+  }
+  const cacheKey = `${credential.baseUrl}:${credential.credentialId ?? 'env'}:${credential.sessdata.slice(0, 16)}:${credential.biliJct.slice(0, 8)}:${credential.buvid.slice(0, 8)}`;
+  const now = Date.now();
+  if (bilibiliAuthProbeCache && bilibiliAuthProbeCache.key === cacheKey && bilibiliAuthProbeCache.expiresAt > now) {
+    return bilibiliAuthProbeCache.result;
+  }
+  const result = await probeFn(credential);
+  bilibiliAuthProbeCache = {
+    key: cacheKey,
+    expiresAt: now + BILIBILI_AUTH_PROBE_CACHE_TTL_MS,
+    result,
+  };
+  return result;
+}
+
 export async function defaultBilibiliDiagnostics(
   settings: RuntimeSettings,
   probeBilibiliAuth: (
@@ -279,7 +308,7 @@ export async function defaultBilibiliDiagnostics(
   const authRequired = bilibiliApiPublishEnabled || pollingWorkerEnabled;
   const authProbe =
     authRequired && credentialComplete && credential
-      ? await probeBilibiliAuth(credential)
+      ? await runCachedBilibiliAuthProbe(credential, probeBilibiliAuth)
       : { ok: false, reason: 'no_active_credential' };
   const realAuthReady = authRequired ? authProbe.ok : false;
   const webhookConfigured = webhookPublishEnabled ? hasText(process.env.PUBLISHER_WEBHOOK_URL) : false;

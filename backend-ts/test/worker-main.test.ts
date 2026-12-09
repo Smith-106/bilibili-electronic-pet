@@ -364,4 +364,36 @@ describe('worker main runtime', () => {
     await expect(callbacks.SIGTERM?.()).rejects.toThrow('process.exit:0');
     expect(healthCloseMock).toHaveBeenCalledOnce();
   });
+
+  it('/healthz stays 200 when worker is idle >30s after job completion, and returns 503 if active job is stuck (IMP-H12)', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-09T00:00:00.000Z'));
+    main();
+
+    const reqHandler = createServerMock.mock.calls[0][0] as (
+      req: { url: string },
+      res: { writeHead: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> },
+    ) => void;
+    const activeListener = workerOnMock.mock.calls.find((args) => args[0] === 'active')?.[1] as (() => void) | undefined;
+    const completedListener = workerOnMock.mock.calls.find((args) => args[0] === 'completed')?.[1] as (() => void) | undefined;
+
+    activeListener?.();
+    completedListener?.();
+
+    // Advance 5 minutes idle — worker is still running and no active job is stuck
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    const idleRes = { writeHead: vi.fn(), end: vi.fn() };
+    reqHandler({ url: '/healthz' }, idleRes);
+    expect(idleRes.writeHead).toHaveBeenCalledWith(200, expect.any(Object));
+    expect(JSON.parse(idleRes.end.mock.calls[0][0] as string).ok).toBe(true);
+
+    // Start a job and let it hang past stuck threshold (>120s)
+    activeListener?.();
+    vi.advanceTimersByTime(130_000);
+    const stuckRes = { writeHead: vi.fn(), end: vi.fn() };
+    reqHandler({ url: '/healthz' }, stuckRes);
+    expect(stuckRes.writeHead).toHaveBeenCalledWith(503, expect.any(Object));
+    expect(JSON.parse(stuckRes.end.mock.calls[0][0] as string).ok).toBe(false);
+    vi.useRealTimers();
+  });
 });

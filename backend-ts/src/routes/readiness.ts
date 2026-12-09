@@ -150,11 +150,24 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
     }
     const foundationReady = foundationBlockers.length === 0;
 
+    const emitProbeError = (probe: string, error: unknown): void => {
+      void recordObservabilityEvent({
+        event_type: 'readiness_probe_error',
+        trace_id: ensureTraceId(),
+        status: 'failed',
+        metadata: {
+          probe,
+          error_class: error instanceof Error ? error.name : typeof error,
+        },
+      }).catch(() => {});
+    };
+
     let bilibiliDiagnostics: BilibiliDiagnostics;
     if (dbStatus.connected) {
       try {
         bilibiliDiagnostics = await deps.buildBilibiliDiagnostics();
-      } catch {
+      } catch (error) {
+        emitProbeError('bilibili_diagnostics', error);
         bilibiliDiagnostics = {
           ...(await deps.defaultBilibiliDiagnostics(deps.settings)),
           ready: false,
@@ -281,7 +294,8 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
     let companionState: CompanionStateV2 | null = null;
     try {
       companionState = await deps.getCompanionStateV2();
-    } catch {
+    } catch (error) {
+      emitProbeError('companion_state', error);
       companionState = null;
     }
 
@@ -290,12 +304,16 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
     try {
       const platformResponse = await deps.listPlatformConnections();
       platformConnections = Array.isArray(platformResponse.items) ? platformResponse.items : [];
-    } catch {
+    } catch (error) {
+      emitProbeError('platform_connections', error);
       platformStatusAvailable = false;
       deps.addBlocker(productBlockers, 'admin_control_plane:platform_status_unavailable');
     }
 
-    const petCoreReady = companionState?.version === 'v2';
+    const companionDegraded =
+      companionState?.companion?.loopMode === 'Backend companion degraded' ||
+      companionState?.companion?.adapterLabel === 'Backend degraded runtime';
+    const petCoreReady = companionState?.version === 'v2' && !companionDegraded;
     const companionSurfaceReady = petCoreReady && Boolean(companionState?.companion.petName);
     const petCoreSignedOff = petCoreReady;
     const companionSurfaceSignedOff =

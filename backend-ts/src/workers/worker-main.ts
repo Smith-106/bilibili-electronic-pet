@@ -153,15 +153,21 @@ export async function main(): Promise<void> {
   // /healthz returns 200 when worker.isRunning() AND lastCompletedAt is within
   // HEALTH_HEARTBEAT_MS (or no job has completed yet but worker is running — idle-alive).
   let lastCompletedAt: number | null = null;
+  let activeJobStartedAt: number | null = null;
+  const STUCK_JOB_MS = Math.max(HEALTH_HEARTBEAT_MS * 4, 120_000);
   // Reuse task-queue.ts:101 worker event hooks — register additional listeners on the
-  // same EventEmitter (BullMQ Worker) to refresh the heartbeat without displacing the
-  // existing completed/failed logging handlers.
+  // same EventEmitter (BullMQ Worker) to track active/completed/failed transitions.
+  worker.on('active', () => {
+    activeJobStartedAt = Date.now();
+  });
   worker.on('completed', () => {
     lastCompletedAt = Date.now();
+    activeJobStartedAt = null;
   });
   worker.on('failed', () => {
     // A failed job still proves the worker loop is alive (it picked up and processed a job).
     lastCompletedAt = Date.now();
+    activeJobStartedAt = null;
   });
 
   const healthServer = createServer((req, res) => {
@@ -172,10 +178,10 @@ export async function main(): Promise<void> {
     }
     const running = typeof worker.isRunning === 'function' ? worker.isRunning() : false;
     const now = Date.now();
-    const heartbeatFresh =
-      lastCompletedAt === null
-        ? running // idle-but-alive: no job yet, but worker loop is running
-        : now - lastCompletedAt <= HEALTH_HEARTBEAT_MS;
+    // IMP-H12: an idle worker (>30s since last completed job with no active job stuck) is
+    // healthy — only flag unhealthy if worker stopped or an active job is stuck > STUCK_JOB_MS.
+    const jobStuck = activeJobStartedAt !== null && now - activeJobStartedAt > STUCK_JOB_MS;
+    const heartbeatFresh = running && !jobStuck;
     const healthy = running && heartbeatFresh;
     const body = {
       ok: healthy,
