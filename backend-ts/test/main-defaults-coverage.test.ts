@@ -2482,6 +2482,11 @@ describe('main default dependency coverage', () => {
     expect(t.csvEscape('')).toBe('');
     expect(t.csvEscape('plain')).toBe('plain');
     expect(t.csvEscape('a,"b"\n')).toBe('"a,""b""\n"');
+    expect(t.csvEscape('=CMD()')).toBe("'=CMD()");
+    expect(t.csvEscape('+1+1')).toBe("'+1+1");
+    expect(t.csvEscape('-2+3')).toBe("'-2+3");
+    expect(t.csvEscape('@SUM(1,2)')).toBe('"\'@SUM(1,2)"');
+    expect(t.csvEscape(' \t=1+1')).toBe("' \t=1+1");
     expect(t.isNonEmptyString(' x ')).toBe(true);
     expect(t.isNonEmptyString('')).toBe(false);
     expect(t.parsePublishPayload(null)).toBeNull();

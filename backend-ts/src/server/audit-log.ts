@@ -66,13 +66,14 @@ export async function writeAuditLog(
   }
 }
 
-/** CSV-safe string escaping */
+/** CSV-safe string escaping with CWE-1236 spreadsheet formula neutralization */
 export function csvEscape(value: string): string {
   if (!value) return '';
-  if (/[,"\n\r]/.test(value)) {
-    return '"' + value.replace(/"/g, '""') + '"';
+  const neutralized = /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : value;
+  if (/[,"\n\r]/.test(neutralized)) {
+    return '"' + neutralized.replace(/"/g, '""') + '"';
   }
-  return value;
+  return neutralized;
 }
 
 export function getAuditLogDetail(payload: Record<string, unknown>): string | null {
