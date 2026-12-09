@@ -17,9 +17,9 @@ export function buildRedisConnectionConfig(): RedisConnectionConfig {
 
   return {
     host: process.env.REDIS_HOST ?? 'localhost',
-    port: Number.isFinite(port) ? port : 6379,
+    port: Number.isFinite(port) && port >= 1 && port <= 65535 ? port : 6379,
     password: process.env.REDIS_PASSWORD ?? undefined,
-    db: Number.isFinite(db) ? db : 0,
+    db: Number.isFinite(db) && db >= 0 && db <= 15 ? db : 0,
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
   };

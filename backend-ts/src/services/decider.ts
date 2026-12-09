@@ -176,7 +176,7 @@ function loadReplyRules(): ReplyRules {
   // mirroring the fail-closed parseInt guards in publisher.ts / probe-scheduler.ts.
   if (process.env.REPLY_COOLDOWN_MINUTES) {
     const cooldown = parseInt(process.env.REPLY_COOLDOWN_MINUTES, 10);
-    if (Number.isFinite(cooldown) && cooldown >= 0) {
+    if (Number.isFinite(cooldown) && cooldown >= 0 && cooldown <= 10080) {
       rules.defaultCooldownMinutes = cooldown;
     }
   }
