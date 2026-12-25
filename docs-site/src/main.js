@@ -1,6 +1,6 @@
 import './styles.css';
 
-const releaseUrl = 'https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.0';
+const releaseUrl = 'https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.7.0';
 const pagesUrl = 'https://smith-106.github.io/bilibili-electronic-pet/';
 const OPS_STORAGE_KEY = 'bili_pet_docs_ops_v1';
 
@@ -57,8 +57,8 @@ const readerPaths = [
 ];
 
 const baseline = [
-  ['Shipped baseline', 'v1.6.0', 'Current Bilibili-first release baseline with the TypeScript backend and operator control plane.'],
-  ['Docs release', 'v1.6.0', 'GitHub Pages documentation layer and docs deployment workflow.'],
+  ['Shipped baseline', 'v1.7.0', 'Current Bilibili-first release baseline with the TypeScript backend and operator control plane.'],
+  ['Docs release', 'v1.7.0', 'GitHub Pages documentation layer and docs deployment workflow.'],
   ['Pages path', '/bilibili-electronic-pet/', 'Project site base path used by the Vite docs build.'],
   ['Scope', 'Docs only', 'This documentation surface explains the runtime and release shape without changing business logic.'],
 ];
@@ -118,9 +118,9 @@ const principles = [
 ];
 
 const deploySteps = [
-  ['Prepare environment', 'Copy `.env.example` and configure credentials, Redis, database path, API key, and publish controls for the target environment.'],
-  ['Bring up runtime services', 'Use the repository Docker Compose entrypoint for migrate, API, worker, and Redis so the main delivery topology stays aligned.'],
-  ['Check readiness', 'Verify `/health`, `/readiness`, and the admin diagnostics surfaces before trusting the runtime.'],
+  ['Prepare environment', 'Copy `.env.example` and configure credentials, Redis, database path, API key, `CREDENTIAL_ENCRYPTION_KEY`, and publish controls for the target environment.'],
+  ['Bring up runtime services', 'Use the repository Docker Compose entrypoint for migrate, API (`:3000` locally / `:18000` deployed), worker (`:3100/healthz`), and Redis so the main delivery topology stays aligned.'],
+  ['Check readiness', 'Verify `/health`, authenticated `/readiness` with `-H "x-api-key: <API_KEY>"`, and the admin diagnostics surfaces on local port `3000` (or deployed Docker Compose port `18000`) before trusting the runtime.'],
   ['Verify package builds', 'Run backend, admin, companion, and docs build commands to keep the visual and runtime surfaces aligned.'],
   ['Deploy docs separately', 'Publish the docs site through the GitHub Pages workflow rather than coupling it to the business runtime deployment.'],
 ];
@@ -128,7 +128,8 @@ const deploySteps = [
 const deployCommands = [
   ['Initialize env', 'cp .env.example .env'],
   ['Start runtime stack', 'docker compose up -d --build'],
-  ['Verify readiness', 'curl -fsS http://127.0.0.1:8080/readiness'],
+  ['Verify readiness (local :3000)', 'curl -fsS -H "x-api-key: <API_KEY>" http://127.0.0.1:3000/readiness'],
+  ['Verify readiness (deployed :18000)', 'curl -fsS -H "x-api-key: <API_KEY>" http://127.0.0.1:18000/readiness'],
   ['Validate packages', 'npm run lint && npm test && npm run build'],
 ];
 
@@ -250,14 +251,14 @@ function renderSteps(items) {
 
 function renderCommandStack(items) {
   return `
-    <div class="command-stack" aria-label="Release verification commands">
+    <ul class="command-stack" aria-label="Release verification commands">
       ${items
         .map(
           ([label, command], index) => `
-            <div class="command-row">
+            <li class="command-row">
               <div class="command-body">
                 <span class="command-label">${label}</span>
-                <code>${command}</code>
+                <code>${escapeAttr(command)}</code>
               </div>
               <button
                 type="button"
@@ -269,11 +270,11 @@ function renderCommandStack(items) {
               >
                 Copy
               </button>
-            </div>
+            </li>
           `,
         )
         .join('')}
-    </div>
+    </ul>
   `;
 }
 
@@ -310,19 +311,19 @@ function renderPrinciples(items) {
 
 function renderStatusTable(items) {
   return `
-    <div class="status-table">
+    <ul class="status-table" aria-label="Launch status">
       ${items
         .map(
           ([label, status, note]) => `
-            <div class="status-row">
+            <li class="status-row">
               <span class="status-name">${label}</span>
               <strong class="status-badge">${status}</strong>
               <span class="status-note">${note}</span>
-            </div>
+            </li>
           `,
         )
         .join('')}
-    </div>
+    </ul>
   `;
 }
 
@@ -338,7 +339,7 @@ function renderCallout(type, title, body) {
 function renderOpsChecklist(items) {
   return `
     <div class="ops-toolbar">
-      <span class="ops-progress" data-role="ops-progress">0 / ${items.length} verified</span>
+      <span class="ops-progress" data-role="ops-progress" role="status" aria-live="polite" aria-atomic="true">0 / ${items.length} verified</span>
       <button type="button" class="ops-reset-btn" data-role="ops-reset">Reset checklist</button>
     </div>
     <ul class="ops-list">
@@ -384,7 +385,7 @@ function createAppMarkup() {
     <main id="top" tabindex="-1">
       <section class="hero" id="overview">
         <div class="hero-copy">
-          <p class="eyebrow">Documentation · v1.6.0 docs release</p>
+          <p class="eyebrow">Documentation · v1.7.0 docs release</p>
           <h1>One docs surface for product shape, runtime boundaries, and release truth.</h1>
           <p class="hero-text">
             This site explains what the repository actually ships today: the Bilibili-first automation flow,
@@ -460,17 +461,19 @@ function createAppMarkup() {
             The backend, worker, queue, database, admin UI, and companion UI all belong to one delivery contract.
           </p>
         </div>
-        <ul class="diagram" role="region" aria-label="Runtime architecture diagram">
-          <li class="diagram-node diagram-top">Admin UI</li>
-          <li class="diagram-node diagram-top">Companion UI</li>
-          <li class="diagram-node wide">Fastify API · Readiness · Gateway · Audit</li>
-          <li class="diagram-node diagram-core">Bilibili Poller</li>
-          <li class="diagram-node diagram-core">BullMQ Worker</li>
-          <li class="diagram-node diagram-core">Redis Queue</li>
-          <li class="diagram-node diagram-core">Prisma</li>
-          <li class="diagram-node diagram-core">SQLite / libSQL</li>
-          <li class="diagram-node diagram-core">Static asset serving</li>
-        </ul>
+        <div role="region" aria-label="Runtime architecture diagram">
+          <ul class="diagram" aria-label="Runtime architecture components">
+            <li class="diagram-node diagram-top">Admin UI</li>
+            <li class="diagram-node diagram-top">Companion UI</li>
+            <li class="diagram-node wide">Fastify API · Readiness · Gateway · Audit</li>
+            <li class="diagram-node diagram-core">Bilibili Poller</li>
+            <li class="diagram-node diagram-core">BullMQ Worker</li>
+            <li class="diagram-node diagram-core">Redis Queue</li>
+            <li class="diagram-node diagram-core">Prisma</li>
+            <li class="diagram-node diagram-core">SQLite / libSQL</li>
+            <li class="diagram-node diagram-core">Static asset serving</li>
+          </ul>
+        </div>
         <div class="stack-grid">${renderCardGrid(stack)}</div>
         ${renderTable('Runtime surface responsibilities', ['Surface', 'Primary role', 'Why it matters'], responsibilities)}
       </section>
@@ -569,7 +572,7 @@ function createAppMarkup() {
     </main>
 
     <footer>
-      <p>Bilibili Electronic Pet documentation site · Repository baseline v1.6.0 · Docs release v1.6.0</p>
+      <p>Bilibili Electronic Pet documentation site · Repository baseline v1.7.0 · Docs release v1.7.0</p>
     </footer>
   `;
 }
@@ -593,6 +596,48 @@ function writeOpsState(state) {
   }
 }
 
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '').trim();
+  if (!value) {
+    return { ok: false, method: 'none' };
+  }
+
+  const clipboard = globalThis.navigator?.clipboard;
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    try {
+      await clipboard.writeText(value);
+      return { ok: true, method: 'clipboard' };
+    } catch {
+      // Fall through to legacy execCommand fallback in restricted/non-HTTPS contexts.
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function' && document.body) {
+    const textarea = document.createElement('textarea');
+    textarea.value = value;
+    textarea.setAttribute('readonly', '');
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    try {
+      const copied = document.execCommand('copy');
+      if (copied) {
+        return { ok: true, method: 'execCommand' };
+      }
+    } catch {
+      // Ignore and surface explicit copy failure below.
+    } finally {
+      textarea.remove();
+    }
+  }
+
+  return { ok: false, method: 'none' };
+}
+
 function wireInteractions(root) {
   const liveRegion = root.querySelector('[data-role="docs-live"]');
   const progressBar = root.querySelector('[data-role="reading-progress"]');
@@ -603,25 +648,36 @@ function wireInteractions(root) {
     }
   };
 
-  // Copyable deploy commands
+  // Copyable deploy commands with clipboard validation and fallback
   const copyButtons = [...root.querySelectorAll('[data-role="copy-command"]')];
+  const resetTimers = new WeakMap();
   copyButtons.forEach((btn) => {
     btn.addEventListener('click', async () => {
       const command = btn.getAttribute('data-command') || '';
-      try {
-        if (globalThis.navigator?.clipboard?.writeText) {
-          await globalThis.navigator.clipboard.writeText(command);
-        }
-      } catch {
-        // Still acknowledge selection in restricted contexts.
+      const result = await copyTextToClipboard(command);
+      const existingTimer = resetTimers.get(btn);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
       }
-      btn.textContent = 'Copied';
-      btn.classList.add('is-copied');
-      announce(`Copied command: ${command}`);
-      setTimeout(() => {
-        btn.textContent = 'Copy';
+
+      if (result.ok) {
+        btn.textContent = 'Copied';
+        btn.classList.remove('is-copy-error');
+        btn.classList.add('is-copied');
+        announce(`Copied command: ${command}`);
+      } else {
+        btn.textContent = 'Copy failed';
         btn.classList.remove('is-copied');
+        btn.classList.add('is-copy-error');
+        announce(`Copy failed for command: ${command}. Copy it manually.`);
+      }
+
+      const timer = setTimeout(() => {
+        btn.textContent = 'Copy';
+        btn.classList.remove('is-copied', 'is-copy-error');
+        resetTimers.delete(btn);
       }, 1800);
+      resetTimers.set(btn, timer);
     });
   });
 

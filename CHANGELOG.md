@@ -3,6 +3,43 @@
 本文件记录 bilibili-electronic-pet 的版本变更。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.7.0] - 2026-12-25
+
+minor 版本：全维度成熟度架构重构与生产级安全、稳定性及运维闭环升级。完成 4 个波次（Wave 0–3）架构演进、双轴独立终审及 12 项安全/规范问题闭环修复，清零全仓高危依赖告警。无 breaking change（公共 API 响应兼容，53 个测试契约导出完整保留，Prisma 7.10.1 生产基线保持不变）。
+
+### Security & Hardening
+
+- **全链路出站 HTTP 统一与 SSRF / CWE-209 防护**
+  - 统一后端出站请求至 `src/lib/http-client.ts` 与 `src/lib/outbound-url-guard.ts`（除守卫模块外全仓 0 处裸 `fetch()`），支持响应体字节上限、超时与可控重试。
+  - 后端 Webhook、`@bili-pet/sidecar-kit` 与 `qq-sidecar` 全面启用出站 URL 校验、`redirect: 'error'`、HTTP 200 非 JSON 与 `ok === false` fail-closed（`upstream_invalid_response`）、白名单 CWE-209 错误原因清洗及 `X-Trace-Id` 透传。
+- **跨进程会话吊销、防重放窗口与转发头防伪造**
+  - 管理会话升级为 HttpOnly Cookie + 同源 CSRF 校验 + Redis 跨进程即时吊销，覆及全部管理、评论、网关日志路由及 `/readiness` 探针。
+  - 新增 `src/lib/trust-proxy.ts`，仅在显式启用 `TRUST_PROXY` 时采信 `x-forwarded-proto` / `x-forwarded-host`，阻断直连场景下伪造转发头绕过 HTTPS/CSRF 检查。
+  - Gateway HMAC 防重放缓存 TTL 扩展至 `2 * GATEWAY_HMAC_WINDOW_SECONDS`（`600s`），完整覆盖 `±300s` 时钟偏移窗口。
+- **严格 CSP `script-src 'self'` 合规与端到端验证**
+  - 将前端防闪烁（anti-FOUC）主题引导脚本外置至 `frontend/public/theme-init.js`，清除 `frontend/index.html` 内联 `<script>` 与 Google Fonts 外链。
+  - 升级 Playwright 冒烟测试基于真实 `createConfiguredFastifyApp()` 验证严格 CSP 下 0 违规。
+- **全仓高危依赖告警清零**
+  - 在不降级且不破坏 Prisma `7.10.1` 的前提下，通过安全补丁与 `overrides` 缓解 `mysql2`、`hono`、`parse5` 等高危传递依赖告警，全仓 8 个包 `npm run audit:high` 0 High/Critical。
+
+### Reliability & Architecture
+
+- **有界批量数据保留清理与 fail-closed 保护**
+  - 新增 `src/services/data-retention.ts` 周期清理调度与表级保护策略，遵守 SC4 可观测日志留存下界，受保护近期记录查询失败时 fail-closed 跳过删表。
+- **跨进程运行态配置同步与 Worker 语义对齐**
+  - 新增 `src/services/runtime-profiles.ts`，通过 Redis + 5 秒 single-flight 刷新 + tombstone 防复活机制同步 `style_profile` / `role_profile`，消除 `defaultGetStyleProfile` 硬编码。
+  - 统一 Worker `KILL_SWITCH` 布尔解析为 `parseEnvBoolean`，并对齐 `.env.example` / `README.md` 中的 `BACKLOG_REPLAY_INTERVAL_SECONDS=60`。
+- **可观测聚合与数据库迁移守卫**
+  - 对齐 `countObservabilityEventsBySubclass()` 覆盖 `antirisk_signal_detected`、`reply_visibility_check`、`account_alive_probe_failed` 三类风控信号。
+  - 新增 `scripts/check-prisma-migrate-diff.mjs`（`npm run audit:prisma-migrate-diff`）并接入 CI，阻断未迁移 Schema 漂移；补齐 `BilibiliVideo` BigInt 与热路径索引迁移。
+  - 清理过时死代码（`comment-queue.ts`、`backend-ts/config/prompt_doro.yaml`），保持 `routes/` 对 `services/`、`platforms/`、`lib/prisma` 零越层导入。
+
+### UI / UX & Operations
+
+- **管理后台与伴宠端体验闭环**
+  - 补齐日志/审计、知识库、记忆空间授权与身份映射、每日指标、角色卡激活与评论检索等运营闭环与错误恢复体验；优化无障碍语义、确认弹窗与表格粘性表头。
+  - 同步重编伴宠静态产物（`backend-ts/public/companion/`）与前后端契约生成（`npm run gen:contracts` 确定性 0 diff）。
+
 ## [1.6.0] - 2026-12-10
 
 minor 版本：面向生产稳定性、架构解耦与全端体验的综合升级。覆盖核心可靠性与安全加固（`odyssey-improve`）、11 项架构与工程债清零（`ISS-001`..`ISS-011`）以及管理后台、伴宠 Web 与文档站三端 UI 体验重构（`odyssey-ui`）。无 breaking change（公共 API 响应兼容，53 个测试契约导出完整保留，Prisma 7.10.1 生产基线保持不变）。

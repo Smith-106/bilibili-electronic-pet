@@ -16,7 +16,7 @@
     "@vitest/coverage-v8": "^4.1.8",
     "eslint": "^9.39.4",
     "globals": "^16.5.0",
-    "jsdom": "^26.1.0",
+    "jsdom": "^30.0.1",
     "vite": "^6.4.3",
     "vitest": "^4.1.8"
   }

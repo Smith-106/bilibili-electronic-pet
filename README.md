@@ -8,7 +8,7 @@
 
 ## 最新版本状态
 
-当前 release tag：**v1.6.0**
+当前 release tag：**v1.7.0**
 
 按当前仓库与本地验收证据，更准确的对外交付口径是 **Bilibili-first admin/backend/companion MVP 候选**。QQ / Douyin 等外部平台仍作为 gated trial，不纳入已签收产品面，也不能用 placeholder endpoint 代替真实验收。
 
@@ -36,7 +36,7 @@
 | QQ | 试点支持，当前通过 `qq-sidecar` + OneBot HTTP/NapCat 链路完成本地与 CI 验证，远端 rollout 仍需 verified sidecar endpoint 与 `PLATFORM_QQ_*` 配置 |
 | 微信 | 暂不支持 |
 
-Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.0
+Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.7.0
 
 ---
 
@@ -80,28 +80,38 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 - 将新评论注入内部处理流水线
 - 支持启用真实 B 站发布
 
-### 管理后台
+### 管理后台（`/admin`）
 
-- 仪表盘
-- 任务管理
-- 每日指标
-- 知识库管理
-- Memory 管理（spaces / items / grants / identity links）
-- 角色卡管理
-- 风格配置
-- 网关日志
-- 审计日志
-- B 站集成管理
-- 查询页
-- 交付诊断视图（`foundation_ready` / `delivery_ready` / canonical capability blockers）
+全部管理视图均已实装并接入强类型前端契约（`frontend/src/lib/contracts.generated.ts`）：
 
-### 运维与审计
+- 仪表盘（`dashboard-page`）与交付诊断视图（`foundation_ready` / `delivery_ready` / canonical capability blockers）
+- 任务管理（`jobs-page`，含单条/批量审核与重试）
+- 每日指标（`daily-metrics-page`，按日发布与状态趋势）
+- 知识库管理（`knowledge-page`）
+- Memory 管理（`memory-page`，含 spaces / items / grants / identity links）
+- 角色卡管理（`role-cards-page`）
+- 风格与角色配置（`profiles-page`）
+- 网关日志与发布排查（`gateway-page`）
+- 审计日志检索与 CSV 导出（`audit-page`）
+- B 站集成管理（`bilibili-page`，凭证/监控视频/手动同步）
+- 评论与任务查询页（`query-page`）
+- 平台连接管理（`connections-page`）
+- 宠物核心状态（`pet-core-page`）
 
-- 健康检查与就绪检查
-- 发布日志查询
-- 审计日志导出
-- 每日指标统计
-- Observability 汇总
+### Companion V2（`/companion`）与多平台 Sidecar
+
+- 独立 Companion Web 界面（`pet-companion-web/`），由后端在 `/companion` 静态托管，对接 `GET /companion/state-v2` 与受 admin session 保护的 `POST /companion/actions`
+- 统一 Sidecar 运行时底座 `@bili-pet/sidecar-kit`（`sidecar-kit/`），支撑 `qq-sidecar/`（OneBot HTTP / NapCat / Webhook）与 `douyin-sidecar/`（Webhook Proxy / 本地 Mock 试点）
+
+### 运维、合规与长稳治理
+
+- 双视图鉴权 `/readiness` 就绪门禁、API `/health` 与 Worker `:3100/healthz` 存活探针
+- `COMPLIANCE_MODE=passive` 被动合规模式（单入口禁主动 `/nav` 探测与轮询，手动触发返回 HTTP 409）
+- 统一出站客户端 `http-client`（全链路 body 超时、2 MiB 响应体上限、SSRF / `outbound-url-guard` 与 `redirect: 'error'`）
+- 定时队列积压回放 `backlog-replayer`（`CommentQueueBacklog` 有界重放并复用被动合规闸门）
+- 定时数据留存清理 `data-retention`（覆盖评论、任务、发布日志、积压、审计、观测事件与伴侣历史等追加表）
+- 单一真源人设与提示词配置 `config/prompt_doro.yaml`
+- 发布日志查询、审计日志导出、每日指标统计与有界滚动丢弃窗口可观测性汇总
 
 ---
 
@@ -109,7 +119,7 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 
 ### 后端
 
-- Node.js 20+
+- Node.js 22+
 - TypeScript 5
 - Fastify 5
 - Prisma 7
@@ -117,6 +127,7 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 - ioredis
 - dotenv
 - Vitest
+- `@bili-pet/sidecar-kit`（零运行时依赖的多平台 Sidecar 共享底座）
 
 ### 前端
 
@@ -139,36 +150,44 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 
 ```text
 .
+├─ config/
+│  └─ prompt_doro.yaml          # 唯一真源提示词 / skip_keywords / 违禁词配置
 ├─ backend-ts/                  # TypeScript 后端
 │  ├─ src/
-│  │  ├─ index.ts              # 进程启动入口
-│  │  ├─ main.ts               # Fastify 服务与全部路由
-│  │  ├─ models/               # 领域实体
-│  │  ├─ services/             # 评论采集、决策、安全、生成、发布等服务
-│  │  └─ workers/              # BullMQ worker 与任务处理
+│  │  ├─ index.ts              # API 进程启动入口
+│  │  ├─ main.ts               # Fastify 服务与路由装配
+│  │  ├─ lib/                  # http-client、outbound-url-guard、shared-runtime-state、prisma 等基础层
+│  │  ├─ routes/               # 管理、网关、B 站、就绪检查与静态资源路由
+│  │  ├─ services/             # collector、decider、safety、generator、publisher、backlog-replayer、data-retention、compliance-mode 等服务
+│  │  └─ workers/              # BullMQ worker、轮询调度与 :3100/healthz 探针
 │  ├─ prisma/
-│  │  └─ schema.prisma         # Prisma 数据模型
-│  ├─ config/                  # 配置文件
-│  ├─ Dockerfile               # 后端镜像构建（也会打包前端）
+│  │  └─ schema.prisma         # Prisma 数据模型（SQLite / libSQL）
+│  ├─ Dockerfile               # 多阶段镜像构建（打包前端、伴侣端与单一真源 config/）
 │  └─ package.json
-├─ frontend/                    # 管理后台 (React 19 + shadcn/ui)
+├─ frontend/                    # 管理后台 (React 19 + TypeScript + shadcn/ui + Tailwind CSS v4)
 │  ├─ index.html
 │  ├─ src/
 │  │  ├─ main.tsx              # React 入口
 │  │  ├─ app/                  # App shell + 路由
 │  │  ├─ components/           # 共享组件 + UI 库
-│  │  ├─ pages/                # 各页面 (TSX)
-│  │  ├─ lib/                  # API client + 工具函数
+│  │  ├─ pages/                # 13 个已实装管理视图 + 登录页 (TSX)
+│  │  ├─ lib/                  # API client + contracts.generated.ts
 │  │  └─ index.css             # Tailwind 全局样式
 │  └─ package.json
-├─ pet-companion-web/           # 独立 companion web（已接入 backend 托管与 pet-core 适配，产品范围仍属 partial）
-│  ├─ src/                      # companion UI + backend/local adapter
-│  ├─ test/                     # prototype tests
+├─ pet-companion-web/           # Companion V2 前端（由 backend 在 /companion 静态托管）
+│  ├─ src/                      # companion UI + /companion/state-v2 适配层
+│  ├─ test/                     # Vitest 单测
 │  └─ package.json
-├─ docker-compose.yml           # 本地/容器编排入口
-├─ docker-compose.ghcr.yml      # GHCR 镜像部署编排
+├─ sidecar-kit/                 # @bili-pet/sidecar-kit 多平台 Sidecar 共享底座
+├─ qq-sidecar/                  # QQ Sidecar（OneBot HTTP / NapCat / Webhook）
+├─ douyin-sidecar/              # Douyin Sidecar（Webhook Proxy / 试点）
+├─ docs-site/                   # GitHub Pages 项目文档站（Vite 6 + Vitest）
+├─ docker-compose.yml           # 本地/容器编排入口（api :3000、worker :3100、redis、sidecar profile）
+├─ docker-compose.deploy.yml    # 生产部署编排（宿主机 127.0.0.1:18000 -> 容器 3000）
+├─ docker-compose.ghcr.yml      # GHCR 镜像部署覆盖文件
 ├─ docker-compose.hostnet.yml   # host network 部署变体
-├─ .env.example                 # 环境变量示例
+├─ .env.example                 # 环境变量模板（对齐 TypeScript 后端真值）
+├─ .env.strict.local.example    # 本地 strict 演练与 compose config 校验模板
 └─ README.md
 ```
 
@@ -180,20 +199,21 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 
 启动入口：`backend-ts/src/index.ts:1`
 
-- 通过 `createServer()` 创建 Fastify 应用
-- 默认监听 `0.0.0.0:8000`
-- Docker 中容器端口为 `3000`，宿主机默认映射 `18000`
+- 通过 `createServer()` 创建 Fastify 应用（启动前强校验 `CREDENTIAL_ENCRYPTION_KEY` 为 64 位十六进制密钥）
+- 推荐通过 `.env` 配置 `PORT=3000`（本地开发与容器默认端口均为 `3000`；若未设置 `PORT`，`index.ts` 回退监听 `0.0.0.0:8000`）
+- 根目录 `docker-compose.yml` 映射 `3000:3000`；生产部署编排 `docker-compose.deploy.yml` 将宿主机 `127.0.0.1:18000` 映射到容器 `3000`
+- 同时静态托管管理后台 `/admin` 与 Companion V2 `/companion`
 
-核心实现：`backend-ts/src/main.ts`
+核心实现：`backend-ts/src/main.ts` 与 `backend-ts/src/routes/`
 
 职责包括：
 
-- 初始化 Fastify 服务
-- 注册健康检查接口
-- 暴露管理后台 API
-- 暴露网关发布 API
-- 暴露 B 站集成 API
-- 处理任务查询、审批、重试、导出、统计等接口
+- 初始化 Fastify 服务、安全头、限流与 `TRUST_PROXY`
+- 注册存活 `/health` 与双视图鉴权 `/readiness`
+- 暴露管理后台会话登录（`POST /api/admin/session/login` / `logout`）与管理 API
+- 暴露 Companion V2 接口（`GET /companion/state-v2`、受保护 `POST /companion/actions`）
+- 暴露网关发布 API 与 B 站集成 API
+- 处理任务查询、审批、重试、导出、统计与有界优雅关机（`SHUTDOWN_DRAIN_TIMEOUT_MS`）
 
 ### 5.2 Worker 服务
 
@@ -201,32 +221,41 @@ Release: https://github.com/Smith-106/bilibili-electronic-pet/releases/tag/v1.6.
 
 职责：
 
-- 消费 `comment-event` 队列
-- 执行评论事件处理任务
-- 按配置周期执行 B 站评论轮询
-- 管理优雅关闭
+- 消费 `comment-event` 队列（读取 `WORKER_MAX_RETRIES` / `WORKER_RETRY_BACKOFF` / `WORKER_RETRY_JITTER`）
+- 暴露功能性健康检查端点 `http://127.0.0.1:3100/healthz`
+- 按配置周期执行 B 站评论轮询（受 `COMPLIANCE_MODE=passive` 单入口门控）
+- 运行 `backlog-replayer` 定时有界回放 `CommentQueueBacklog`
+- 运行 `data-retention` 定时有界清理追加历史表
+- 管理有界优雅关闭（排空在途轮询、队列与观测缓冲）
 
-Worker 同时承担两类职责：
+Worker 同时承担四类职责：
 
 1. **BullMQ 消费者**：处理评论事件任务
-2. **轮询调度器**：当 `BILIBILI_POLL_ENABLED=true` 时周期性运行轮询逻辑
+2. **轮询调度器**：当 `BILIBILI_POLL_ENABLED=true` 且非 `COMPLIANCE_MODE=passive` 时周期性运行轮询逻辑
+3. **积压回放与留存清理**：定时运行 `backlog-replayer` 与 `data-retention`
+4. **健康探针服务**：监听 `:3100/healthz` 报告队列消费心跳状态
 
-### 5.3 服务层
+### 5.3 服务层与核心基础设施
 
-`backend-ts/src/services/` 主要包含：
+`backend-ts/src/lib/` 与 `backend-ts/src/services/` 主要包含：
 
+- `lib/http-client.ts` & `lib/outbound-url-guard.ts`：统一出站 HTTP 客户端，提供全链路 body 超时、2 MiB 响应体上限、SSRF 防护与 `redirect: 'error'`
 - `collector.ts`：评论采集与事件注入
 - `decider.ts`：是否回复、采取何种动作
-- `safety.ts`：安全检查
-- `generator.ts`：回复生成
-- `publisher.ts`：发布逻辑
+- `safety.ts`：回复安全检查与 PII 脱敏
+- `generator.ts`：回复生成（三层人格 + 角色卡 + 外部上下文预算）
+- `prompt-config.ts`：读取根目录单一真源 `config/prompt_doro.yaml`
+- `publisher.ts` & `publisher-modes.ts`：发布逻辑、熔断器与 Avalon 隐身探针
+- `compliance-mode.ts`：`COMPLIANCE_MODE=passive` 合规模式单入口判定
+- `backlog-replayer.ts`：`CommentQueueBacklog` 定时有界回放器
+- `data-retention.ts`：8 类追加表定时有界留存清理服务
 - `knowledge.ts`：知识库上下文
 - `search.ts`：搜索增强
 - `bilibili-client.ts`：B 站 API 访问
 - `bilibili-poller.ts`：轮询视频评论并注入处理链路
-- `credential-crypto.ts`：B 站凭证加解密
+- `credential-crypto.ts`：AES-256-GCM 凭证加解密（支持 `CREDENTIAL_ENCRYPTION_KEY_PREVIOUS` 无停机轮转）
 - `db-queries.ts`：数据库读写封装
-- `observability.ts`：可观测性事件记录
+- `observability.ts` & `observability-drop-tracker.ts`：批缓冲可观测事件与有界滚动丢弃窗口（严守 SC4 `drop_count === 0` 门禁）
 
 ### 5.4 队列模型
 
@@ -284,11 +313,16 @@ Prisma 模型定义：`backend-ts/prisma/schema.prisma:1`
 - `connections-page`：平台连接
 - `pet-core-page`：宠物核心状态
 
-### 登录方式
+### 登录方式与会话认证
 
-- 管理后台通过 API Key 登录（`login-page`）
-- API Key 保存在 `sessionStorage`
-- 前端通过 `AuthProvider` 统一管理认证状态
+- 管理后台（`/admin`）通过 `POST /api/admin/session/login` 提交 `API_KEY` 换取签名会话（返回 `session_token` 并下发 `HttpOnly; SameSite=Lax` Cookie），退出时调用 `POST /api/admin/session/logout` 吊销会话 `nonce`
+- 同源浏览 `/companion` 时可直接复用已登录的管理员会话 Cookie，调用受保护的 `POST /companion/actions`
+- 前端通过 `AuthProvider` 统一管理认证状态，CLI/脚本访问管理接口时仍可使用 `-H "x-api-key: <API_KEY>"` 或 `-H "x-admin-session: <token>"`
+
+### Companion V2（`/companion`）
+
+- 独立打包自 `pet-companion-web/` 并由后端在 `/companion` 静态托管
+- 通过 `GET /companion/state-v2` 展示宠物状态、主动信号与交互记录，并通过受保护 `POST /companion/actions` 执行互动动作
 
 ### 主题能力
 
@@ -314,20 +348,27 @@ Prisma 模型定义：`backend-ts/prisma/schema.prisma:1`
 
 ### 7.1 基础检查
 
-- `GET /health`
-- `GET /readiness`
+- `GET /health`（API 存活探针）
+- `GET /readiness`（双视图就绪探针：未认证仅返回最小公开摘要，完整诊断需携带 `-H "x-api-key: <API_KEY>"` 或管理员会话）
+- `GET http://127.0.0.1:3100/healthz`（Worker 进程健康探针）
 
 补充说明：
 
 - `/health` 只返回最基础的存活状态，响应形如 `{ ok: true }`
-- `/readiness` 会同时检查数据库、Redis 与关键配置，返回 `ready`、`database`、`redis`、`config`、`publish`、`kill_switch`、`foundation_ready`、`delivery_ready`、`foundation_blockers`、`delivery_blockers`、`delivery_signals`、`delivery_capability_blockers`、`delivery_capabilities`、`bilibili_diagnostics` 等字段
-- 可将 `/health` 用作轻量存活探针，把 `/readiness` 用作就绪探针
+- `/readiness` 采用双视图脱敏策略：未认证请求仅返回 `{ status, ready, foundation_ready, authenticated: false, view: "public", checks: { database, redis } }`，不会暴露内部配置或触发外部探测；携带 `-H "x-api-key: <API_KEY>"`（或管理员会话）后返回完整的 `database`、`redis`、`config`、`publish`、`kill_switch`、`foundation_ready`、`delivery_ready`、`product_ready`、`foundation_blockers`、`delivery_blockers`、`delivery_signals`、`delivery_capability_blockers`、`delivery_capabilities`、`bilibili_diagnostics` 等字段
+- 可将 `/health` 用作轻量存活探针，把鉴权 `/readiness` 用作完整发布就绪门禁
 
 调用示例：
 
 ```bash
-curl http://127.0.0.1:18000/health
-curl http://127.0.0.1:18000/readiness
+# 本地开发 / 本地 docker-compose.yml（API 3000，Worker 健康端口 3100）
+curl -fsS http://127.0.0.1:3000/health
+curl -fsS -H "x-api-key: your-admin-api-key" http://127.0.0.1:3000/readiness
+curl -fsS http://127.0.0.1:3100/healthz
+
+# 生产 Docker Compose（docker-compose.deploy.yml 映射宿主机 18000 -> 容器 3000）
+curl -fsS http://127.0.0.1:18000/health
+curl -fsS -H "x-api-key: your-admin-api-key" http://127.0.0.1:18000/readiness
 ```
 
 典型响应：
@@ -1103,27 +1144,33 @@ curl -X POST http://127.0.0.1:18000/events/comment/poller \
 
 ### 8.2 LLM 相关
 
-- `.env.example` 中保留的示例变量：
-  - `LLM_PROVIDER`
+- TypeScript 后端实际读取的 LLM 变量（见 `backend-ts/src/services/llm-protocol.ts` 与 `llm-client.ts`）：
+  - `LLM_PROVIDER`（`mock` / `openai` / `claude` / `ollama`）
   - `LLM_MODEL`
   - `LLM_BASE_URL`
   - `LLM_API_KEY`
-  - `LLM_TIMEOUT_SECONDS`
-  - `LLM_RETRY_ATTEMPTS`
-  - `LLM_RETRY_WAIT_SECONDS`
-  - `LLM_FALLBACK_TO_MOCK`
-- 当前 `backend-ts/src/main.ts:441` 明确读取并纳入运行时设置的字段只有：
-  - `LLM_PROVIDER`
-  - `LLM_FALLBACK_TO_MOCK`
+  - `LLM_TEMPERATURE`（默认 `0.7`）
+  - `LLM_MAX_TOKENS`（默认 `150`）
+  - `LLM_TIMEOUT`（请求超时毫秒数，默认 `30000`，范围 `1..120000`）
+  - `LLM_RETRIES`（最大尝试次数，默认 `2`，范围 `1..4`）
+  - `LLM_EXTERNAL_CONTEXT_MAX_CHARS`（外部知识/搜索/记忆总字符预算，默认 `2400`）
+  - `LLM_FALLBACK_TO_MOCK`（生产与 strict 候选必须设为 `false`）
 
-其余 LLM 变量虽保留在 `.env.example` 中，但是否生效仍应以对应模块实现为准。
+已从 `.env.example` 清理废弃的 Python 时期键名（`LLM_TIMEOUT_SECONDS`、`LLM_RETRY_ATTEMPTS`、`LLM_RETRY_WAIT_SECONDS`）。
 
-### 8.3 鉴权与签名
+### 8.3 鉴权、加密、安全与合规
 
 - `API_KEY`
+- `ADMIN_SESSION_SECRET`（可选独立会话签名密钥；未设时自动从 `API_KEY` 派生子密钥）
+- `ADMIN_SESSION_TTL_SECONDS`（默认 `43200` 秒 / 12 小时，上限 7 天）
+- `CREDENTIAL_ENCRYPTION_KEY`（启动必填，64 位十六进制 256-bit AES-GCM 密钥，可通过 `npx tsx backend-ts/scripts/generate-encryption-key.ts` 生成）
+- `CREDENTIAL_ENCRYPTION_KEY_PREVIOUS`（可选上一代 64 位十六进制密钥，用于无停机密钥轮转）
+- `COMPLIANCE_MODE`（默认 `off`；设为 `passive` 启用被动合规模式，禁止主动 `/nav` 探测与轮询）
+- `TRUST_PROXY`（Fastify 反代信任配置：`true`/`false`/跳数 `1..16`/逗号分隔 IP/CIDR）
 - `GATEWAY_TOKEN`
 - `GATEWAY_HMAC_SECRET`
 - `COMMENT_INGRESS_TOKEN`
+- `PUBLIC_COMPANION_ACTIONS_ENABLED`（生产保持 `false`，确保 `/companion/actions` 需登录会话）
 
 ### 8.4 Publisher 相关
 
@@ -1162,16 +1209,17 @@ curl -X POST http://127.0.0.1:18000/events/comment/poller \
 
 其中 `BILIBILI_ENABLED`、`BILIBILI_POLL_ENABLED`、`BILIBILI_PUBLISH_ENABLED` 属于全局行为开关；`BILIBILI_CREDENTIAL_ID`、`BILIBILI_RATE_LIMIT_PER_MINUTE`、`BILIBILI_BUVID4`、`CREDENTIAL_ENCRYPTION_KEY` 等字段则由 B 站凭证、轮询或发布子模块分别消费。旧变量 `BILIBILI_COOKIE_ENCRYPTION_KEY` 仍兼容，但不再作为首选命名。
 
-### 8.6 多平台发布开关
+### 8.6 多平台发布、Worker 与运行时治理
 
-- 当前 `backend-ts/src/main.ts:451` 还直接读取一组多平台发布变量：
-  - `PLATFORM_BILIBILI_ENABLED`
-  - `PLATFORM_DOUYIN_ENABLED`
-  - `PLATFORM_KUAISHOU_ENABLED`
-  - `PLATFORM_BILIBILI_PUBLISH_SOURCE`
-  - `PLATFORM_DOUYIN_PUBLISH_SOURCE`
-  - `PLATFORM_KUAISHOU_PUBLISH_SOURCE`
-- 这些变量当前未出现在 `.env.example` 中，但已经进入主服务运行时设置。
+- 多平台发布开关与来源（均已同步至 `.env.example`）：
+  - `PLATFORM_BILIBILI_ENABLED` / `PLATFORM_QQ_ENABLED` / `PLATFORM_DOUYIN_ENABLED` / `PLATFORM_KUAISHOU_ENABLED`
+  - `PLATFORM_*_WEBHOOK_URL` / `PLATFORM_*_WEBHOOK_TOKEN` / `PLATFORM_*_PUBLISH_SOURCE`
+- Worker 重试、积压回放、关机排空与数据留存：
+  - `WORKER_MAX_RETRIES` / `WORKER_RETRY_BACKOFF` / `WORKER_RETRY_JITTER`
+  - `BACKLOG_REPLAY_BATCH_SIZE` / `BACKLOG_REPLAY_MAX_ATTEMPTS` / `BACKLOG_REPLAY_INTERVAL_SECONDS`
+  - `SHUTDOWN_DRAIN_TIMEOUT_MS`（默认 `10000` ms）
+  - `OBSERVABILITY_DROP_WINDOW_SECONDS`（默认 `3600` 秒）与 `OBSERVABILITY_DROP_COUNT_THRESHOLD`（默认 `100`）
+  - `DATA_RETENTION_ENABLED`（默认 `true`）、`DATA_RETENTION_DEFAULT_DAYS`（默认 `90`）、`DATA_RETENTION_INTERVAL_SECONDS`（默认 `3600`）
 
 如果接入 `/gateway/publish/:platform`，还应同时配置平台启停变量和对应的 `*_PUBLISH_SOURCE` 来源标识。
 
@@ -1234,7 +1282,7 @@ cd backend-ts
 npm run dev
 ```
 
-默认监听 `http://127.0.0.1:8000`
+推荐在 `.env` 中设置 `PORT=3000` 与 64 位十六进制 `CREDENTIAL_ENCRYPTION_KEY`，启动后监听 `http://127.0.0.1:3000`（若未设置 `PORT`，`index.ts` 回退监听 `http://127.0.0.1:8000`）；管理后台入口为 `/admin`，Companion V2 入口为 `/companion`，Worker 健康检查监听 `http://127.0.0.1:3100/healthz`。
 
 ### 9.5 启动 Worker
 
@@ -1343,21 +1391,23 @@ docker compose up --build
 
 ### 默认端口
 
-- API：`${API_PORT:-18000}` → 容器 `3000`
-- Redis：`6379`
+- 本地 `docker-compose.yml`：API `3000:3000`、Worker 健康检查 `:3100/healthz`（容器内）、Redis `127.0.0.1:6379:6379`
+- 生产 `docker-compose.deploy.yml`：API `127.0.0.1:18000:3000`、Worker 健康检查 `:3100/healthz`（容器内）
+- Sidecar profile（`docker compose --profile sidecar`）：`douyin-sidecar` `127.0.0.1:8081:8080`、`qq-sidecar` `127.0.0.1:8082:8080`
 
 ### 镜像构建方式
 
 当前 `backend-ts/Dockerfile:1` 采用多阶段构建：
 
-1. 先构建 `frontend/` 静态资源
-2. 再构建 `backend-ts/` 的 TypeScript 产物
+1. 先构建 `frontend/` 与 `pet-companion-web/` 静态资源
+2. 再构建 `backend-ts/` 的 TypeScript 产物，并分离生产依赖剔除 `devDependencies`
 3. 最终镜像内包含：
    - `dist/`：后端运行代码
    - `public/admin`：前端管理后台静态文件
-   - `config/`：运行配置目录
+   - `public/companion`：Companion V2 静态文件
+   - `config/prompt_doro.yaml`：根目录单一真源运行配置
 
-默认容器镜像同时承载 API 与后台前端资源，不需要再单独部署前端容器。
+默认容器镜像同时承载 API、后台前端与 Companion 静态资源，不需要再单独部署前端容器。
 
 ### 启动顺序
 
@@ -1365,13 +1415,18 @@ docker compose up --build
 
 - `migrate` 使用共享 SQLite volume 执行 `npm run prisma:migrate:prod`
 - `api` 与 `worker` 依赖 `migrate` 成功完成
-- `api` 还会暴露宿主机端口，`worker` 只在内部消费队列与执行轮询
+- `api` 还会暴露宿主机端口，`worker` 只在内部消费队列、执行轮询并通过 `:3100/healthz` 提供健康探针
 
 ### 健康检查
 
 ```bash
-curl http://127.0.0.1:18000/health
-curl http://127.0.0.1:18000/readiness
+# 本地 docker-compose.yml（API :3000）
+curl -fsS http://127.0.0.1:3000/health
+curl -fsS -H "x-api-key: your-admin-api-key" http://127.0.0.1:3000/readiness
+
+# 生产 docker-compose.deploy.yml（API :18000）
+curl -fsS http://127.0.0.1:18000/health
+curl -fsS -H "x-api-key: your-admin-api-key" http://127.0.0.1:18000/readiness
 ```
 
 ### Staging 验证入口
@@ -1863,9 +1918,9 @@ B 站视频记录里和轮询最相关的状态字段包括：
 
 当前仓库默认路径已统一为 SQLite / libSQL 风格 `file:` 数据库 URL。实际部署前，仍应确认 `DATABASE_URL`、Prisma 迁移方式与所选容器编排保持一致。
 
-### 13.3 前端不是框架式 SPA
+### 13.3 管理后台与契约同步规范
 
-扩展页面时，沿用现有 `pages/ + render(container)` 模式即可。
+管理后台已迁移为 **React 19 + TypeScript + shadcn/ui + Tailwind CSS v4 + TanStack Query** SPA（页面位于 `frontend/src/pages/`）。新增或修改后端管理接口契约后，请同步运行 `npm run gen:contracts` 更新 `frontend/src/lib/contracts.generated.ts`。
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "name": "bili-pet-backend-ts",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.7.0",
   "type": "module",
   "description": "Bilibili Electronic Pet Backend - TypeScript Migration",
   "main": "dist/index.js",
@@ -75,6 +75,8 @@
     "cross-spawn": "^7.1.2",
     "defu": "^6.1.6",
     "effect": "^3.22.6",
+    "hono": "^4.13.28",
+    "mysql2": "^3.27.0",
     "ws": "^8.22.3"
   },
   "engines": {

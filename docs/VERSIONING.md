@@ -11,9 +11,9 @@ version**, bumped in lockstep on every release:
 
 | Package | `package.json` | Version |
 |---------|----------------|---------|
-| repo root | `package.json` | `1.6.0` |
-| `backend-ts` | `backend-ts/package.json` | `1.6.0` |
-| `frontend` | `frontend/package.json` | `1.6.0` |
+| repo root | `package.json` | `1.7.0` |
+| `backend-ts` | `backend-ts/package.json` | `1.7.0` |
+| `frontend` | `frontend/package.json` | `1.7.0` |
 
 These follow [Semantic Versioning](https://semver.org/): **MAJOR** breaking
 change, **MINOR** backward-compatible feature, **PATCH** backward-compatible
