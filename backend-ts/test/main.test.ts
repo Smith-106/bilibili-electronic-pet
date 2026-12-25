@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from '../src/main.js';
 import { DomainHttpError } from '../src/lib/domain-errors.js';
 import { resetPlatformControlState } from '../src/platforms/control-state.js';
+import { resolveStaticPublicRoot } from '../src/routes/admin-static.js';
 import {
   parseTrustProxyConfig,
   resetFastifyRateLimiters,
@@ -155,24 +156,57 @@ describe('health/readiness parity', () => {
   });
 
   it('serves the admin HTML and referenced hashed assets', async () => {
+    const builtAdminIndex = join(resolveStaticPublicRoot(), 'admin', 'index.html');
+    let previousCwd: string | null = null;
+    let tempDir: string | null = null;
+
+    if (!existsSync(builtAdminIndex)) {
+      previousCwd = process.cwd();
+      tempDir = mkdtempSync(join(tmpdir(), 'admin-static-main-test-'));
+      mkdirSync(join(tempDir, 'public', 'admin', 'assets'), { recursive: true });
+      writeFileSync(
+        join(tempDir, 'public', 'admin', 'index.html'),
+        '<!doctype html><html><head><link rel="stylesheet" href="/admin/assets/index-test.css"></head><body><script type="module" src="/admin/assets/index-test.js"></script></body></html>',
+        'utf8',
+      );
+      writeFileSync(
+        join(tempDir, 'public', 'admin', 'assets', 'index-test.css'),
+        'body { color: #111; }',
+        'utf8',
+      );
+      writeFileSync(
+        join(tempDir, 'public', 'admin', 'assets', 'index-test.js'),
+        'console.log("admin");',
+        'utf8',
+      );
+      process.chdir(tempDir);
+    }
+
     const app = createServer(buildDeps());
+    try {
+      const adminResponse = await app.inject({ method: 'GET', url: '/admin' });
+      expect(adminResponse.statusCode).toBe(200);
 
-    const adminResponse = await app.inject({ method: 'GET', url: '/admin' });
-    expect(adminResponse.statusCode).toBe(200);
+      const cssMatch = adminResponse.body.match(/href="([^"]+\.css)"/);
+      const jsMatch = adminResponse.body.match(/src="([^"]+\.js)"/);
 
-    const cssMatch = adminResponse.body.match(/href="([^"]+\.css)"/);
-    const jsMatch = adminResponse.body.match(/src="([^"]+\.js)"/);
+      expect(cssMatch?.[1]).toBeTruthy();
+      expect(jsMatch?.[1]).toBeTruthy();
 
-    expect(cssMatch?.[1]).toBeTruthy();
-    expect(jsMatch?.[1]).toBeTruthy();
+      const cssResponse = await app.inject({ method: 'GET', url: String(cssMatch?.[1]) });
+      const jsResponse = await app.inject({ method: 'GET', url: String(jsMatch?.[1]) });
 
-    const cssResponse = await app.inject({ method: 'GET', url: String(cssMatch?.[1]) });
-    const jsResponse = await app.inject({ method: 'GET', url: String(jsMatch?.[1]) });
-
-    expect(cssResponse.statusCode).toBe(200);
-    expect(jsResponse.statusCode).toBe(200);
-
-    await app.close();
+      expect(cssResponse.statusCode).toBe(200);
+      expect(jsResponse.statusCode).toBe(200);
+    } finally {
+      await app.close();
+      if (previousCwd) {
+        process.chdir(previousCwd);
+      }
+      if (tempDir) {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
   });
 
   it('serves the companion HTML and referenced hashed assets', async () => {
