@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { RuntimeSettings } from '../src/server/contracts.js';
 import {
@@ -112,6 +112,38 @@ describe('platform adapter registry', () => {
     expect(resolvePlatformPollingRuntime('douyin')).toEqual({
       enabled: false,
       intervalSeconds: 300,
+    });
+  });
+
+  describe('W0-03 COMPLIANCE_MODE=passive polling unification', () => {
+    const originalCompliance = process.env.COMPLIANCE_MODE;
+    const originalPollEnabled = process.env.BILIBILI_POLL_ENABLED;
+
+    afterEach(() => {
+      if (originalCompliance === undefined) delete process.env.COMPLIANCE_MODE;
+      else process.env.COMPLIANCE_MODE = originalCompliance;
+      if (originalPollEnabled === undefined) delete process.env.BILIBILI_POLL_ENABLED;
+      else process.env.BILIBILI_POLL_ENABLED = originalPollEnabled;
+    });
+
+    it('disables bilibili polling when COMPLIANCE_MODE=passive is set via process.env or explicit env', () => {
+      expect(
+        resolvePlatformPollingRuntime('bilibili', {
+          BILIBILI_POLL_ENABLED: 'true',
+          BILIBILI_POLL_INTERVAL_SECONDS: '180',
+          COMPLIANCE_MODE: 'passive',
+        }),
+      ).toEqual({
+        enabled: false,
+        intervalSeconds: 180,
+      });
+
+      process.env.COMPLIANCE_MODE = 'passive';
+      process.env.BILIBILI_POLL_ENABLED = 'true';
+      expect(resolvePlatformPollingRuntime('bilibili')).toEqual({
+        enabled: false,
+        intervalSeconds: 300,
+      });
     });
   });
 });

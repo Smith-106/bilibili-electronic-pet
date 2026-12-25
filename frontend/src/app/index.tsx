@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react'
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 // M-08: 使用项目 Toaster wrapper（主题跟随 useTheme，sepia→light），而非 sonner 原生实例
 import { Toaster } from '@/components/ui/sonner'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -31,13 +31,45 @@ function PageFallback() {
   )
 }
 
+function RoutedAdminApp() {
+  const location = useLocation()
+  const routeResetKey = `${location.pathname}${location.search}`
+
+  return (
+    <ErrorBoundary resetKey={routeResetKey}>
+      <Suspense fallback={<PageFallback />}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/jobs" element={<JobsPage />} />
+            <Route path="/daily-metrics" element={<DailyMetricsPage />} />
+            <Route path="/knowledge" element={<KnowledgePage />} />
+            <Route path="/memory" element={<MemoryPage />} />
+            <Route path="/role-cards" element={<RoleCardsPage />} />
+            <Route path="/profiles" element={<ProfilesPage />} />
+            <Route path="/pet-core" element={<PetCorePage />} />
+            <Route path="/connections" element={<ConnectionsPage />} />
+            <Route path="/gateway" element={<GatewayPage />} />
+            <Route path="/audit" element={<AuditPage />} />
+            <Route path="/bilibili" element={<BilibiliPage />} />
+            <Route path="/query" element={<QueryPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </Suspense>
+    </ErrorBoundary>
+  )
+}
+
 export function App() {
   const { isAuthenticated } = useAuth()
 
   if (!isAuthenticated) {
     return (
       <>
-        <LoginPage />
+        <ErrorBoundary resetKey="login">
+          <LoginPage />
+        </ErrorBoundary>
         <Toaster position="top-right" richColors />
       </>
     )
@@ -50,28 +82,7 @@ export function App() {
 
   return (
     <BrowserRouter basename={routerBasename}>
-      <ErrorBoundary>
-        <Suspense fallback={<PageFallback />}>
-          <Routes>
-            <Route element={<AppShell />}>
-              <Route path="/" element={<DashboardPage />} />
-              <Route path="/jobs" element={<JobsPage />} />
-              <Route path="/daily-metrics" element={<DailyMetricsPage />} />
-              <Route path="/knowledge" element={<KnowledgePage />} />
-              <Route path="/memory" element={<MemoryPage />} />
-              <Route path="/role-cards" element={<RoleCardsPage />} />
-              <Route path="/profiles" element={<ProfilesPage />} />
-              <Route path="/pet-core" element={<PetCorePage />} />
-              <Route path="/connections" element={<ConnectionsPage />} />
-              <Route path="/gateway" element={<GatewayPage />} />
-              <Route path="/audit" element={<AuditPage />} />
-              <Route path="/bilibili" element={<BilibiliPage />} />
-              <Route path="/query" element={<QueryPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Route>
-          </Routes>
-        </Suspense>
-      </ErrorBoundary>
+      <RoutedAdminApp />
       <Toaster position="top-right" richColors />
     </BrowserRouter>
   )

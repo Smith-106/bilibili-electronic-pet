@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
+import { DomainHttpError } from '../src/lib/domain-errors.js';
 import { DuplicateKeyError } from '../src/lib/duplicate-key-error.js';
 import {
   registerAdminManagementRoutes,
@@ -910,6 +911,178 @@ describe('admin management route coverage extra', () => {
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ detail: 'duplicate' });
     expect(createRoleCard).toHaveBeenCalledTimes(1);
+
+    await app.close();
+  });
+
+  it('enforces access_level whitelist, supports grant revoke endpoints, and blocks cross-subject identity hijack', async () => {
+    const revokeMemoryGrant = vi.fn(async ({ grantId, spaceId }: { grantId: number; spaceId?: number }) => {
+      if (grantId === 999) return null;
+      return {
+        ok: true,
+        revoked: true,
+        item: { id: grantId, space_id: spaceId ?? 1, subject_type: 'operator', subject_id: 'alice', access_level: 'read' },
+      };
+    });
+    const findMemoryIdentityLink = vi.fn(async ({ externalId }: { platform?: string; externalId: string }) => {
+      if (externalId === 'uid-owned-by-bob') {
+        return {
+          subject_type: 'operator',
+          subject_id: 'bob',
+          platform: 'bilibili',
+          external_id: 'uid-owned-by-bob',
+        };
+      }
+      return null;
+    });
+    const linkMemoryIdentity = vi.fn((input) => ({
+      ok: true,
+      item: buildIdentityLink({
+        subject_type: input.subject_type,
+        subject_id: input.subject_id,
+        platform: input.platform ?? 'bilibili',
+        external_id: input.external_id,
+        display_name: input.display_name,
+      }),
+    }));
+    const grantMemorySpaceAccess = vi.fn((input) => ({ ok: true, item: buildMemoryGrant(input) }));
+    const deps = {
+      ...buildDeps({ grantMemorySpaceAccess, linkMemoryIdentity }),
+      revokeMemoryGrant,
+      findMemoryIdentityLink,
+    };
+    const app = Fastify();
+    registerAdminManagementRoutes(app, deps);
+    const headers = { 'x-api-key': 'admin-key' };
+
+    // 1. access_level 白名单校验
+    const badLevel = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/grants',
+      headers,
+      payload: { space_id: 1, subject_type: 'operator', subject_id: 'alice', access_level: 'superadmin' },
+    });
+    const nonStringLevel = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/grants',
+      headers,
+      payload: { space_id: 1, subject_type: 'operator', subject_id: 'alice', access_level: 42 },
+    });
+    const validAdminLevel = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/grants',
+      headers,
+      payload: { space_id: 1, subject_type: 'operator', subject_id: 'alice', access_level: ' ADMIN ' },
+    });
+
+    expect(badLevel.statusCode).toBe(400);
+    expect(badLevel.json()).toEqual({ detail: 'access_level_invalid' });
+    expect(nonStringLevel.statusCode).toBe(400);
+    expect(nonStringLevel.json()).toEqual({ detail: 'access_level_invalid' });
+    expect(validAdminLevel.statusCode).toBe(200);
+    expect(grantMemorySpaceAccess).toHaveBeenCalledWith({
+      space_id: 1,
+      subject_type: 'operator',
+      subject_id: 'alice',
+      access_level: 'admin',
+    });
+
+    // 2. grant revoke 双路径端点
+    const badGrantId = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/memory/grants/abc',
+      headers,
+    });
+    const missingGrant = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/memory/grants/999',
+      headers,
+    });
+    const revokedDirect = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/memory/grants/12?space_id=3',
+      headers,
+    });
+    const revokedNested = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/memory/spaces/4/grants/15',
+      headers,
+    });
+
+    expect(badGrantId.statusCode).toBe(400);
+    expect(badGrantId.json()).toEqual({ detail: 'grant_id_invalid' });
+    expect(missingGrant.statusCode).toBe(404);
+    expect(missingGrant.json()).toEqual({ detail: 'memory_grant_not_found' });
+    expect(revokedDirect.statusCode).toBe(200);
+    expect(revokeMemoryGrant).toHaveBeenCalledWith({ grantId: 12, spaceId: 3 });
+    expect(revokedNested.statusCode).toBe(200);
+    expect(revokeMemoryGrant).toHaveBeenCalledWith({ grantId: 15, spaceId: 4 });
+
+    // 3. identity-links 跨主体劫持防护与显式 allow_reassign
+    const hijackBlocked = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/identity-links',
+      headers,
+      payload: {
+        subject_type: 'operator',
+        subject_id: 'mallory',
+        platform: 'bilibili',
+        external_id: 'uid-owned-by-bob',
+      },
+    });
+    const sameSubjectAllowed = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/identity-links',
+      headers,
+      payload: {
+        subject_type: 'operator',
+        subject_id: 'bob',
+        platform: 'bilibili',
+        external_id: 'uid-owned-by-bob',
+      },
+    });
+    const explicitReassign = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/identity-links',
+      headers,
+      payload: {
+        subject_type: 'operator',
+        subject_id: 'carol',
+        platform: 'bilibili',
+        external_id: 'uid-owned-by-bob',
+        allow_reassign: true,
+      },
+    });
+
+    expect(hijackBlocked.statusCode).toBe(409);
+    expect(hijackBlocked.json()).toEqual({ detail: 'identity_link_conflict' });
+    expect(sameSubjectAllowed.statusCode).toBe(200);
+    expect(explicitReassign.statusCode).toBe(200);
+    expect(linkMemoryIdentity).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        subject_id: 'carol',
+        external_id: 'uid-owned-by-bob',
+        allow_reassign: true,
+      }),
+    );
+
+    // 4. 透传 repository 抛出的 DomainHttpError(409)
+    linkMemoryIdentity.mockImplementationOnce(() => {
+      throw new DomainHttpError(409, 'identity_link_conflict');
+    });
+    const repoConflict = await app.inject({
+      method: 'POST',
+      url: '/api/admin/memory/identity-links',
+      headers,
+      payload: {
+        subject_type: 'operator',
+        subject_id: 'dave',
+        platform: 'bilibili',
+        external_id: 'uid-new',
+      },
+    });
+    expect(repoConflict.statusCode).toBe(409);
+    expect(repoConflict.json()).toEqual({ detail: 'identity_link_conflict' });
 
     await app.close();
   });

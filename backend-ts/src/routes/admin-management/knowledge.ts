@@ -3,11 +3,13 @@
  */
 
 import type { FastifyInstance } from 'fastify';
+import { asBodyRecord } from '../../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../../server/admin-auth.js';
 import type { AdminManagementRouteDependencies } from './deps.js';
 
 export function registerKnowledgeRoutes(app: FastifyInstance, deps: AdminManagementRouteDependencies): void {
   app.get('/api/admin/knowledge', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.listKnowledgeEntries({
@@ -18,9 +20,9 @@ export function registerKnowledgeRoutes(app: FastifyInstance, deps: AdminManagem
   });
 
   app.post('/api/admin/knowledge', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const category = String(body.category ?? '')
       .trim()
       .slice(0, 64);
@@ -46,7 +48,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, deps: AdminManagem
   });
 
   app.post('/api/admin/knowledge/:entry_id/disable', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const entryId = Number.parseInt(String(params.entry_id), 10);

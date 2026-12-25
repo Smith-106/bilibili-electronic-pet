@@ -11,12 +11,15 @@
  * both paths without any reverse `services/ -> server/` imports.
  */
 
+import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 
 import type { InteractionEvent } from '../domain/interaction/types.js';
+import { parseOptionalEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { createCommentEventQueue } from '../workers/tasks/comment-event.task.js';
 import { tryEnqueueTask } from '../workers/task-queue.js';
+import { buildDefaultWorkerRetryConfig, secondsToMs } from '../workers/worker-config.js';
 import { normalizeInteractionEventToCommentEvent } from './collector.js';
 import { isCompliancePassive } from './compliance-mode.js';
 import { TRIGGER_KEYWORDS } from './decider-rules.js';
@@ -73,10 +76,118 @@ export function isPassiveResponseEligible(
   return { eligible: false, reason: 'no_trigger' };
 }
 
+const COMPANION_SYSTEM_SPACE_KEY = 'companion:system';
+const MEMORY_SPACE_CACHE_TTL_MS = 30_000;
+const memorySpaceResolutionCache = new Map<string, { spaceId: number | undefined; expiresAt: number }>();
+
+export function clearMemorySpaceCacheForTest(): void {
+  memorySpaceResolutionCache.clear();
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+/**
+ * 解析评论事件对应的生产 memory_space_id（C-009 per-pet 隔离优先级）：
+ *   1. persona:<personaId>（当前激活人格专属记忆空间）
+ *   2. platform:<platform>（平台级记忆空间）
+ *   3. companion:system（系统伴侣默认记忆空间）
+ *   4. DEFAULT_MEMORY_SPACE_ID 环境变量回退
+ * 任一查询异常均 fail-open 返回 undefined，绝不阻断评论入队。
+ */
+export async function resolveCommentMemorySpaceId(
+  prisma: PrismaClient,
+  input: { personaId?: string | null; platform?: string | null },
+): Promise<number | undefined> {
+  const normalizedPersona = (input.personaId ?? '').trim().toLowerCase();
+  const normalizedPlatform = (input.platform ?? '').trim().toLowerCase();
+  const envFallback = parseOptionalEnvInt(process.env.DEFAULT_MEMORY_SPACE_ID, 1, 2_147_483_647);
+
+  const memorySpaceModel = (
+    prisma as unknown as {
+      memorySpace?: {
+        findMany?: (args: {
+          where: { space_key: { in: string[] } };
+          select: { id: true; space_key: true };
+        }) => Promise<Array<{ id: number; space_key: string }>>;
+        findUnique?: (args: {
+          where: { space_key: string };
+          select: { id: true };
+        }) => Promise<{ id: number } | null>;
+      };
+    }
+  )?.memorySpace;
+
+  if (!memorySpaceModel || (typeof memorySpaceModel.findMany !== 'function' && typeof memorySpaceModel.findUnique !== 'function')) {
+    return envFallback;
+  }
+
+  const candidateKeys: string[] = [];
+  if (normalizedPersona) {
+    candidateKeys.push(`persona:${normalizedPersona}`);
+  }
+  if (normalizedPlatform && normalizedPlatform !== 'unknown') {
+    candidateKeys.push(`platform:${normalizedPlatform}`);
+  }
+  candidateKeys.push(COMPANION_SYSTEM_SPACE_KEY);
+
+  const cacheKey = `${normalizedPersona}::${normalizedPlatform}::${envFallback ?? ''}`;
+  const now = Date.now();
+  const cached = memorySpaceResolutionCache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return cached.spaceId;
+  }
+
+  try {
+    let resolved: number | undefined;
+    if (typeof memorySpaceModel.findMany === 'function') {
+      const rows = await memorySpaceModel.findMany({
+        where: { space_key: { in: candidateKeys } },
+        select: { id: true, space_key: true },
+      });
+      const byKey = new Map(rows.map((row) => [row.space_key.toLowerCase(), row.id]));
+      for (const key of candidateKeys) {
+        const hit = byKey.get(key.toLowerCase());
+        if (isPositiveInt(hit)) {
+          resolved = hit;
+          break;
+        }
+      }
+    } else if (typeof memorySpaceModel.findUnique === 'function') {
+      for (const key of candidateKeys) {
+        const row = await memorySpaceModel.findUnique({
+          where: { space_key: key },
+          select: { id: true },
+        });
+        if (isPositiveInt(row?.id)) {
+          resolved = row.id;
+          break;
+        }
+      }
+    }
+
+    const finalId = resolved ?? envFallback;
+    memorySpaceResolutionCache.set(cacheKey, {
+      spaceId: finalId,
+      expiresAt: now + MEMORY_SPACE_CACHE_TTL_MS,
+    });
+    return finalId;
+  } catch (error) {
+    log.debug('comment_memory_space_resolution_failed', {
+      persona_id: normalizedPersona || null,
+      platform: normalizedPlatform || null,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return envFallback;
+  }
+}
+
 export function buildCommentEventQueuePayload(input: {
   event: InteractionEvent;
   source: string;
   traceId: string;
+  memorySpaceId?: number;
 }): Record<string, unknown> {
   const legacy = normalizeInteractionEventToCommentEvent(input.event);
 
@@ -89,6 +200,7 @@ export function buildCommentEventQueuePayload(input: {
     platform: input.event.platform,
     source: input.source,
     trace_id: input.traceId,
+    ...(isPositiveInt(input.memorySpaceId) ? { memory_space_id: input.memorySpaceId } : {}),
     interaction: {
       ...input.event,
       ingressSource: input.source,
@@ -235,16 +347,36 @@ export function setCommentEventEnqueuerForTest(
   commentEventEnqueuerOverride = fn;
 }
 
+export function buildCommentEventJobId(payload: Record<string, unknown>): string {
+  const platform = String(payload.platform ?? 'bilibili');
+  const commentId = String(payload.comment_id ?? '');
+  const baseJobId = `comment-event:${platform}:${commentId}`;
+  // 重试任务必须构造独立 jobId，避免被 BullMQ 24h/7d completed/failed 保留窗口静默去重吞掉
+  if (String(payload.source ?? '').trim().toLowerCase() === 'retry') {
+    const rawTraceId = typeof payload.trace_id === 'string' ? payload.trace_id.trim() : '';
+    const retrySuffix = rawTraceId || randomUUID();
+    return `${baseJobId}:retry:${retrySuffix}`;
+  }
+  return baseJobId;
+}
+
+const DEFAULT_WORKER_RETRY_JITTER = 0.5;
+
 export async function enqueueCommentEventJob(payload: Record<string, unknown>): Promise<CommentQueueJobResult> {
   if (commentEventEnqueuerOverride) {
     return commentEventEnqueuerOverride(payload);
   }
   try {
     const queue = getSharedCommentEventQueue();
-    const jobId = `comment-event:${String(payload.platform ?? 'bilibili')}:${String(payload.comment_id ?? '')}`;
+    const jobId = buildCommentEventJobId(payload);
+    const retryConfig = buildDefaultWorkerRetryConfig();
     const result = await tryEnqueueTask(queue, payload as never, jobId, {
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 5000 },
+      attempts: Math.max(1, retryConfig.maxRetries),
+      backoff: {
+        type: 'exponential',
+        delay: secondsToMs(retryConfig.retryBackoff),
+        ...(retryConfig.retryJitter ? { jitter: DEFAULT_WORKER_RETRY_JITTER } : {}),
+      },
     });
     if (!result.queued) {
       emitCommentEnqueueFailed(payload, result.error ?? 'queue_unavailable');
@@ -284,7 +416,8 @@ export async function dispatchPersistedCommentToQueue(
       event_type: 'passive_response_gate',
       trace_id: input.traceId,
       comment_id: input.commentId,
-      status: eligible ? 'passed' : 'rejected',
+      // 正常非触发评论记为 gated_out，避免误计入 readiness 的 rejected 违例阈值导致自 DoS
+      status: eligible ? 'passed' : 'gated_out',
       metadata: { reason, source: input.source },
     }).catch((error: unknown) => {
       log.warn('passive_response_gate_counter_failed', {
@@ -298,7 +431,19 @@ export async function dispatchPersistedCommentToQueue(
     }
   }
 
-  const queueResult = await enqueueCommentEventJob(input.queuePayload);
+  // W2-01: 传播生产 memory_space_id，确保 comment-event worker 与 backlog 回放携带记忆空间上下文。
+  const effectiveQueuePayload: Record<string, unknown> = { ...input.queuePayload };
+  if (!isPositiveInt(effectiveQueuePayload.memory_space_id)) {
+    const resolvedMemorySpaceId = await resolveCommentMemorySpaceId(prisma, {
+      personaId: input.personaId,
+      platform: input.platform,
+    });
+    if (isPositiveInt(resolvedMemorySpaceId)) {
+      effectiveQueuePayload.memory_space_id = resolvedMemorySpaceId;
+    }
+  }
+
+  const queueResult = await enqueueCommentEventJob(effectiveQueuePayload);
   if (!queueResult.queued) {
     let recovery: CommentQueueRecovery | undefined;
     if (prisma.commentQueueBacklog && typeof prisma.commentQueueBacklog.upsert === 'function') {
@@ -307,7 +452,7 @@ export async function dispatchPersistedCommentToQueue(
         commentId: input.commentId,
         platform: input.platform,
         source: input.source,
-        payload: input.queuePayload,
+        payload: effectiveQueuePayload,
         error: queueResult.error,
       });
     }
@@ -328,7 +473,7 @@ export async function dispatchPersistedCommentToQueue(
 
   const recovery = await resolveCommentQueueBacklog(prisma, {
     canonicalCommentId: input.canonicalCommentId,
-    payload: input.queuePayload,
+    payload: effectiveQueuePayload,
     source: input.source,
   });
 

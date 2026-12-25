@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { authorizeAdminRequestWithCookieFallback } from '../server/admin-auth.js';
 import type { ReplyJob, RuntimeSettings } from '../server/contracts.js';
 import { buildCommentRouteContext } from '../server/comment-job-queries.js';
 import { getDefaultCommentRouteServiceDeps, type CommentRouteServiceDeps } from '../server/route-defaults.js';
@@ -20,7 +21,7 @@ export function registerCommentRoutes(app: FastifyInstance, deps: CommentRoutesD
   const resolveListComments = () => deps.listComments ?? getDefaultCommentRouteServiceDeps().listComments;
 
   app.get('/comments', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const limit = deps.parseAdminLimit(query.limit, 50, 1, 500);
@@ -42,7 +43,7 @@ export function registerCommentRoutes(app: FastifyInstance, deps: CommentRoutesD
   });
 
   const handleGetCommentRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const commentId = String(params.comment_id).trim();

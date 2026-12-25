@@ -74,9 +74,10 @@ function isQuietHoursAt(quietHoursStart: number, quietHoursEnd: number, utc8Hour
 }
 
 /**
- * Run the deterministic replay: iterate slotIndex 0..N, inject
- * `date = new Date(slotMs * slotIndex + seed)` into getCurrentReplyState, sample
- * shouldReplyPoisson(lambda) for the resolved state, and record the row.
+ * Run the deterministic replay: iterate slotIndex 0..N, inject a full-slot shift
+ * `date = new Date(slotMs * (i + opts.seed))` into getCurrentReplyState so each
+ * seed evaluates a distinct slot window instead of being truncated back to the
+ * same slotIndex by `Math.floor(t / slotMs)`.
  */
 export function replayTimingEngine(opts: { seed: number; durationMinutes: number; stepMinutes: number }): ReplayResult {
   const rules = loadReplyRules();
@@ -91,7 +92,7 @@ export function replayTimingEngine(opts: { seed: number; durationMinutes: number
   let nonQuietTotal = 0;
 
   for (let i = 0; i < totalSlots; i++) {
-    const date = new Date(slotMs * i + opts.seed);
+    const date = new Date(slotMs * (i + opts.seed));
     const state = getCurrentReplyState(rules, date);
     const lambda = rules.poissonStates[state].lambda;
     const didReply = shouldReplyPoisson(lambda);
@@ -254,12 +255,11 @@ interface SamplingStats {
 }
 
 /**
- * N-sampling cross-validation: run replayTimingEngine with N different seeds
- * and aggregate the three-state ratio mean/stddev. Under the deterministic
- * jitterSeed replay, the ratios are invariant across seeds (the 24h window
- * always covers 8h quiet-hours and slot parity is stable), so stddev should
- * be ~0 — the assertion stddev < 0.05 catches any regression that breaks
- * determinism.
+ * N-sampling cross-validation: run replayTimingEngine across N distinct
+ * full-slot-shifted windows (`seed = 0..n-1`) and aggregate the three-state
+ * ratio mean/stddev. Each trial starts at a different slot index so the
+ * variance check exercises genuine stochastic spread (0 < stddev < 0.05 for
+ * active/drowsy while quiet stays circadian-invariant).
  */
 export function runReplayNSampling(opts: { durationMinutes: number; stepMinutes: number }, n = 100): SamplingStats {
   const samples: { active: number; drowsy: number; quiet: number }[] = [];

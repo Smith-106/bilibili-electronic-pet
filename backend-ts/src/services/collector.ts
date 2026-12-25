@@ -8,6 +8,42 @@
  */
 
 import type { InteractionEvent } from '../domain/interaction/types.js';
+import { DomainHttpError } from '../lib/domain-errors.js';
+
+export const COLLECTOR_MAX_LENGTHS = {
+  comment_id: 128,
+  video_id: 128,
+  user_id: 128,
+  parent_id: 128,
+  trace_id: 128,
+  platform: 64,
+  content: 4000,
+} as const;
+
+const RAW_WHITESPACE_PADDING_ALLOWANCE = 1024;
+
+function enforceFieldMaxLength(
+  field: keyof typeof COLLECTOR_MAX_LENGTHS,
+  rawValue: unknown,
+  normalizedValue: string | undefined,
+  source: CollectorSource,
+): void {
+  const maxLength = COLLECTOR_MAX_LENGTHS[field];
+  if (typeof rawValue === 'string' && rawValue.length > maxLength + RAW_WHITESPACE_PADDING_ALLOWANCE) {
+    throw new DomainHttpError(
+      400,
+      `invalid_${source}_payload: ${field}_too_long(max=${maxLength})`,
+      'COLLECTOR_FIELD_TOO_LONG',
+    );
+  }
+  if (normalizedValue !== undefined && normalizedValue.length > maxLength) {
+    throw new DomainHttpError(
+      400,
+      `invalid_${source}_payload: ${field}_too_long(max=${maxLength})`,
+      'COLLECTOR_FIELD_TOO_LONG',
+    );
+  }
+}
 
 // ── Helpers ────────────────────────────────────────────────
 
@@ -269,18 +305,34 @@ export function collectCommentEvent(
 
   // Validate required fields (only comment_id is strictly required at route level)
   if (isBlank(mapped.comment_id)) {
-    throw new Error('invalid_' + source + '_payload: missing_fields=comment_id');
+    throw new DomainHttpError(400, 'invalid_' + source + '_payload: missing_fields=comment_id', 'COLLECTOR_MISSING_FIELD');
   }
 
+  const commentId = toStringOrUndefined(mapped.comment_id) as string;
+  const videoId = toStringOrUndefined(mapped.video_id);
+  const userId = toStringOrUndefined(mapped.user_id);
+  const content = toStringOrUndefined(mapped.content);
+  const parentId = toStringOrUndefined(mapped.parent_id);
+  const traceId = toStringOrUndefined(mapped.trace_id);
+  const resolvedPlatform = platform !== undefined ? platform.trim() : source;
+
+  enforceFieldMaxLength('comment_id', mapped.comment_id, commentId, source);
+  enforceFieldMaxLength('video_id', mapped.video_id, videoId, source);
+  enforceFieldMaxLength('user_id', mapped.user_id, userId, source);
+  enforceFieldMaxLength('content', mapped.content, content, source);
+  enforceFieldMaxLength('parent_id', mapped.parent_id, parentId, source);
+  enforceFieldMaxLength('trace_id', mapped.trace_id, traceId, source);
+  enforceFieldMaxLength('platform', platform ?? source, resolvedPlatform, source);
+
   return {
-    comment_id: toStringOrUndefined(mapped.comment_id) as string,
-    video_id: toStringOrUndefined(mapped.video_id),
-    user_id: toStringOrUndefined(mapped.user_id),
-    content: toStringOrUndefined(mapped.content),
-    parent_id: toStringOrUndefined(mapped.parent_id),
-    platform: platform ?? source,
+    comment_id: commentId,
+    video_id: videoId,
+    user_id: userId,
+    content,
+    parent_id: parentId,
+    platform: resolvedPlatform,
     source,
-    trace_id: toStringOrUndefined(mapped.trace_id),
+    trace_id: traceId,
   };
 }
 

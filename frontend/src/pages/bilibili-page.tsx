@@ -1,4 +1,4 @@
-﻿import { useState, useRef } from 'react'
+﻿import { useState, useRef, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { createAdminApi, type BilibiliVideo, type BilibiliCredential } from '@/lib/admin-api'
 import { normalizeBooleanFilter, normalizeFilterValue } from '@/lib/utils'
@@ -44,9 +44,10 @@ function extractBvid(raw: string): string {
 }
 
 function parseCookieFields(raw: string): Partial<Record<'sessdata' | 'bili_jct' | 'buvid3' | 'buvid4', string>> | null {
-  if (!raw.includes('=')) return null
+  const normalized = raw.trim().replace(/^cookie\s*:\s*/i, '')
+  if (!normalized.includes('=')) return null
   const map: Partial<Record<'sessdata' | 'bili_jct' | 'buvid3' | 'buvid4', string>> = {}
-  for (const part of raw.split(';')) {
+  for (const part of normalized.split(';')) {
     const idx = part.indexOf('=')
     if (idx <= 0) continue
     const key = part.slice(0, idx).trim().toLowerCase()
@@ -58,6 +59,49 @@ function parseCookieFields(raw: string): Partial<Record<'sessdata' | 'bili_jct' 
     else if (key === 'buvid4') map.buvid4 = val
   }
   return Object.keys(map).length > 0 ? map : null
+}
+
+function toIsoUtcOrUndefined(localDateTime: string): string | undefined {
+  const trimmed = localDateTime.trim()
+  if (!trimmed) return undefined
+  const parsed = new Date(trimmed)
+  if (!Number.isFinite(parsed.getTime())) return undefined
+  return parsed.toISOString()
+}
+
+function formatMaskedBuvid3(buvid3: unknown): string {
+  if (typeof buvid3 !== 'string') return '未配置'
+  const trimmed = buvid3.trim()
+  if (!trimmed) return '未配置'
+  if (trimmed.includes('...') || trimmed.includes('***')) return trimmed
+  if (trimmed.length <= 8) return '***'
+  return `${trimmed.slice(0, 8)}...`
+}
+
+function extractFailedDiagnosticChecks(checks: unknown): string[] {
+  if (!checks || typeof checks !== 'object') return []
+  const failed: string[] = []
+  if (Array.isArray(checks)) {
+    for (const entry of checks) {
+      if (entry && typeof entry === 'object' && (entry as Record<string, unknown>).passed === false) {
+        const rec = entry as Record<string, unknown>
+        const label = String(rec.name || rec.key || rec.label || 'check')
+        const reason = rec.reason || rec.detail || rec.message
+        failed.push(reason ? `${label}: ${String(reason)}` : label)
+      }
+    }
+    return failed
+  }
+  for (const [key, val] of Object.entries(checks as Record<string, unknown>)) {
+    if (val === false) {
+      failed.push(key)
+    } else if (val && typeof val === 'object' && (val as Record<string, unknown>).passed === false) {
+      const rec = val as Record<string, unknown>
+      const reason = rec.reason || rec.detail || rec.message
+      failed.push(reason ? `${key}: ${String(reason)}` : key)
+    }
+  }
+  return failed
 }
 
 function formatOffsetDateTimeLocal(daysAhead: number): string {
@@ -154,7 +198,13 @@ export function BilibiliPage() {
   })
   const deleteVideoMutation = useMutation({
     mutationFn: (videoId: string) => api.deleteBilibiliVideo(videoId),
-    onSuccess: () => { toast.success('已删除'); invalidateAll() },
+    onSuccess: () => {
+      toast.success('已删除')
+      if (videoOffset > 0 && videos.length <= 1) {
+        setVideoOffset((prev) => Math.max(0, prev - PAGE_SIZE))
+      }
+      invalidateAll()
+    },
     onError: (err: Error) => toastMutationError(`删除失败: ${err.message}`),
   })
   const triggerPollMutation = useMutation({
@@ -172,7 +222,7 @@ export function BilibiliPage() {
       bili_jct: biliJct.trim(),
       buvid3: buvid3.trim(),
       buvid4: buvid4.trim(),
-      expires_at: credExpires || undefined,
+      expires_at: toIsoUtcOrUndefined(credExpires),
     }),
     onSuccess: () => {
       toast.success('凭证添加成功')
@@ -197,12 +247,28 @@ export function BilibiliPage() {
 
   const sd = (statusData as Record<string, unknown>) || {}
   const diag = (sd.diagnostics as Record<string, unknown>) || {}
+  const blockingReasons = Array.isArray(diag.blocking_reasons)
+    ? diag.blocking_reasons.filter((reason): reason is string => typeof reason === 'string' && reason.trim().length > 0)
+    : []
+  const failedChecks = extractFailedDiagnosticChecks(diag.checks)
   const config = (sd.config as Record<string, unknown>) || {}
   const totalVideos = safeFiniteCount(sd.video_count)
   const pollEnabledCount = safeFiniteCount((sd.videos as Record<string, unknown>)?.poll_enabled_count)
   const videos = (Array.isArray(videosData?.items) ? videosData.items : []) as BilibiliVideo[]
   const videosTotal = safeFiniteCount(videosData?.total ?? videos.length)
+  const erroredVideos = videos.filter((v) => Boolean(v.last_poll_error) || v.last_poll_status === 'error')
   const allCreds = (Array.isArray(credsData?.items) ? credsData.items : []) as BilibiliCredential[]
+
+  // 防止末页数据被删空后停留在空分页，自动回退到有效页
+  useEffect(() => {
+    if (videosLoading || videoOffset <= 0) return
+    if (videos.length === 0) {
+      const nextOffset = videosTotal > 0 ? Math.max(0, Math.floor((videosTotal - 1) / PAGE_SIZE) * PAGE_SIZE) : 0
+      if (nextOffset !== videoOffset) {
+        setVideoOffset(nextOffset)
+      }
+    }
+  }, [videosLoading, videoOffset, videos.length, videosTotal])
 
   const activeFilter = normalizeFilterValue(credActiveFilter)
   const expiryFilter = normalizeFilterValue(credExpiryFilter)
@@ -243,6 +309,21 @@ export function BilibiliPage() {
     return true
   }
 
+  function handleSessdataChange(raw: string) {
+    if (/^cookie\s*:/i.test(raw.trim())) {
+      const parsed = parseCookieFields(raw)
+      if (parsed) {
+        if (parsed.sessdata) setSessdata(parsed.sessdata)
+        if (parsed.bili_jct) setBiliJct(parsed.bili_jct)
+        if (parsed.buvid3) setBuvid3(parsed.buvid3)
+        if (parsed.buvid4) setBuvid4(parsed.buvid4)
+        toast.success(`已从 Cookie 字符串自动填入 ${Object.keys(parsed).length} 项凭证字段`)
+        return
+      }
+    }
+    setSessdata(raw)
+  }
+
   function handleAddVideo() {
     if (addVideoMutation.isPending) return
     const normalized = extractBvid(bvid)
@@ -254,6 +335,10 @@ export function BilibiliPage() {
   function handleAddCred() {
     if (addCredMutation.isPending) return
     if (!credName.trim()) { toast.warning('名称不能为空'); return }
+    if (credExpires.trim() && !toIsoUtcOrUndefined(credExpires)) {
+      toast.warning('过期时间格式无效，请重新选择')
+      return
+    }
     addCredMutation.mutate()
   }
 
@@ -307,6 +392,27 @@ export function BilibiliPage() {
         </div>
       )}
 
+      {!statusLoading && (!diag.ready && (blockingReasons.length > 0 || failedChecks.length > 0)) && (
+        <div
+          role="alert"
+          className="space-y-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          <div className="font-semibold">B 站集成阻塞原因</div>
+          {blockingReasons.length > 0 && (
+            <ul className="list-disc space-y-1 pl-5">
+              {blockingReasons.map((reason, idx) => (
+                <li key={`${reason}-${idx}`} className="break-words">{reason}</li>
+              ))}
+            </ul>
+          )}
+          {failedChecks.length > 0 && (
+            <div className="text-xs opacity-90">
+              未通过检查：{failedChecks.join('；')}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="rounded-xl border bg-card p-5 shadow-(--shadow-card)">
         <h2 className="mb-2 text-base font-semibold">手动操作</h2>
         <Button onClick={() => triggerPollMutation.mutate()} disabled={triggerPollMutation.isPending} aria-busy={triggerPollMutation.isPending}>
@@ -343,11 +449,32 @@ export function BilibiliPage() {
         onRequestDelete={(vid) => setDeleteTarget({ kind: 'video', id: vid })}
       />
 
+      {erroredVideos.length > 0 && (
+        <div
+          role="alert"
+          className="space-y-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          <div className="font-semibold">视频轮询异常诊断 ({erroredVideos.length})</div>
+          <ul className="space-y-1">
+            {erroredVideos.map((v) => {
+              const vid = String(v.id || v.video_id || v.bvid || '')
+              return (
+                <li key={vid} className="break-words">
+                  <span className="font-mono font-medium">{v.bvid || vid}</span>
+                  {v.last_poll_status ? ` [${v.last_poll_status}]` : ''}
+                  {v.last_poll_error ? `：${v.last_poll_error}` : '：最近一次轮询异常'}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
+
       <BilibiliCredentialsCard
         credName={credName}
         onCredNameChange={setCredName}
         sessdata={sessdata}
-        onSessdataChange={setSessdata}
+        onSessdataChange={handleSessdataChange}
         biliJct={biliJct}
         onBiliJctChange={setBiliJct}
         buvid3={buvid3}
@@ -380,6 +507,25 @@ export function BilibiliPage() {
         onActivateCred={(cid) => activateCredMutation.mutate(cid)}
         onRequestDelete={(cid) => setDeleteTarget({ kind: 'credential', id: cid })}
       />
+
+      {!credsLoading && filteredCreds.length > 0 && (
+        <div className="space-y-2 rounded-xl border bg-card p-4 shadow-(--shadow-card)">
+          <h3 className="text-sm font-semibold">凭证诊断摘要（脱敏 buvid3）</h3>
+          <ul className="space-y-1.5 text-xs text-muted-foreground">
+            {filteredCreds.map((c) => {
+              const cid = String(c.id || c.credential_id || '')
+              return (
+                <li key={cid} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-medium text-foreground">{c.name || `#${cid}`}</span>
+                  <span className="font-mono">buvid3: {formatMaskedBuvid3(c.buvid3)}</span>
+                  <span>SESSDATA: {c.has_sessdata === false ? '缺失' : '已配置'}</span>
+                  <span>bili_jct: {c.has_bili_jct === false ? '缺失' : '已配置'}</span>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
 
       <AlertDialog open={!!deleteTarget} onOpenChange={(open) => { if (!open) setDeleteTarget(null) }}>
         <AlertDialogContent>

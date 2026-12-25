@@ -56,10 +56,16 @@ export async function createBilibiliCredential(data: {
   return prisma.bilibiliCredential.create({ data });
 }
 
-export async function activateBilibiliCredential(id: number): Promise<void> {
+export async function activateBilibiliCredential(id: number): Promise<PrismaBilibiliCredential | null> {
   const prisma = getPrisma();
-  await prisma.bilibiliCredential.updateMany({ data: { is_active: false } });
-  await prisma.bilibiliCredential.update({ where: { id }, data: { is_active: true } });
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.bilibiliCredential.findUnique({ where: { id } });
+    if (!existing) {
+      return null;
+    }
+    await tx.bilibiliCredential.updateMany({ data: { is_active: false } });
+    return tx.bilibiliCredential.update({ where: { id }, data: { is_active: true } });
+  });
 }
 
 export async function deleteBilibiliCredential(id: number): Promise<void> {

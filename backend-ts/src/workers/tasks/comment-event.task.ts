@@ -12,6 +12,7 @@
 
 import { Job } from 'bullmq';
 import { createTaskWorker } from '../task-queue.js';
+import { buildDefaultWorkerConfig } from '../worker-config.js';
 import type { WorkerServices } from '../../services/interfaces.js';
 import { processCommentEventJob } from './comment-event-processor.js';
 import {
@@ -28,14 +29,13 @@ export { processCommentEventJob } from './comment-event-processor.js';
  * Create comment event worker with full processing logic
  */
 export function createCommentEventWorker(queueName: string, services: WorkerServices) {
+  const defaultConfig = buildDefaultWorkerConfig();
   return createTaskWorker<CommentEventPayload>(
     queueName,
     async (job: Job<CommentEventPayload>) => processCommentEventJob(job, services),
     {
-      maxRetries: 3,
-      retryBackoff: 2,
-      retryJitter: true,
-      killSwitch: false,
+      ...defaultConfig,
+      killSwitch: Boolean(services.killSwitch || defaultConfig.killSwitch),
     },
   );
 }

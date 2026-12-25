@@ -10,12 +10,13 @@ import type { GenerateReplyService } from './interfaces.js';
 import { generateWithLLM } from './llm-client.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { createLogger } from '../lib/logger.js';
+import { getPrisma } from '../lib/prisma.js';
 import { classifyReplyIntent, shouldSkipByRuleAndIntent } from './intent-agent.js';
-
-const log = createLogger('generator');
 import {
+  deriveDynamicStateFromPetState,
   parseThreeLayerPersona,
   renderThreeLayerPersonaSegment,
+  type DynamicState,
   type ThreeLayerPersona,
 } from './three-layer-persona.js';
 import {
@@ -25,6 +26,82 @@ import {
   getPromptSkipKeywords,
   type PromptLengthMode,
 } from './prompt-config.js';
+
+const log = createLogger('generator');
+
+type PetStateSnapshot = {
+  state_metadata?: Record<string, unknown> | string;
+  needs?: Array<{ key: string; score: number }> | string;
+};
+
+type PetStateLoader = () => Promise<PetStateSnapshot | null>;
+
+const PET_STATE_CACHE_TTL_MS = 5_000;
+let cachedLiveDynamicState: { value: DynamicState | undefined; expiresAt: number } | null = null;
+let petStateLoaderOverride: PetStateLoader | null = null;
+
+async function defaultLoadPetStateSnapshot(): Promise<PetStateSnapshot | null> {
+  const prisma = getPrisma() as unknown as {
+    petState?: {
+      findUnique?: (args: {
+        where: { profile_key: string };
+        select: { state_metadata: true; needs_json: true };
+      }) => Promise<{ state_metadata?: string; needs_json?: string } | null>;
+    };
+  };
+  if (typeof prisma?.petState?.findUnique !== 'function') {
+    return null;
+  }
+  const row = await prisma.petState.findUnique({
+    where: { profile_key: 'default' },
+    select: { state_metadata: true, needs_json: true },
+  });
+  if (!row) {
+    return null;
+  }
+  return {
+    state_metadata: row.state_metadata,
+    needs: row.needs_json,
+  };
+}
+
+async function loadLiveDynamicState(): Promise<DynamicState | undefined> {
+  const now = Date.now();
+  if (!petStateLoaderOverride && cachedLiveDynamicState && now < cachedLiveDynamicState.expiresAt) {
+    return cachedLiveDynamicState.value;
+  }
+
+  try {
+    const snapshot = petStateLoaderOverride
+      ? await petStateLoaderOverride()
+      : await defaultLoadPetStateSnapshot();
+    const derived = snapshot ? deriveDynamicStateFromPetState(snapshot) : {};
+    const hasFields =
+      derived.mood !== undefined || derived.energy !== undefined || derived.relationship !== undefined;
+    const value = hasFields ? derived : undefined;
+    if (!petStateLoaderOverride) {
+      cachedLiveDynamicState = { value, expiresAt: now + PET_STATE_CACHE_TTL_MS };
+    }
+    return value;
+  } catch (error) {
+    log.debug('[generator] PetState dynamic state lookup skipped (fail-open)', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    if (!petStateLoaderOverride) {
+      cachedLiveDynamicState = { value: undefined, expiresAt: now + PET_STATE_CACHE_TTL_MS };
+    }
+    return undefined;
+  }
+}
+
+function setPetStateLoaderForTest(loader: PetStateLoader | null): void {
+  petStateLoaderOverride = loader;
+  cachedLiveDynamicState = null;
+}
+
+function clearPetStateCacheForTest(): void {
+  cachedLiveDynamicState = null;
+}
 
 // ── Prompt Configuration (loaded from YAML) ───────────────────────────
 
@@ -68,6 +145,26 @@ function shouldSkipByKeywords(content: string): boolean {
     if (lower.includes(kw.toLowerCase())) return true;
   }
   return false;
+}
+
+/**
+ * 读取 LLM_FALLBACK_TO_MOCK 环境变量:
+ * - 未设置或为空串时默认 true (保持本地开发与既有测试向后兼容)
+ * - 显式设为 false/0/no/off 时返回 false, LLM 不可用时 fail-closed 拒绝降级外发 mock 调试文本
+ */
+export function isLlmFallbackToMockEnabled(): boolean {
+  const raw = process.env.LLM_FALLBACK_TO_MOCK;
+  if (raw == null || raw.trim() === '') return true;
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
+export class LlmFallbackDisabledError extends Error {
+  readonly code = 'llm_fallback_disabled';
+
+  constructor(message = 'LLM generation failed and LLM_FALLBACK_TO_MOCK is disabled') {
+    super(message);
+    this.name = 'LlmFallbackDisabledError';
+  }
 }
 
 // ── Doro-style mock reply ──────────────────────────────────
@@ -142,16 +239,35 @@ function mockReply(
 // ── Build LLM messages ─────────────────────────────────────
 
 /**
- * 合并三层角色: explicit card 优先, 缺失层回退 active card.
- * (TASK-005 G5): role_card 三层 key 缺失时 fallback active_role_card 对应层, 逐层合并.
+ * 合并三层角色: explicit card 优先, 缺失层回退 active card, Layer 3 动态状态缺失字段由实时 PetState 补齐.
+ * (TASK-005 G5 / W2-01)
  */
-function mergeThreeLayerPersona(explicit: ThreeLayerPersona, active: ThreeLayerPersona): ThreeLayerPersona {
+function mergeDynamicState(
+  live: DynamicState | undefined,
+  active: DynamicState | undefined,
+  explicit: DynamicState | undefined,
+): DynamicState | undefined {
+  const merged: DynamicState = {
+    ...(live ?? {}),
+    ...(active ?? {}),
+    ...(explicit ?? {}),
+  };
+  return merged.mood !== undefined || merged.energy !== undefined || merged.relationship !== undefined
+    ? merged
+    : undefined;
+}
+
+function mergeThreeLayerPersona(
+  explicit: ThreeLayerPersona,
+  active: ThreeLayerPersona,
+  liveDynamicState?: DynamicState,
+): ThreeLayerPersona {
   const merged: ThreeLayerPersona = {};
   const core = explicit.core_traits ?? active.core_traits;
   if (core) merged.core_traits = core;
   const style = explicit.speaking_style ?? active.speaking_style;
   if (style) merged.speaking_style = style;
-  const dyn = explicit.dynamic_state ?? active.dynamic_state;
+  const dyn = mergeDynamicState(liveDynamicState, active.dynamic_state, explicit.dynamic_state);
   if (dyn) merged.dynamic_state = dyn;
   return merged;
 }
@@ -209,14 +325,31 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
     memory_context,
   } = params;
 
-  try {
-    // Skip by keywords from config (硬规则先跑, C-005 规则优先).
-    const ruleSkip = shouldSkipByKeywords(content);
+  const explicitRoleCard = role_card && role_card.enabled !== false ? role_card : undefined;
+  const activeRoleCard =
+    params.active_role_card && params.active_role_card.enabled !== false ? params.active_role_card : undefined;
+  const resolvedRoleCardKey = (explicitRoleCard?.key ?? activeRoleCard?.key) as string | undefined;
+  const effectiveRoleCardPrompt =
+    explicitRoleCard?.system_prompt?.trim() || activeRoleCard?.system_prompt?.trim() || undefined;
 
-    // D2 LLM-led 意图代理 (TASK-007 G7): LLM_REVIEW_GATE_ENABLED=true 时调 callLLM
-    // 判 ReplyIntent. C-005: 规则 skip → 必跳 (LLM 无权覆盖); 规则回 + LLM skip/reject
-    // → 跳 (LLM 加严); 规则回 + LLM 回性质/null → 回. gate=false 时 classifyReplyIntent
-    // 短路 null, shouldSkipByRuleAndIntent 退化为 ruleSkip (byte-for-byte 现有行为).
+  // Skip by keywords from config (硬规则先跑, C-005 规则优先: 命中即短路, 0 次 LLM 调用).
+  const ruleSkip = shouldSkipByKeywords(content);
+  if (ruleSkip) {
+    return {
+      reply_text: '',
+      provider: 'skip',
+      used_fallback: true,
+      resolved_role_profile: role_profile,
+      resolved_role_card_key: resolvedRoleCardKey,
+    };
+  }
+
+  let llmFailureError: unknown = null;
+
+  try {
+    // D2 LLM-led 意图代理 (TASK-007 G7): 仅规则未跳过且 LLM_REVIEW_GATE_ENABLED=true 时调 invokeLLM
+    // 判 ReplyIntent. C-005: 规则 skip 已在上方提前短路 (0 LLM 调用); 规则回 + LLM skip/reject
+    // → 跳 (LLM 加严); 规则回 + LLM 回性质/null → 回.
     const llmIntent = await classifyReplyIntent(content);
     if (shouldSkipByRuleAndIntent(ruleSkip, llmIntent)) {
       return {
@@ -224,21 +357,19 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
         provider: 'skip',
         used_fallback: true,
         resolved_role_profile: role_profile,
-        resolved_role_card_key: role_card?.key as string | undefined,
+        resolved_role_card_key: resolvedRoleCardKey,
       };
     }
 
     const messages = buildMessages('', content, length_mode || 'medium', role_profile || 'auto');
 
-    // D4 三层角色 (TASK-005 G5, terminology.md ThreeLayerPersona):
-    // 从 role_card.tone 解析三层 (CoreTraits/SpeakingStyle/DynamicState). 缺失层 fallback undefined.
-    // 若 role_card 无三层 key → 回退 active_role_card.tone (active card 的三层). 两卡都无 → segment '' (单层 fallback).
-    // C-007: tone 是已存在 String 列, 三层内嵌不触发 migration. backward-compat: 无三层时 segment='' 不追加.
-    // G2 (TASK-M3-002): 传 content 作 query, 若 speaking_style.style_hints 存在 → BM25 检索 top-K;
-    //                   无 query/无 style_hints → byte-for-byte 单条. query optional, 不破坏现有调用.
-    const personaFromExplicit = role_card ? parseThreeLayerPersona(role_card.tone) : {};
-    const personaFromActive = params.active_role_card ? parseThreeLayerPersona(params.active_role_card.tone) : {};
-    const mergedPersona = mergeThreeLayerPersona(personaFromExplicit, personaFromActive);
+    // D4 三层角色 (TASK-005 G5 / W2-01):
+    // 从 role_card.tone 解析三层 (CoreTraits/SpeakingStyle/DynamicState), 缺失层回退 active_role_card.tone,
+    // Layer 3 动态状态缺失字段由实时 PetState 派生补齐 (fail-open, DB 不可用时安全回退).
+    const personaFromExplicit = explicitRoleCard ? parseThreeLayerPersona(explicitRoleCard.tone) : {};
+    const personaFromActive = activeRoleCard ? parseThreeLayerPersona(activeRoleCard.tone) : {};
+    const liveDynamicState = await loadLiveDynamicState();
+    const mergedPersona = mergeThreeLayerPersona(personaFromExplicit, personaFromActive, liveDynamicState);
     const threeLayerSegment = renderThreeLayerPersonaSegment(mergedPersona, content);
 
     const result = await generateWithLLM({
@@ -248,7 +379,7 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
       searchContext: search_context || '',
       memoryContext: memory_context,
       roleProfile: role_profile,
-      roleCardPrompt: role_card?.system_prompt ?? undefined,
+      roleCardPrompt: effectiveRoleCardPrompt,
       lengthMode: length_mode,
       threeLayerSegment,
     });
@@ -259,11 +390,42 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
         provider: result.provider,
         used_fallback: false,
         resolved_role_profile: role_profile,
-        resolved_role_card_key: role_card?.key as string | undefined,
+        resolved_role_card_key: resolvedRoleCardKey,
       };
     }
   } catch (error) {
-    log.warn('[generator] LLM failed, using Doro mock fallback', error);
+    llmFailureError = error;
+  }
+
+  // LLM 失败或降级且显式禁用 mock 兜底时 fail-closed, 绝不静默输出带内部角色卡信息的调试模板.
+  if (!isLlmFallbackToMockEnabled()) {
+    const detail = llmFailureError instanceof Error ? llmFailureError.message : 'primary provider unavailable';
+    log.error('[generator] LLM failed and LLM_FALLBACK_TO_MOCK is disabled; failing closed', llmFailureError);
+    void recordObservabilityEvent({
+      event_type: 'llm_fallback_blocked',
+      trace_id: ensureTraceId(),
+      status: 'failed',
+      metadata: {
+        scope: 'generator',
+        role_profile: role_profile,
+        style_mode: style_mode,
+        error_class:
+          llmFailureError instanceof Error
+            ? llmFailureError.name
+            : llmFailureError !== null
+              ? typeof llmFailureError
+              : 'LlmFallbackDisabledError',
+      },
+    }).catch((err: unknown) => {
+      log.warn('llm_fallback_blocked_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    throw new LlmFallbackDisabledError(`LLM generation failed and LLM_FALLBACK_TO_MOCK is disabled: ${detail}`);
+  }
+
+  if (llmFailureError !== null) {
+    log.warn('[generator] LLM failed, using Doro mock fallback', llmFailureError);
     // OBS: LLM 生成降级到 mock 模板回复, 原仅 console.warn 不可追踪. 补 fire-and-forget
     // event 使 mock fallback 频率/原因可从统一观测流统计 (不 await 不阻塞回复).
     void recordObservabilityEvent({
@@ -274,7 +436,7 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
         scope: 'generator',
         role_profile: role_profile,
         style_mode: style_mode,
-        error_class: error instanceof Error ? error.name : typeof error,
+        error_class: llmFailureError instanceof Error ? llmFailureError.name : typeof llmFailureError,
       },
     }).catch((err: unknown) => {
       log.warn('llm_mock_fallback_event_record_failed', {
@@ -290,11 +452,18 @@ export const generateReplyWithMeta: GenerateReplyService = async (params) => {
       style_mode || 'normal',
       length_mode || 'medium',
       role_profile || 'auto',
-      role_card?.key as string | undefined,
+      resolvedRoleCardKey,
     ),
     provider: 'mock',
     used_fallback: true,
     resolved_role_profile: role_profile,
-    resolved_role_card_key: role_card?.key as string | undefined,
+    resolved_role_card_key: resolvedRoleCardKey,
   };
+};
+
+export const __generatorTesting = {
+  isLlmFallbackToMockEnabled,
+  shouldSkipByKeywords,
+  setPetStateLoaderForTest,
+  clearPetStateCacheForTest,
 };

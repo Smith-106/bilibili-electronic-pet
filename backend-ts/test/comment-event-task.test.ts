@@ -25,10 +25,10 @@ vi.mock('../src/services/bilibili-runtime-config.js', () => ({
   getActivePersonaName: getActivePersonaNameMock,
 }));
 
-import type { Job } from 'bullmq';
+import { UnrecoverableError, type Job } from 'bullmq';
 import type { WorkerServices } from '../src/services/interfaces.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from '../src/workers/errors.js';
-import { __resetBucketsForTest } from '../src/services/persona-token-bucket.js';
+import { __resetBucketsForTest, checkPersonaRateLimit } from '../src/services/persona-token-bucket.js';
 import {
   createCommentEventQueue,
   createCommentEventWorker,
@@ -130,12 +130,27 @@ function buildProcessor(services = buildServices()): CommentEventProcessor {
   return createTaskWorkerMock.mock.calls.at(-1)?.[1] as CommentEventProcessor;
 }
 
+const trackedEnvKeys = [
+  'KILL_SWITCH',
+  'WORKER_MAX_RETRIES',
+  'WORKER_RETRY_BACKOFF',
+  'WORKER_RETRY_JITTER',
+  'PUBLISHER_MODE',
+  'COMPLIANCE_MODE',
+  'ANTIRISK_C_RATE_LIMIT_ENABLED',
+] as const;
+
 describe('comment event task worker', () => {
   let consoleInfoSpy: ReturnType<typeof vi.spyOn>;
   let consoleWarnSpy: ReturnType<typeof vi.spyOn>;
+  const savedEnv: Partial<Record<(typeof trackedEnvKeys)[number], string | undefined>> = {};
 
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const key of trackedEnvKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
     createTaskQueueMock.mockImplementation((queueName: string) => ({ queueName }));
     createTaskWorkerMock.mockImplementation(
       (queueName: string, processor: CommentEventProcessor, workerConfig: Record<string, unknown>) => ({
@@ -155,6 +170,14 @@ describe('comment event task worker', () => {
   afterEach(() => {
     consoleInfoSpy.mockRestore();
     consoleWarnSpy.mockRestore();
+    for (const key of trackedEnvKeys) {
+      const prev = savedEnv[key];
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
+    }
   });
 
   it('creates a named comment event queue', () => {
@@ -164,23 +187,51 @@ describe('comment event task worker', () => {
     expect(createTaskQueueMock).toHaveBeenCalledWith('custom-comment-event');
   });
 
-  it('short-circuits when the service kill switch is enabled', async () => {
+  it('throws NonRetryableWorkerError (UnrecoverableError) and wires live killSwitch when enabled (W1-01)', async () => {
     const services = buildServices({ killSwitch: true });
     const processor = buildProcessor(services);
 
-    const result = await processor(buildJob());
+    expect(createTaskWorkerMock).toHaveBeenCalledWith(
+      'unit-comment-event',
+      expect.any(Function),
+      expect.objectContaining({
+        killSwitch: true,
+        maxRetries: 3,
+        retryBackoff: 2,
+        retryJitter: true,
+      }),
+    );
 
-    expect(result).toEqual({
-      ok: false,
-      reason: 'kill_switch_enabled',
-      trace_id: 'trace-worker-1',
-    });
+    const rejected = processor(buildJob());
+    await expect(rejected).rejects.toBeInstanceOf(NonRetryableWorkerError);
+    await expect(rejected).rejects.toBeInstanceOf(UnrecoverableError);
+    await expect(rejected).rejects.toThrow('kill_switch_enabled');
     expect(services.getCommentByCanonicalId).not.toHaveBeenCalled();
     expect(services.recordObservabilityEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         event_type: 'job_finished',
         status: 'kill_switch_enabled',
       }),
+    );
+  });
+
+  it('wires live WORKER_MAX_RETRIES, WORKER_RETRY_BACKOFF, WORKER_RETRY_JITTER, and KILL_SWITCH into createCommentEventWorker (W1-01)', () => {
+    process.env.WORKER_MAX_RETRIES = '6';
+    process.env.WORKER_RETRY_BACKOFF = '9';
+    process.env.WORKER_RETRY_JITTER = 'false';
+    process.env.KILL_SWITCH = 'true';
+
+    createCommentEventWorker('env-wired-queue', buildServices({ killSwitch: false }));
+
+    expect(createTaskWorkerMock).toHaveBeenCalledWith(
+      'env-wired-queue',
+      expect.any(Function),
+      {
+        maxRetries: 6,
+        retryBackoff: 9,
+        retryJitter: false,
+        killSwitch: true,
+      },
     );
   });
 
@@ -575,6 +626,35 @@ describe('comment event task worker', () => {
     expect(services.rememberReplyPhrase).not.toHaveBeenCalled();
   });
 
+  it('persists and returns published_at: null on unpublished manual_queue jobs even when publisher returns a Date (W1-01)', async () => {
+    const failureTimestamp = new Date('2026-12-25T12:00:00.000Z');
+    for (const reason of ['backoff_active', 'publish_failed', 'shadowbanned'] as const) {
+      const services = buildServices({
+        publishIntentWithResult: vi.fn(async () => [false, reason, failureTimestamp, null]),
+      });
+      const processor = buildProcessor(services);
+
+      const result = await processor(buildJob());
+
+      expect(result).toEqual({
+        ok: true,
+        status: 'manual_queue',
+        published_at: null,
+        trace_id: 'trace-worker-1',
+      });
+      expect(services.createReplyJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'manual_queue',
+          published_at: null,
+          risk_flags: expect.objectContaining({
+            publish_reason: reason,
+          }),
+        }),
+      );
+      expect(services.rememberReplyPhrase).not.toHaveBeenCalled();
+    }
+  });
+
   it('uses payload fallbacks for blank platform, comment content, and publish metadata', async () => {
     const publishedAt = new Date('2026-03-07T01:00:00.000Z');
     const services = buildServices({
@@ -829,6 +909,125 @@ describe('comment event task worker', () => {
         delete process.env.ANTIRISK_C_RATE_LIMIT_ENABLED;
       } else {
         process.env.ANTIRISK_C_RATE_LIMIT_ENABLED = previous;
+      }
+    });
+
+    it('peeks persona rate limit BEFORE retrieval & LLM generation in live publish modes so retries do not waste LLM quota (W1-01)', async () => {
+      const persona = 'pre-gen-rate-limit-persona';
+      for (const mode of ['real_publish', 'webhook', 'gateway'] as const) {
+        __resetBucketsForTest();
+        for (let i = 0; i < 20; i += 1) {
+          checkPersonaRateLimit(persona);
+        }
+        process.env.PUBLISHER_MODE = mode;
+        getActivePersonaNameMock.mockResolvedValue(persona);
+
+        const services = buildServices();
+        const processor = buildProcessor(services);
+
+        await expect(processor(buildJob({ memory_space_id: 7 }))).rejects.toThrow(RetryableWorkerError);
+        expect(services.searchKnowledge).not.toHaveBeenCalled();
+        expect(services.searchWeb).not.toHaveBeenCalled();
+        expect(services.recallMemory).not.toHaveBeenCalled();
+        expect(services.generateReplyWithMeta).not.toHaveBeenCalled();
+        expect(services.safetyCheck).not.toHaveBeenCalled();
+        expect(services.publishIntentWithResult).not.toHaveBeenCalled();
+      }
+    });
+
+    it('does not block pre-generation in dry_run mode or when persona is unconfigured (W1-01)', async () => {
+      __resetBucketsForTest();
+      process.env.PUBLISHER_MODE = 'dry_run';
+      const persona = 'dry-run-exhausted-persona';
+      for (let i = 0; i < 20; i += 1) {
+        checkPersonaRateLimit(persona);
+      }
+      // Unconfigured persona (null) always passes both pre-gen peek and publish rate limit.
+      getActivePersonaNameMock.mockResolvedValue(null);
+      const services = buildServices();
+      const processor = buildProcessor(services);
+
+      const res = await processor(buildJob());
+      expect(res).toMatchObject({ ok: true, status: 'published' });
+      expect(services.generateReplyWithMeta).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('W0-04 generator skip & empty reply interception', () => {
+    beforeEach(() => {
+      __resetBucketsForTest();
+    });
+
+    it('short-circuits to skipped ReplyJob when generateReplyWithMeta returns provider="skip"', async () => {
+      const services = buildServices({
+        generateReplyWithMeta: vi.fn(async () => ({
+          reply_text: '',
+          provider: 'skip',
+          used_fallback: true,
+          resolved_role_profile: 'doro',
+        })),
+      });
+      const processor = buildProcessor(services);
+
+      const result = await processor(buildJob());
+
+      expect(result).toEqual({
+        ok: true,
+        status: 'skipped',
+        trace_id: 'trace-worker-1',
+      });
+      expect(services.isRecentDuplicate).not.toHaveBeenCalled();
+      expect(services.safetyCheck).not.toHaveBeenCalled();
+      expect(services.publishIntentWithResult).not.toHaveBeenCalled();
+      expect(services.rememberReplyPhrase).not.toHaveBeenCalled();
+      expect(services.createReplyJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'skipped',
+          reply_text: null,
+          published_at: null,
+          attempts: 0,
+          risk_flags: expect.objectContaining({
+            llm_provider: 'skip',
+            reason: 'generator_skip',
+          }),
+        }),
+      );
+    });
+
+    it('short-circuits to skipped ReplyJob when generated reply_text is empty or whitespace-only', async () => {
+      for (const blankText of ['', '   \n\t  ']) {
+        const services = buildServices({
+          generateReplyWithMeta: vi.fn(async () => ({
+            reply_text: blankText,
+            provider: 'openai',
+            used_fallback: false,
+            resolved_role_profile: 'doro',
+          })),
+        });
+        const processor = buildProcessor(services);
+
+        const result = await processor(buildJob());
+
+        expect(result).toEqual({
+          ok: true,
+          status: 'skipped',
+          trace_id: 'trace-worker-1',
+        });
+        expect(services.isRecentDuplicate).not.toHaveBeenCalled();
+        expect(services.safetyCheck).not.toHaveBeenCalled();
+        expect(services.publishIntentWithResult).not.toHaveBeenCalled();
+        expect(services.createReplyJob).toHaveBeenCalledWith(
+          expect.objectContaining({
+            status: 'skipped',
+            reply_text: null,
+            published_at: null,
+            attempts: 0,
+            risk_flags: expect.objectContaining({
+              llm_provider: 'openai',
+              reason: 'empty_reply',
+            }),
+          }),
+        );
       }
     });
   });

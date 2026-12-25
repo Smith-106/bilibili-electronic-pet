@@ -451,4 +451,62 @@ describe('search service', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Bing error'));
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] Google error'));
   });
+
+  it('enforces redirect:error, blocks SSRF base URLs, and keeps timeout armed through body read (W1-02)', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    // 1. SSRF cloud metadata / private baseUrl is rejected before fetch is invoked
+    await expect(
+      __searchTesting.searchSerpAPI('query', {
+        provider: 'serpapi',
+        apiKey: 'key',
+        baseUrl: 'http://169.254.169.254/latest/meta-data/',
+        maxResults: 2,
+        timeout: 100,
+      }),
+    ).resolves.toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Slow response.json() body read is still aborted by the timeout (clearTimeout moved to finally)
+    fetchMock.mockImplementationOnce(async (_url: string, init?: RequestInit) => ({
+      ok: true,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('body timeout', 'AbortError')), {
+            once: true,
+          });
+        }),
+    }));
+
+    const pending = __searchTesting.searchSerpAPI('body slow', {
+      provider: 'serpapi',
+      apiKey: 'key',
+      baseUrl: 'https://serpapi.com/search.json',
+      maxResults: 2,
+      timeout: 50,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(pending).resolves.toEqual([]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('https://serpapi.com/search.json'),
+      expect.objectContaining({ redirect: 'error' }),
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('[search] SerpAPI error'));
+  });
+
+  it('expands unspaced CJK queries and reranks results using CJK unigram+bigram overlap (W2-01)', () => {
+    const expanded = __searchTesting.expandQueries('哔哩哔哩桌面宠物配置教程');
+    expect(expanded.length).toBeGreaterThanOrEqual(2);
+    expect(expanded[0]).toBe('哔哩哔哩桌面宠物配置教程');
+
+    const reranked = __searchTesting.rerankItems(
+      [
+        { source: 'https://noise.example', title: '完全无关的文章', snippet: '今天天气不错' },
+        { source: 'https://hit.example', title: '桌面宠物使用指南', snippet: '详细讲解哔哩哔哩宠物配置教程' },
+      ],
+      '哔哩哔哩宠物配置教程',
+    );
+    expect(reranked[0].source).toBe('https://hit.example');
+  });
 });

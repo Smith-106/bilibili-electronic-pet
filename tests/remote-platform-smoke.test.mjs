@@ -2,7 +2,11 @@ import { createServer } from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { resolveSidecarUrls, runRemotePlatformSmoke } from '../scripts/remote-platform-smoke.mjs';
+import {
+  isLocalOrPlaceholderUrl,
+  resolveSidecarUrls,
+  runRemotePlatformSmoke,
+} from '../scripts/remote-platform-smoke.mjs';
 
 async function withServer(handler, callback) {
   const server = createServer(handler);
@@ -118,15 +122,82 @@ test('runRemotePlatformSmoke sends QQ private routing metadata', async () => {
   });
 });
 
-test('runRemotePlatformSmoke refuses localhost unless allowLocal is explicit', async () => {
-  await assert.rejects(
-    () => runRemotePlatformSmoke({
-      platform: 'douyin',
-      url: 'http://127.0.0.1:18081',
-      confirmRemote: true,
-    }),
-    /remote_endpoint_required/,
-  );
+test('runRemotePlatformSmoke rejects sidecars reporting mode=mock on health or publish (fail-closed)', async () => {
+  await withServer(async (request, response) => {
+    if (request.url === '/health') {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ ok: true, service: 'douyin-sidecar', mode: 'mock' }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  }, async (baseUrl) => {
+    await assert.rejects(
+      () => runRemotePlatformSmoke({
+        platform: 'douyin',
+        url: baseUrl,
+        confirmRemote: true,
+        allowLocal: true,
+      }),
+      /mock_mode_rejected:health/,
+    );
+  });
+
+  await withServer(async (request, response) => {
+    if (request.url === '/health') {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ ok: true, service: 'qq-sidecar', mode: 'onebot_http' }));
+      return;
+    }
+    if (request.url === '/publish') {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ published: true, mode: 'mock', reason: 'mock_ok' }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  }, async (baseUrl) => {
+    await assert.rejects(
+      () => runRemotePlatformSmoke({
+        platform: 'qq',
+        url: baseUrl,
+        confirmRemote: true,
+        allowLocal: true,
+      }),
+      /mock_mode_rejected:publish/,
+    );
+  });
+});
+
+test('runRemotePlatformSmoke refuses localhost, bracketed IPv6 loopback/ULA/link-local, RFC1918, CGNAT, and .local endpoints unless allowLocal is explicit', async () => {
+  const disallowedUrls = [
+    'http://127.0.0.1:18081',
+    'http://[::1]:18081',
+    'http://[::ffff:127.0.0.1]:18081',
+    'http://[fe80::1]:18081',
+    'http://[fc00::1]:18081',
+    'http://[fd00::1]:18081',
+    'http://10.0.0.8:8080',
+    'http://172.16.0.9:8080',
+    'http://192.168.1.25:8080',
+    'http://169.254.169.254:8080',
+    'http://100.64.1.2:8080',
+    'http://sidecar.local:8080',
+    'http://host.docker.internal:8080',
+    'http://douyin-sidecar:8080',
+  ];
+
+  for (const url of disallowedUrls) {
+    assert.equal(isLocalOrPlaceholderUrl(url), true, `expected ${url} to be flagged as local/placeholder`);
+    await assert.rejects(
+      () => runRemotePlatformSmoke({
+        platform: 'douyin',
+        url,
+        confirmRemote: true,
+      }),
+      /remote_endpoint_required/,
+    );
+  }
 });
 
 test('runRemotePlatformSmoke requires an explicit remote confirmation', async () => {

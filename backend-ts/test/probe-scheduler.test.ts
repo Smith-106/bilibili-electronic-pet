@@ -24,6 +24,9 @@ vi.mock('../src/services/observability.js', () => ({
 
 const { probeBilibiliAuthScheduler, isAuthProbeHealthy, isWarmupSurvivalAsserted, __resetProbeSchedulerForTest } =
   await import('../src/services/probe-scheduler.js');
+const { __resetSharedRuntimeStoreForTest, setSharedRuntimeStoreForTest } = await import(
+  '../src/lib/shared-runtime-state.js'
+);
 
 const baseConfig = {
   sessdata: 'sess',
@@ -55,6 +58,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  __resetSharedRuntimeStoreForTest();
   __resetProbeSchedulerForTest();
   delete process.env.BILIBILI_ENABLED;
   // TASK-003/G3: clear COMPLIANCE_MODE so a 'passive' value leaked from another suite
@@ -130,5 +135,60 @@ describe('probeBilibiliAuthScheduler (TASK-005)', () => {
     // Initial state: no probes yet
     expect(isWarmupSurvivalAsserted()).toBe(false);
     expect(isAuthProbeHealthy()).toBe(true); // no failure observed yet = healthy default
+  });
+
+  it('persists and hydrates firstHealthyProbeAt across restarts and deduplicates concurrent runs via shared lease (W1-02)', async () => {
+    vi.useFakeTimers();
+    const start = new Date('2026-06-01T00:00:00.000Z');
+    vi.setSystemTime(start);
+
+    const backing = new Map<string, { value: string; expiresAt: number | null }>();
+    const store = {
+      async get(key: string) {
+        const entry = backing.get(key);
+        if (!entry) return null;
+        if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
+          backing.delete(key);
+          return null;
+        }
+        return entry.value;
+      },
+      async set(key: string, value: string, ttlMs?: number) {
+        backing.set(key, { value, expiresAt: ttlMs ? Date.now() + ttlMs : null });
+      },
+      async del(key: string) {
+        backing.delete(key);
+      },
+      async incrBy(key: string, delta: number, ttlMs?: number) {
+        const existing = await this.get(key);
+        const next = (existing ? Number.parseInt(existing, 10) : 0) + delta;
+        const currentEntry = backing.get(key);
+        const expiresAt = currentEntry?.expiresAt ?? (ttlMs ? Date.now() + ttlMs : null);
+        backing.set(key, { value: String(next), expiresAt });
+        return next;
+      },
+    };
+    setSharedRuntimeStoreForTest(store);
+    probeBilibiliAuthMock.mockResolvedValue({ ok: true, reason: 'verified', status: 200 });
+
+    // Probe 1 at day 0 — acquires shared lease and persists firstHealthyProbeAt
+    await probeBilibiliAuthScheduler();
+    expect(probeBilibiliAuthMock).toHaveBeenCalledTimes(1);
+
+    // Immediate second call from another process within lease window is deduplicated
+    await probeBilibiliAuthScheduler();
+    expect(probeBilibiliAuthMock).toHaveBeenCalledTimes(1);
+
+    // Simulate container restart + 3 more probes spanning 15 days (lease expired between cycles)
+    for (const dayOffset of [5, 10, 15]) {
+      __resetProbeSchedulerForTest();
+      vi.setSystemTime(new Date(start.getTime() + dayOffset * 24 * 60 * 60 * 1000));
+      await probeBilibiliAuthScheduler();
+    }
+
+    expect(probeBilibiliAuthMock).toHaveBeenCalledTimes(4);
+    expect(isAuthProbeHealthy()).toBe(true);
+    // Warmup survival clock survived container restarts because firstHealthyProbeAt was hydrated!
+    expect(isWarmupSurvivalAsserted()).toBe(true);
   });
 });

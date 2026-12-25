@@ -54,12 +54,27 @@ export function buildReplyHash(commentId: string, replyText: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
-export function gatewaySignaturePayload(payload: GatewayPublishPayload): Record<string, unknown> {
+export type GatewaySignatureBinding = {
+  platform?: string;
+  timestamp?: string;
+  nonce?: string;
+};
+
+export function gatewaySignaturePayload(
+  payload: GatewayPublishPayload,
+  binding?: GatewaySignatureBinding,
+): Record<string, unknown> {
+  const normalizedPlatform = binding?.platform?.trim();
+  const normalizedTimestamp = binding?.timestamp?.trim();
+  const normalizedNonce = binding?.nonce?.trim();
   return {
     comment_id: payload.comment_id,
     reply_text: payload.reply_text,
     force_publish: payload.force_publish,
     source: payload.source,
+    ...(normalizedPlatform ? { platform: normalizedPlatform } : {}),
+    ...(normalizedTimestamp ? { timestamp: normalizedTimestamp } : {}),
+    ...(normalizedNonce ? { nonce: normalizedNonce } : {}),
     ...(payload.trace_id ? { trace_id: payload.trace_id } : {}),
     ...(payload.canonical_id ? { canonical_id: payload.canonical_id } : {}),
     ...(payload.container_id ? { container_id: payload.container_id } : {}),

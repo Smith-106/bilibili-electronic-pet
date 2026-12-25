@@ -30,12 +30,12 @@ describe('style-rag: tokenize (CJK + ASCII split, consistency-metrics pattern)',
     expect(tokenize('Warm PLAYFUL')).toEqual(['warm', 'playful']);
   });
 
-  it('keeps CJK characters as char-level tokens (TASK-006 caveat, no segmenter)', () => {
-    expect(tokenize('温暖活泼')).toEqual(['温暖活泼']);
+  it('emits CJK unigram + bigram tokens for continuous Chinese strings (W2-01)', () => {
+    expect(tokenize('温暖活泼')).toEqual(['温', '暖', '活', '泼', '温暖', '暖活', '活泼']);
   });
 
-  it('splits CJK + ASCII mixed', () => {
-    expect(tokenize('warm 温暖 short')).toEqual(['warm', '温暖', 'short']);
+  it('splits CJK + ASCII mixed with CJK unigrams and bigrams', () => {
+    expect(tokenize('warm 温暖 short')).toEqual(['warm', '温', '暖', '温暖', 'short']);
   });
 
   it('returns empty for empty/non-string input', () => {
@@ -224,14 +224,18 @@ describe('style-rag: retrieveTopKStyleHints', () => {
     expect(result.length).toBeLessThanOrEqual(3);
   });
 
-  it('CJK query retrieves matching hint (char-level token overlap, TASK-006 caveat)', () => {
+  it('CJK query retrieves matching hint even inside unspaced Chinese sentence (W2-01 bigram recall)', () => {
     const cjkCorpus: SpeakingStyle[] = [
       { tone: '温暖', sentence_length: 'short' },
       { tone: '冷漠', sentence_length: 'long' },
     ];
-    const result = retrieveTopKStyleHints('温暖', cjkCorpus, 1);
-    expect(result).toHaveLength(1);
-    expect(result[0].tone).toBe('温暖');
+    const exact = retrieveTopKStyleHints('温暖', cjkCorpus, 1);
+    expect(exact).toHaveLength(1);
+    expect(exact[0].tone).toBe('温暖');
+
+    const unspaced = retrieveTopKStyleHints('想要温暖一点的回复', cjkCorpus, 1);
+    expect(unspaced).toHaveLength(1);
+    expect(unspaced[0].tone).toBe('温暖');
   });
 
   it('stable sort: equal scores preserve original index order', () => {

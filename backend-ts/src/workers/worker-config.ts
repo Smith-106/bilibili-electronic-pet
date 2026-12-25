@@ -2,7 +2,7 @@
  * Worker configuration types and defaults
  */
 
-import { parseEnvInt } from '../lib/env-parse.js';
+import { parseEnvBoolean, parseEnvInt } from '../lib/env-parse.js';
 
 export type WorkerRetryConfig = {
   maxRetries: number;
@@ -40,7 +40,7 @@ export function buildDefaultWorkerRetryConfig(): WorkerRetryConfig {
  */
 export function buildDefaultWorkerKillSwitchConfig(): WorkerKillSwitchConfig {
   return {
-    killSwitch: process.env.KILL_SWITCH === 'true',
+    killSwitch: parseEnvBoolean(process.env.KILL_SWITCH, false),
   };
 }
 

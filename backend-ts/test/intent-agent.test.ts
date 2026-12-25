@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { __replyIntentTesting: replyIntentTesting } = await import('../src/domain/reply-intent.js');
 const {
   classifyReplyIntent,
+  reviewGeneratedReplySafety,
   __intentAgentTesting: intentAgentTesting,
 } = await import('../src/services/intent-agent.js');
 const { __llmClientTesting } = await import('../src/services/llm-client.js');
@@ -24,6 +25,8 @@ const trackedEnvKeys = [
   'LLM_TIMEOUT',
   'LLM_RETRIES',
   'LLM_BASE_URL',
+  'SAFETY_ENABLE_KEYWORD_BLACKLIST',
+  'SAFETY_PII_ACTION',
 ] as const;
 
 const originalEnv = Object.fromEntries(trackedEnvKeys.map((key) => [key, process.env[key]])) as Record<
@@ -205,6 +208,73 @@ describe('classifyReplyIntent LLM 调用 (TASK-007, mock callLLM)', () => {
   });
 });
 
+// ── ReplySafetyVerdict parse + reviewGeneratedReplySafety (W0-04) ──
+
+describe('ReplySafetyVerdict parse + reviewGeneratedReplySafety (W0-04)', () => {
+  const parseVerdict = replyIntentTesting.parseReplySafetyVerdict;
+
+  it('parses safe / manual_review / reject verdicts including punctuation and variants', () => {
+    expect(parseVerdict('safe')).toBe('safe');
+    expect(parseVerdict('SAFE.')).toBe('safe');
+    expect(parseVerdict('manual_review')).toBe('manual_review');
+    expect(parseVerdict('manual-review, borderline tone')).toBe('manual_review');
+    expect(parseVerdict('manual review')).toBe('manual_review');
+    expect(parseVerdict('reject')).toBe('reject');
+    expect(parseVerdict('  REJECT!\n')).toBe('reject');
+  });
+
+  it('returns null for unknown labels or user-comment intent tokens', () => {
+    expect(parseVerdict('')).toBeNull();
+    expect(parseVerdict('skip')).toBeNull();
+    expect(parseVerdict('soothe')).toBeNull();
+    expect(parseVerdict('unknown_verdict')).toBeNull();
+  });
+
+  it('builds a dedicated generated-reply safety prompt distinct from user-comment intent classification', () => {
+    const safetyPrompt = replyIntentTesting.buildReplySafetyReviewPrompt();
+    const intentPrompt = replyIntentTesting.buildReplyIntentSystemPrompt();
+    expect(safetyPrompt).not.toBe(intentPrompt);
+    expect(safetyPrompt).toContain('生成回复');
+    expect(safetyPrompt).toContain('safe|manual_review|reject');
+    expect(safetyPrompt).not.toContain('soothe|meme|verify|reject|skip');
+  });
+
+  it('gate=false 短路 null (不调 callLLM)', async () => {
+    const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
+      content: 'reject',
+      provider: 'openai',
+      model: 'gpt-4',
+    });
+    const verdict = await reviewGeneratedReplySafety('你好呀，今天也要开心哦');
+    expect(verdict).toBeNull();
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('gate=true 调用生成回复安全审查提示词并返回解析结论', async () => {
+    process.env.LLM_REVIEW_GATE_ENABLED = 'true';
+    const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
+      content: 'manual_review',
+      provider: 'openai',
+      model: 'gpt-4',
+    });
+    const verdict = await reviewGeneratedReplySafety('这是一条待审回复');
+    expect(verdict).toBe('manual_review');
+    expect(spy).toHaveBeenCalledOnce();
+    const [messages] = spy.mock.calls[0];
+    expect(messages[0]?.role).toBe('system');
+    expect(messages[0]?.content).toBe(replyIntentTesting.buildReplySafetyReviewPrompt());
+    expect(messages[1]).toEqual({ role: 'user', content: '这是一条待审回复' });
+  });
+
+  it('fail-open: reviewGeneratedReplySafety 在 LLM 异常时返回 null', async () => {
+    process.env.LLM_REVIEW_GATE_ENABLED = 'true';
+    vi.spyOn(__llmClientTesting, 'callLLM').mockRejectedValue(new Error('LLM timeout'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const verdict = await reviewGeneratedReplySafety('这是一条待审回复');
+    expect(verdict).toBeNull();
+  });
+});
+
 // ── generator.ts 集成: C-005 规则优先 LLM 加严 ────────────────────
 
 describe('generator generateReplyWithMeta C-005 规则优先 (TASK-007)', () => {
@@ -246,22 +316,19 @@ describe('generator generateReplyWithMeta C-005 规则优先 (TASK-007)', () => 
     expect(__llmClientTesting.callLLM).not.toHaveBeenCalled();
   });
 
-  it('gate=true: 规则 skip → 必跳 (LLM 无权覆盖, 即使 LLM 说 soothe)', async () => {
+  it('gate=true: 规则 skip → 立即短路必跳 (C-005: 0 次 LLM 调用, 即使 LLM 本会说 soothe)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const spy = vi
-      .spyOn(__llmClientTesting, 'callLLM')
-      //第一次 callLLM 是 intent-agent 分类 (system prompt 含 "意图分类器")
-      .mockResolvedValueOnce({
-        content: 'soothe',
-        provider: 'openai',
-        model: 'gpt-4',
-      });
+    const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValueOnce({
+      content: 'soothe',
+      provider: 'openai',
+      model: 'gpt-4',
+    });
     const result = await generateReplyWithMeta(buildParams('广告广告加群'));
     expect(result.provider).toBe('skip');
     expect(result.reply_text).toBe('');
-    // intent-agent 的 callLLM 被调了 (gate=true), 但规则已 skip → 不进入 buildMessages 主路径
-    expect(spy).toHaveBeenCalled();
+    // C-005 严格规则优先: 硬规则命中 skip 必须在 classifyReplyIntent 之前短路，0 次 LLM 调用
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('gate=true: 规则回 + LLM skip → 跳 (LLM 加严)', async () => {
@@ -326,36 +393,43 @@ describe('generator generateReplyWithMeta C-005 规则优先 (TASK-007)', () => 
   });
 });
 
-// ── safety.ts LLM sibling ──────────────────────────────────────────
+// ── safety.ts LLM 生成回复安全审查 sibling (W0-04) ──────────────────
 
-describe('safetyCheck LLM sibling (TASK-007, 非 replacement)', () => {
+describe('safetyCheck LLM 生成回复安全审查 sibling (W0-04, 非用户意图分类器)', () => {
   it('gate=false: byte-for-byte 现有规则行为 (不调 callLLM)', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const spy = vi.spyOn(__llmClientTesting, 'callLLM');
     const [safe, flags] = await safetyCheck('今天天气真好');
     expect(safe).toBe(true);
     expect(spy).not.toHaveBeenCalled();
-    expect((flags as { llm_intent?: string }).llm_intent).toBeUndefined();
+    expect((flags as { llm_safety_verdict?: string }).llm_safety_verdict).toBeUndefined();
   });
 
-  it('gate=true + 规则 ok + LLM skip → manual_review (LLM 加严, 非 replacement)', async () => {
+  it('gate=true + 规则 ok + LLM manual_review → manual_queue (使用生成回复安全审查提示词)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
-      content: 'skip',
+    const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
+      content: 'manual_review',
       provider: 'openai',
       model: 'gpt-4',
     });
     const [safe, flags] = await safetyCheck('今天天气真好');
     expect(safe).toBe(false);
-    const f = flags as { decision: string; reason: string; llm_intent?: string; triggered_rules: string[] };
-    expect(f.decision).toBe('manual_review');
-    expect(f.reason).toBe('llm_intent_skip');
-    expect(f.llm_intent).toBe('skip');
-    expect(f.triggered_rules).toContain('llm_intent_agent');
+    const f = flags as {
+      decision: string;
+      reason: string;
+      llm_safety_verdict?: string;
+      triggered_rules: string[];
+    };
+    expect(f.decision).toBe('manual_queue');
+    expect(f.reason).toBe('llm_safety_manual_review');
+    expect(f.llm_safety_verdict).toBe('manual_review');
+    expect(f.triggered_rules).toContain('llm_safety_review');
+    expect(spy).toHaveBeenCalledOnce();
+    expect(spy.mock.calls[0][0][0]?.content).toBe(replyIntentTesting.buildReplySafetyReviewPrompt());
   });
 
-  it('gate=true + 规则 ok + LLM reject → manual_review', async () => {
+  it('gate=true + 规则 ok + LLM reject → blocked (加严拦截)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
@@ -365,16 +439,23 @@ describe('safetyCheck LLM sibling (TASK-007, 非 replacement)', () => {
     });
     const [safe, flags] = await safetyCheck('今天天气真好');
     expect(safe).toBe(false);
-    const f = flags as { decision: string; reason: string; llm_intent?: string };
-    expect(f.decision).toBe('manual_review');
-    expect(f.reason).toBe('llm_intent_reject');
+    const f = flags as {
+      decision: string;
+      reason: string;
+      llm_safety_verdict?: string;
+      triggered_rules: string[];
+    };
+    expect(f.decision).toBe('blocked');
+    expect(f.reason).toBe('llm_safety_reject');
+    expect(f.llm_safety_verdict).toBe('reject');
+    expect(f.triggered_rules).toContain('llm_safety_review');
   });
 
   it('gate=true + 规则 blocked → 必跳 (LLM 不被调, 规则优先)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
-      content: 'soothe',
+      content: 'safe',
       provider: 'openai',
       model: 'gpt-4',
     });
@@ -388,24 +469,43 @@ describe('safetyCheck LLM sibling (TASK-007, 非 replacement)', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('gate=true + 规则 ok + LLM soothe → 仍 safe (不加严, 记录 llm_intent)', async () => {
+  it('gate=true + 规则 manual_queue (PII) → 短路不调 LLM (规则优先)', async () => {
+    process.env.LLM_REVIEW_GATE_ENABLED = 'true';
+    process.env.SAFETY_ENABLE_KEYWORD_BLACKLIST = 'false';
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const spy = vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
+      content: 'safe',
+      provider: 'openai',
+      model: 'gpt-4',
+    });
+    const [safe, flags] = await safetyCheck('联系邮箱 alice@example.com');
+    expect(safe).toBe(false);
+    const f = flags as { decision: string; triggered_rules: string[] };
+    expect(f.decision).toBe('manual_queue');
+    expect(f.triggered_rules).toContain('pii_detection');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('gate=true + 规则 ok + LLM safe → 保持 safe (记录 llm_safety_verdict)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(__llmClientTesting, 'callLLM').mockResolvedValue({
-      content: 'soothe',
+      content: 'safe',
       provider: 'openai',
       model: 'gpt-4',
     });
     const [safe, flags] = await safetyCheck('今天天气真好');
     expect(safe).toBe(true);
-    expect((flags as { llm_intent?: string }).llm_intent).toBe('soothe');
+    expect((flags as { decision: string; llm_safety_verdict?: string }).decision).toBe('allow');
+    expect((flags as { llm_safety_verdict?: string }).llm_safety_verdict).toBe('safe');
   });
 
   it('gate=true + 规则 ok + LLM fail → fail-open (规则 ok 决策生效, 不阻断)', async () => {
     process.env.LLM_REVIEW_GATE_ENABLED = 'true';
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(__llmClientTesting, 'callLLM').mockRejectedValue(new Error('LLM 500'));
-    const [safe] = await safetyCheck('今天天气真好');
+    const [safe, flags] = await safetyCheck('今天天气真好');
     expect(safe).toBe(true);
+    expect((flags as { llm_safety_verdict?: string }).llm_safety_verdict).toBeUndefined();
   });
 });

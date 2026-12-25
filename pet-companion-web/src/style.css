@@ -1010,6 +1010,61 @@ body {
   border-radius: 999px 999px 4px 4px;
 }
 
+.pet-avatar[data-mood='calm']:not([data-degraded='true']) {
+  background:
+    radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.96), rgba(255, 255, 255, 0) 44%),
+    linear-gradient(160deg, rgba(24, 132, 120, 0.9), rgba(92, 166, 152, 0.88));
+  animation: companion-breathe 5.8s ease-in-out infinite;
+}
+
+.pet-avatar[data-mood='calm']:not([data-degraded='true'])::before,
+.pet-avatar[data-mood='calm']:not([data-degraded='true'])::after {
+  background: linear-gradient(180deg, rgba(24, 132, 120, 0.88), rgba(133, 198, 184, 0.9));
+}
+
+.pet-avatar[data-mood='calm']:not([data-degraded='true']) .pet-eye {
+  height: 7px;
+  margin-top: 2px;
+  border-radius: 999px 999px 2px 2px;
+}
+
+.pet-avatar[data-mood='calm']:not([data-degraded='true']) .pet-mouth {
+  width: 20px;
+  height: 7px;
+  border-radius: 0 0 14px 14px;
+}
+
+.pet-avatar[data-mood='alert']:not([data-degraded='true']) {
+  background:
+    radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.98), rgba(255, 255, 255, 0) 42%),
+    linear-gradient(155deg, rgba(240, 132, 46, 0.94), rgba(14, 122, 118, 0.92));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.6),
+    0 0 0 3px rgba(245, 163, 56, 0.24),
+    0 14px 26px rgba(16, 42, 60, 0.16);
+  animation: companion-breathe 3.2s ease-in-out infinite;
+}
+
+.pet-avatar[data-mood='alert']:not([data-degraded='true'])::before {
+  transform: translateY(-4px) rotate(-5deg);
+}
+
+.pet-avatar[data-mood='alert']:not([data-degraded='true'])::after {
+  transform: translateY(-4px) rotate(5deg);
+}
+
+.pet-avatar[data-mood='alert']:not([data-degraded='true']) .pet-eye {
+  width: 11px;
+  height: 14px;
+  border-radius: 999px;
+}
+
+.pet-avatar[data-mood='alert']:not([data-degraded='true']) .pet-mouth {
+  width: 14px;
+  height: 9px;
+  border-radius: 0 0 10px 10px;
+}
+
 .pet-avatar[data-mood='sleepy'] .pet-eye,
 .pet-avatar[data-degraded='true'] .pet-eye {
   height: 4px;

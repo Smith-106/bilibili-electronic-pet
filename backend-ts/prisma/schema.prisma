@@ -23,6 +23,7 @@ model Comment {
 
   @@index([platform])
   @@index([comment_id])
+  @@index([created_at])
   @@index([video_id, created_at])
   @@map("comments")
 }
@@ -130,7 +131,6 @@ model RoleCard {
   created_at    DateTime @default(now())
   updated_at    DateTime @default(now())
 
-  @@index([key])
   @@index([enabled])
   @@index([is_active])
   @@map("role_cards")
@@ -180,6 +180,7 @@ model ObservabilityEvent {
   // PERF-002: behavior_anomaly count 查询 where (error_subclass, created_at>=windowStart) 复合索引,
   // 避免 full scan over error_subclass 行 (isBehaviorAnomalyCountZero readiness gate 热路径).
   @@index([error_subclass, created_at])
+  @@index([event_type, created_at])
   @@map("observability_events")
 }
 
@@ -204,14 +205,14 @@ model BilibiliCredential {
 model BilibiliVideo {
   id               Int       @id @default(autoincrement())
   bvid             String    @unique
-  aid              Int?
+  aid              BigInt?
   title            String?
-  owner_mid        Int?
+  owner_mid        BigInt?
   poll_enabled     Boolean   @default(false)
   last_polled_at   DateTime?
   last_poll_status String?
   last_poll_error  String?
-  last_rpid        Int       @default(0)
+  last_rpid        BigInt    @default(0)
   created_at       DateTime  @default(now())
   updated_at       DateTime  @default(now())
 

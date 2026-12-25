@@ -29,7 +29,22 @@ import {
   createCommentIngestHelpers,
   isPassiveResponseEligible,
 } from '../src/server/comment-ingest.js';
+import {
+  replayPendingCommentBacklog,
+  startCommentBacklogReplayer,
+} from '../src/services/backlog-replayer.js';
 import type { InteractionEvent } from '../src/server/contracts.js';
+
+const trackedEnvKeys = [
+  'PASSIVE_RESPONSE_GATE_ENABLED',
+  'COMPLIANCE_MODE',
+  'WORKER_MAX_RETRIES',
+  'WORKER_RETRY_BACKOFF',
+  'WORKER_RETRY_JITTER',
+  'BACKLOG_REPLAY_BATCH_SIZE',
+  'BACKLOG_REPLAY_MAX_ATTEMPTS',
+  'BACKLOG_REPLAY_INTERVAL_SECONDS',
+] as const;
 
 type FakePrisma = ReturnType<typeof buildPrisma>;
 
@@ -40,6 +55,7 @@ function buildPrisma() {
     },
     commentQueueBacklog: {
       findUnique: vi.fn(),
+      findMany: vi.fn(),
       upsert: vi.fn(),
       update: vi.fn(),
     },
@@ -84,23 +100,20 @@ function buildDeps(prisma: FakePrisma, overrides: Record<string, unknown> = {}) 
 }
 
 describe('comment ingest helper coverage', () => {
-  let previousPassiveGate: string | undefined;
-  let previousComplianceMode: string | undefined;
+  const savedEnv: Partial<Record<(typeof trackedEnvKeys)[number], string | undefined>> = {};
 
   beforeEach(async () => {
     await closeCommentEventQueue();
     vi.clearAllMocks();
-    previousPassiveGate = process.env.PASSIVE_RESPONSE_GATE_ENABLED;
-    previousComplianceMode = process.env.COMPLIANCE_MODE;
+    for (const key of trackedEnvKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
     // The coverage suite exercises queue / backlog mechanics, NOT the passive-response
     // gate (TASK-003). Disable the gate so the default 'hello' content still enqueues,
     // keeping these tests focused on their original assertions. The gate itself is
     // exercised by the dedicated 'passive response gate (TASK-003)' describe below.
     process.env.PASSIVE_RESPONSE_GATE_ENABLED = 'false';
-    // TASK-003/G3: clear COMPLIANCE_MODE so a leaked 'passive' value cannot force the
-    // gate back on (compliance overrides PASSIVE_RESPONSE_GATE_ENABLED=false) and break
-    // the queue / backlog mechanics cases that expect all comments to enqueue.
-    delete process.env.COMPLIANCE_MODE;
     createCommentEventQueueMock.mockReturnValue({
       name: 'comment-event',
       close: vi.fn(async () => undefined),
@@ -112,15 +125,13 @@ describe('comment ingest helper coverage', () => {
 
   afterEach(async () => {
     await closeCommentEventQueue();
-    if (previousPassiveGate === undefined) {
-      delete process.env.PASSIVE_RESPONSE_GATE_ENABLED;
-    } else {
-      process.env.PASSIVE_RESPONSE_GATE_ENABLED = previousPassiveGate;
-    }
-    if (previousComplianceMode === undefined) {
-      delete process.env.COMPLIANCE_MODE;
-    } else {
-      process.env.COMPLIANCE_MODE = previousComplianceMode;
+    for (const key of trackedEnvKeys) {
+      const prev = savedEnv[key];
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
     }
   });
 
@@ -523,13 +534,36 @@ describe('comment ingest helper coverage', () => {
       'comment-event:bilibili:',
       {
         attempts: 3,
-        backoff: { type: 'exponential', delay: 5000 },
+        backoff: { type: 'exponential', delay: 2000, jitter: 0.5 },
       },
     );
     expect(closeMock).not.toHaveBeenCalled();
 
     await expect(closeCommentEventQueue()).resolves.toBeUndefined();
     expect(closeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires WORKER_MAX_RETRIES, WORKER_RETRY_BACKOFF, and WORKER_RETRY_JITTER into enqueueCommentEventJob (W1-01)', async () => {
+    process.env.WORKER_MAX_RETRIES = '5';
+    process.env.WORKER_RETRY_BACKOFF = '6';
+    process.env.WORKER_RETRY_JITTER = 'false';
+
+    const helpers = createCommentIngestHelpers(buildDeps(buildPrisma()));
+    const result = await helpers.enqueueCommentEventJob({
+      comment_id: 'c-retry-env',
+      platform: 'bilibili',
+    });
+
+    expect(result).toEqual({ queued: true });
+    expect(tryEnqueueTaskMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'comment-event' }),
+      { comment_id: 'c-retry-env', platform: 'bilibili' },
+      'comment-event:bilibili:c-retry-env',
+      {
+        attempts: 5,
+        backoff: { type: 'exponential', delay: 6000 },
+      },
+    );
   });
 
   it('reuses a single comment-event BullMQ queue instance across enqueue calls until closed (IMP-H17)', async () => {
@@ -746,7 +780,7 @@ describe('passive response gate (TASK-003)', () => {
     expect(recordObservabilityEventMock).toHaveBeenCalledWith(
       expect.objectContaining({
         event_type: 'passive_response_gate',
-        status: 'rejected',
+        status: 'gated_out',
         metadata: expect.objectContaining({ reason: 'no_trigger' }),
       }),
     );
@@ -780,5 +814,300 @@ describe('passive response gate (TASK-003)', () => {
     expect(isPassiveResponseEligible('@someone_else 你好', 'biliBot').eligible).toBe(true);
     expect(isPassiveResponseEligible('没有任何触发词', 'biliBot').eligible).toBe(false);
     expect(isPassiveResponseEligible('content', null).eligible).toBe(false); // no persona, no keyword
+  });
+
+  it('enforces the passive compliance gate on duplicate/replayed comments with pending backlog (W1-01)', async () => {
+    const prisma = buildPrisma();
+    prisma.comment.create.mockRejectedValue(new Error('UNIQUE constraint failed'));
+    prisma.commentQueueBacklog.findUnique.mockResolvedValue({
+      id: 42,
+      status: 'pending_requeue',
+      payload_json: JSON.stringify({ content: '今天天气不错', platform: 'qq' }),
+    });
+    const deps = buildDeps(prisma);
+    const helpers = createCommentIngestHelpers(deps);
+
+    const gatedResult = await helpers.ingestInteractionEvent({
+      event: buildInteractionEvent({ content: { text: '今天天气不错' } }),
+      source: 'qq-sidecar',
+    });
+
+    expect(gatedResult).toEqual({
+      ok: true,
+      queued: false,
+      message: 'not_passive_eligible',
+      comment_id: 'comment-1',
+      trace_id: 'trace-input',
+    });
+    expect(tryEnqueueTaskMock).not.toHaveBeenCalled();
+    expect(recordObservabilityEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event_type: 'passive_response_gate',
+        status: 'gated_out',
+        metadata: expect.objectContaining({ reason: 'no_trigger', replay: true }),
+      }),
+    );
+    expect(deps.writeAuditLog).toHaveBeenCalledWith(
+      prisma,
+      expect.objectContaining({
+        action: 'comment_ingest_recovery',
+        status: 'gated_out',
+        payload: expect.objectContaining({ backlog_id: 42, gate_reason: 'no_trigger' }),
+      }),
+    );
+
+    // Even if PASSIVE_RESPONSE_GATE_ENABLED=false, COMPLIANCE_MODE=passive still blocks replay.
+    vi.clearAllMocks();
+    process.env.PASSIVE_RESPONSE_GATE_ENABLED = 'false';
+    process.env.COMPLIANCE_MODE = 'passive';
+    prisma.comment.create.mockRejectedValue(new Error('UNIQUE constraint failed'));
+    prisma.commentQueueBacklog.findUnique.mockResolvedValue({
+      id: 42,
+      status: 'pending_requeue',
+      payload_json: JSON.stringify({ content: '今天天气不错', platform: 'qq' }),
+    });
+    const complianceGated = await helpers.ingestInteractionEvent({
+      event: buildInteractionEvent({ content: { text: '今天天气不错' } }),
+      source: 'qq-sidecar',
+    });
+    expect(complianceGated).toMatchObject({ ok: true, queued: false, message: 'not_passive_eligible' });
+    expect(tryEnqueueTaskMock).not.toHaveBeenCalled();
+
+    // Eligible replayed comment (@self or trigger keyword) still recovers cleanly.
+    vi.clearAllMocks();
+    prisma.comment.create.mockRejectedValue(new Error('UNIQUE constraint failed'));
+    prisma.commentQueueBacklog.findUnique
+      .mockResolvedValueOnce({
+        id: 42,
+        status: 'pending_requeue',
+        payload_json: JSON.stringify({ content: '请问怎么用', platform: 'qq' }),
+      })
+      .mockResolvedValueOnce({
+        id: 42,
+        status: 'pending_requeue',
+        payload_json: '{}',
+      });
+    prisma.commentQueueBacklog.update.mockResolvedValue({ id: 42 });
+    tryEnqueueTaskMock.mockResolvedValue({ queued: true });
+    const recovered = await helpers.ingestInteractionEvent({
+      event: buildInteractionEvent({ content: { text: '请问怎么用' } }),
+      source: 'qq-sidecar',
+    });
+    expect(recovered).toMatchObject({ ok: true, queued: true, message: 'requeued_from_backlog' });
+    expect(tryEnqueueTaskMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CommentQueueBacklog replayPendingCommentBacklog (W1-01)', () => {
+  const savedEnv: Partial<Record<(typeof trackedEnvKeys)[number], string | undefined>> = {};
+
+  beforeEach(async () => {
+    await closeCommentEventQueue();
+    vi.clearAllMocks();
+    for (const key of trackedEnvKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    recordObservabilityEventMock.mockResolvedValue(undefined);
+    createCommentEventQueueMock.mockReturnValue({
+      name: 'comment-event',
+      close: vi.fn(async () => undefined),
+    });
+    tryEnqueueTaskMock.mockResolvedValue({ queued: true });
+  });
+
+  afterEach(async () => {
+    await closeCommentEventQueue();
+    for (const key of trackedEnvKeys) {
+      const prev = savedEnv[key];
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
+    }
+  });
+
+  it('queries bounded pending_requeue rows oldest-first, requeues recovered rows, and dead-letters rows exceeding maxAttempts', async () => {
+    const fixedNow = new Date('2026-12-25T12:30:00.000Z');
+    const prisma = buildPrisma();
+    prisma.commentQueueBacklog.findMany.mockResolvedValue([
+      {
+        id: 1,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-ok',
+        comment_id: 'c-ok',
+        source: 'poller',
+        payload_json: JSON.stringify({ comment_id: 'c-ok', platform: 'bilibili', content: '请问', trace_id: 't-ok' }),
+        status: 'pending_requeue',
+        last_error: 'queue_timeout',
+        queue_attempts: 1,
+      },
+      {
+        id: 2,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-retry',
+        comment_id: 'c-retry',
+        source: 'poller',
+        payload_json: JSON.stringify({ comment_id: 'c-retry', platform: 'bilibili', content: '请问', trace_id: 't-retry' }),
+        status: 'pending_requeue',
+        last_error: 'redis_down',
+        queue_attempts: 2,
+      },
+      {
+        id: 3,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-dead',
+        comment_id: 'c-dead',
+        source: 'poller',
+        payload_json: JSON.stringify({ comment_id: 'c-dead', platform: 'bilibili', content: '请问', trace_id: 't-dead' }),
+        status: 'pending_requeue',
+        last_error: 'redis_down',
+        queue_attempts: 4,
+      },
+      {
+        id: 4,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-corrupt',
+        comment_id: 'c-corrupt',
+        source: 'poller',
+        payload_json: '{bad json',
+        status: 'pending_requeue',
+        last_error: 'redis_down',
+        queue_attempts: 1,
+      },
+      {
+        id: 5,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-already-max',
+        comment_id: 'c-already-max',
+        source: 'poller',
+        payload_json: JSON.stringify({ comment_id: 'c-already-max', platform: 'bilibili', content: '请问' }),
+        status: 'pending_requeue',
+        last_error: 'redis_down',
+        queue_attempts: 5,
+      },
+    ]);
+    prisma.commentQueueBacklog.update.mockResolvedValue({});
+
+    const enqueueMock = vi
+      .fn()
+      .mockResolvedValueOnce({ queued: true })
+      .mockResolvedValueOnce({ queued: false, error: 'redis_still_down' })
+      .mockResolvedValueOnce({ queued: false, error: 'redis_still_down' });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const summary = await replayPendingCommentBacklog({
+      batchSize: 10,
+      maxAttempts: 5,
+      prismaClient: prisma as never,
+      enqueue: enqueueMock,
+      now: () => fixedNow,
+    });
+    warnSpy.mockRestore();
+
+    expect(prisma.commentQueueBacklog.findMany).toHaveBeenCalledWith({
+      where: { status: 'pending_requeue' },
+      orderBy: { created_at: 'asc' },
+      take: 10,
+    });
+    expect(summary).toEqual({
+      scanned: 5,
+      requeued: 1,
+      failed: 1,
+      deadLettered: 3,
+      gatedOut: 0,
+    });
+
+    // Row 1 recovered -> status 'requeued', recovered_at set, queue_attempts incremented
+    expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+      where: { id: 1 },
+      data: expect.objectContaining({
+        status: 'requeued',
+        last_error: null,
+        recovered_at: fixedNow,
+        queue_attempts: { increment: 1 },
+      }),
+    });
+    // Row 2 failed below maxAttempts (2+1=3 < 5) -> stays pending_requeue
+    expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+      where: { id: 2 },
+      data: expect.objectContaining({
+        status: 'pending_requeue',
+        last_error: 'redis_still_down',
+        queue_attempts: { increment: 1 },
+      }),
+    });
+    // Row 3 failed reaching maxAttempts (4+1=5 >= 5) -> moved to dead_letter
+    expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+      where: { id: 3 },
+      data: expect.objectContaining({
+        status: 'dead_letter',
+        last_error: 'redis_still_down',
+        queue_attempts: { increment: 1 },
+      }),
+    });
+    // Row 4 invalid JSON -> dead_letter immediately without enqueue
+    expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+      where: { id: 4 },
+      data: expect.objectContaining({
+        status: 'dead_letter',
+        last_error: 'invalid_payload_json',
+      }),
+    });
+    // Row 5 already at queue_attempts=5 -> dead_letter without calling enqueue
+    expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+      where: { id: 5 },
+      data: expect.objectContaining({
+        status: 'dead_letter',
+      }),
+    });
+    expect(enqueueMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('gates out non-passive backlog rows under COMPLIANCE_MODE=passive and supports scheduler handle stop', async () => {
+    process.env.COMPLIANCE_MODE = 'passive';
+    const prisma = buildPrisma();
+    prisma.commentQueueBacklog.findMany.mockResolvedValue([
+      {
+        id: 21,
+        platform: 'bilibili',
+        canonical_comment_id: 'bilibili:c-passive-block',
+        comment_id: 'c-passive-block',
+        source: 'poller',
+        payload_json: JSON.stringify({ comment_id: 'c-passive-block', content: '普通评论无触发词' }),
+        status: 'pending_requeue',
+        last_error: 'redis_down',
+        queue_attempts: 1,
+      },
+    ]);
+    prisma.commentQueueBacklog.update.mockResolvedValue({});
+    const enqueueMock = vi.fn().mockResolvedValue({ queued: true });
+
+    const handle = startCommentBacklogReplayer({
+      intervalMs: 60_000,
+      prismaClient: prisma as never,
+      enqueue: enqueueMock,
+    });
+    try {
+      const summary = await handle.runOnce();
+      expect(summary).toEqual({
+        scanned: 1,
+        requeued: 0,
+        failed: 0,
+        deadLettered: 0,
+        gatedOut: 1,
+      });
+      expect(enqueueMock).not.toHaveBeenCalled();
+      expect(prisma.commentQueueBacklog.update).toHaveBeenCalledWith({
+        where: { id: 21 },
+        data: expect.objectContaining({
+          status: 'gated_out',
+          last_error: 'compliance_mode_passive',
+        }),
+      });
+    } finally {
+      handle.stop();
+    }
   });
 });

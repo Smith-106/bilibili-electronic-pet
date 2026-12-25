@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { companionFeedMock, publishIntentWithResultMock } = vi.hoisted(() => ({
+const { companionFeedMock, publishIntentWithResultMock, rememberReplyPhraseMock } = vi.hoisted(() => ({
   companionFeedMock: vi.fn(),
   publishIntentWithResultMock: vi.fn(),
+  rememberReplyPhraseMock: vi.fn(),
 }));
 
 vi.mock('../src/app/memory/companion-feed.js', () => ({
   upsertCompanionFeedItem: companionFeedMock,
+}));
+
+vi.mock('../src/services/dedupe.js', () => ({
+  rememberReplyPhrase: rememberReplyPhraseMock,
 }));
 
 vi.mock('../src/services/publisher.js', () => ({
@@ -85,6 +90,7 @@ describe('comment job action helpers', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     companionFeedMock.mockResolvedValue(undefined);
+    rememberReplyPhraseMock.mockResolvedValue(undefined);
     publishIntentWithResultMock.mockResolvedValue([
       true,
       'webhook_published',
@@ -300,14 +306,8 @@ describe('comment job action helpers', () => {
       publish_reason: 'webhook_published',
       new_rpid: 'remote-1',
     });
-    expect(prisma.userState.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { user_id: 'user-1' },
-        update: expect.objectContaining({
-          recent_phrases: expect.stringContaining('approved reply'),
-        }),
-      }),
-    );
+    expect(rememberReplyPhraseMock).toHaveBeenCalledWith('user-1', 'approved reply');
+    expect(prisma.userState.upsert).not.toHaveBeenCalled();
     expect(companionFeedMock).toHaveBeenCalledWith(
       expect.objectContaining({
         itemKey: 'signal:approval-latest',
@@ -387,14 +387,7 @@ describe('comment job action helpers', () => {
       approved: true,
       publish_reason: 'local_only',
     });
-    expect(prisma.userState.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: {
-          user_id: 'user-1',
-          recent_phrases: JSON.stringify({ phrases: ['job reply'] }),
-        },
-      }),
-    );
+    expect(rememberReplyPhraseMock).toHaveBeenCalledWith('user-1', 'job reply');
   });
 
   it('publishes qq private approvals without user metadata and ignores feed failures', async () => {
@@ -432,25 +425,22 @@ describe('comment job action helpers', () => {
         }),
       }),
     );
-    expect(prisma.userState.findUnique).not.toHaveBeenCalled();
+    expect(rememberReplyPhraseMock).not.toHaveBeenCalled();
     expect(companionFeedMock).toHaveBeenCalledTimes(1);
   });
 
-  it('normalizes non-array user phrases and ignores user state failures', async () => {
+  it('delegates reply phrase recording to rememberReplyPhrase and tolerates failures', async () => {
     const { deps, prisma } = buildDeps();
     prisma.replyJob.findUnique
-      .mockResolvedValueOnce(buildReplyJob({ reply_text: 'first reply' }))
+      .mockResolvedValueOnce(buildReplyJob({ reply_text: 'first reply', risk_flags: 'not-valid-json{' }))
       .mockResolvedValueOnce(buildReplyJob({ reply_text: 'second reply' }));
     prisma.comment.findUnique.mockResolvedValue(buildComment());
     prisma.replyJob.update.mockResolvedValue({
       id: 1,
       published_at: new Date('2026-03-07T01:00:00.000Z'),
     });
-    prisma.userState.findUnique
-      .mockResolvedValueOnce({
-        user_id: 'user-1',
-        recent_phrases: { phrases: 'not-an-array' },
-      })
+    rememberReplyPhraseMock
+      .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('state offline'));
     const helpers = createCommentJobActionHelpers(deps);
 
@@ -458,17 +448,13 @@ describe('comment job action helpers', () => {
       ok: true,
       status: 'published',
     });
-    expect(prisma.userState.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        update: { recent_phrases: JSON.stringify({ phrases: ['first reply'] }) },
-      }),
-    );
+    expect(rememberReplyPhraseMock).toHaveBeenNthCalledWith(1, 'user-1', 'first reply');
 
     await expect(helpers.approveJob({ jobId: 1 })).resolves.toMatchObject({
       ok: true,
       status: 'published',
     });
-    expect(prisma.userState.upsert).toHaveBeenCalledTimes(1);
+    expect(rememberReplyPhraseMock).toHaveBeenNthCalledWith(2, 'user-1', 'second reply');
     expect(deps.writeAuditLog).toHaveBeenLastCalledWith(
       prisma,
       expect.objectContaining({
@@ -575,7 +561,7 @@ describe('comment job action helpers', () => {
     const result = await helpers.approveJobsBatch({ jobIds: [1, 2] });
 
     expect(result).toEqual({
-      ok: true,
+      ok: false,
       summary: { total: 2, success: 1, failed: 1 },
       results: [
         { job_id: 1, ok: true, status: 'published' },

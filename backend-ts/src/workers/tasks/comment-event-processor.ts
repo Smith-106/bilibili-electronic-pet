@@ -6,8 +6,19 @@
  */
 
 import { Job } from 'bullmq';
+import { parseEnvBoolean } from '../../lib/env-parse.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from '../errors.js';
-import { checkPersonaRateLimit, resolvePersonaIdForRateLimit } from '../../services/persona-token-bucket.js';
+import {
+  checkPersonaRateLimit,
+  peekPersonaRateLimit,
+  resolvePersonaIdForRateLimit,
+} from '../../services/persona-token-bucket.js';
+import { resolveEffectivePublisherMode } from '../../services/publisher-mode.js';
+import {
+  getRoleProfileOverride,
+  getStyleProfileOverride,
+  refreshRuntimeProfilesIfStale,
+} from '../../services/runtime-profiles.js';
 import type { WorkerServices } from '../../services/interfaces.js';
 import {
   buildInteractionEventFromPayload,
@@ -20,6 +31,18 @@ import { createLogger } from '../../lib/logger.js';
 
 const log = createLogger('comment-event-processor');
 
+function isLivePublishMode(): boolean {
+  const rawMode = (process.env.PUBLISHER_MODE || '').trim().toLowerCase();
+  if (rawMode === 'dry_run') {
+    return false;
+  }
+  if (rawMode === 'gateway' || rawMode === 'native_bilibili') {
+    return true;
+  }
+  const effectiveMode = resolveEffectivePublisherMode();
+  return effectiveMode === 'real_publish' || effectiveMode === 'webhook';
+}
+
 export async function processCommentEventJob(job: Job<CommentEventPayload>, services: WorkerServices) {
   const startedAt = Date.now();
   const traceId = services.ensureTraceId(job.data.trace_id);
@@ -30,14 +53,14 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     services,
   });
 
-  if (services.killSwitch) {
+  if (services.killSwitch || parseEnvBoolean(process.env.KILL_SWITCH, false)) {
     log.warn('worker_kill_switch_enabled', {
       trace_id: traceId,
       comment_id: job.data.comment_id,
       status: 'kill_switch_enabled',
     });
     obs.finishObservability('kill_switch_enabled');
-    return { ok: false, reason: 'kill_switch_enabled', trace_id: traceId };
+    throw new NonRetryableWorkerError('kill_switch_enabled');
   }
 
   if (!job.data.comment_id) {
@@ -73,6 +96,19 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     metadata: { force_long: job.data.force_long || false },
   });
 
+  await refreshRuntimeProfilesIfStale();
+  const sharedStyleOverride = getStyleProfileOverride();
+  const effectiveStyleProfile =
+    job.data.style_profile ||
+    (sharedStyleOverride && sharedStyleOverride !== 'auto' ? sharedStyleOverride : undefined);
+  const sharedRoleOverride = getRoleProfileOverride();
+  const effectiveRoleProfile =
+    job.data.role_profile && job.data.role_profile !== 'auto'
+      ? job.data.role_profile
+      : sharedRoleOverride && sharedRoleOverride !== 'auto'
+        ? sharedRoleOverride
+        : services.roleProfileDefault;
+
   const [should, styleMode, lengthMode] = await services.shouldReplyForInteraction({
     interaction: {
       ...interaction,
@@ -90,7 +126,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
       },
     },
     forceLong: job.data.force_long,
-    styleProfile: job.data.style_profile,
+    styleProfile: effectiveStyleProfile,
     roleProfile: job.data.role_profile,
     roleCardKey: job.data.role_card_key,
   });
@@ -115,6 +151,32 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     return { ok: true, status: 'skipped', trace_id: traceId };
   }
 
+  let preResolvedRateLimitPersonaId: string | null | undefined;
+  if (isLivePublishMode()) {
+    preResolvedRateLimitPersonaId = await resolvePersonaIdForRateLimit(job.data.persona_id);
+    const preRateLimit = peekPersonaRateLimit(preResolvedRateLimitPersonaId);
+    if (!preRateLimit.allowed) {
+      log.warn('worker_persona_rate_limited', {
+        trace_id: traceId,
+        comment_id: comment.comment_id,
+        persona_id: preResolvedRateLimitPersonaId,
+        reason: preRateLimit.reason,
+        stage: 'pre_generation',
+        status: 'rate_limited_retryable',
+      });
+
+      obs.finishObservability('rate_limited_retryable', {
+        metadata: {
+          persona_id: preResolvedRateLimitPersonaId,
+          reason: preRateLimit.reason,
+          stage: 'pre_generation',
+        },
+      });
+
+      throw new RetryableWorkerError('rate_limited_retryable');
+    }
+  }
+
   const enrichment = await enrichCommentContext({
     contentQuery: comment.content || '',
     commentId: job.data.comment_id,
@@ -131,16 +193,36 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     knowledge_context: enrichment.knowledgeContext,
     search_context: enrichment.searchContext,
     memory_context: enrichment.memoryContext,
-    role_profile:
-      job.data.role_profile && job.data.role_profile !== 'auto'
-        ? job.data.role_profile
-        : services.roleProfileDefault,
+    role_profile: effectiveRoleProfile,
     role_card: enrichment.explicitRoleCard,
     active_role_card: enrichment.activeRoleCard,
   });
 
   const replyText = generation.reply_text;
   const generationFlags = buildGenerationFlags(enrichment, generation);
+
+  if (generation.provider === 'skip' || !replyText?.trim()) {
+    const skipReason = generation.provider === 'skip' ? 'generator_skip' : 'empty_reply';
+    await finalizeCommentJobOutcome({
+      services,
+      obs,
+      traceId,
+      platform,
+      comment,
+      status: 'skipped',
+      styleMode,
+      lengthMode,
+      replyText: null,
+      riskFlags: { ...generationFlags, reason: skipReason },
+      attempts: 0,
+      publishedAt: null,
+      obsMetadata: { reason: skipReason },
+      signalKey: 'signal:job-skipped',
+      signalContent: `Skipped reply publishing for comment ${comment.comment_id} because generation returned ${skipReason}.`,
+      signalExtra: { reason: skipReason },
+    });
+    return { ok: true, status: 'skipped', trace_id: traceId };
+  }
 
   if (comment.user_id && (await services.isRecentDuplicate(comment.user_id, replyText))) {
     await finalizeCommentJobOutcome({
@@ -204,7 +286,10 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     };
   }
 
-  const rateLimitPersonaId = await resolvePersonaIdForRateLimit(job.data.persona_id);
+  const rateLimitPersonaId =
+    preResolvedRateLimitPersonaId !== undefined
+      ? preResolvedRateLimitPersonaId
+      : await resolvePersonaIdForRateLimit(job.data.persona_id);
   const rateLimitDecision = checkPersonaRateLimit(rateLimitPersonaId);
   if (!rateLimitDecision.allowed) {
     log.warn('worker_persona_rate_limited', {
@@ -254,6 +339,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   });
 
   const status = published ? 'published' : 'manual_queue';
+  const effectivePublishedAt = published ? publishedAt : null;
   const jobRiskFlags: Record<string, unknown> = {
     ...generationFlags,
     publish_reason: publishReason,
@@ -276,7 +362,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
     replyText,
     riskFlags: jobRiskFlags,
     attempts: 1,
-    publishedAt,
+    publishedAt: effectivePublishedAt,
     logExtra: { publish_reason: publishReason },
     obsMetadata: { publish_reason: publishReason },
     signalKey: published ? 'signal:publish-latest' : 'signal:manual-queue-latest',
@@ -293,7 +379,7 @@ export async function processCommentEventJob(job: Job<CommentEventPayload>, serv
   return {
     ok: true,
     status,
-    published_at: publishedAt?.toISOString() || null,
+    published_at: effectivePublishedAt?.toISOString() || null,
     trace_id: traceId,
   };
 }

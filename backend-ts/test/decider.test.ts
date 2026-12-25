@@ -4,7 +4,8 @@ const { __deciderTesting, shouldReplyForInteraction, shouldReply } = await impor
   '../src/services/decider.js'
 );
 
-const { samplePoisson, shouldReplyPoisson, getCurrentReplyState, loadReplyRules } = __deciderTesting;
+const { samplePoisson, shouldReplyPoisson, getCurrentReplyState, loadReplyRules, calculateEffectivePoissonLambda } =
+  __deciderTesting;
 
 const trackedEnvKeys = [
   'REPLY_BASE_PROBABILITY',
@@ -244,5 +245,110 @@ describe('loadReplyRules isolation and boundary guards (IMP-H08)', () => {
     expect(rules.poissonStates.active.lambda).toBe(0);
     expect(rules.poissonStates.drowsy.lambda).toBe(0);
     expect(rules.poissonStates.quiet.lambda).toBe(0);
+  });
+
+  it('preserves default RAMPUP_FIRST_DAY_FACTOR = 0.1 guardrail when unset', () => {
+    process.env.REPLY_BASE_PROBABILITY = '0.7';
+    const rules = loadReplyRules();
+    expect(rules.baseReplyProbability).toBeCloseTo(0.07, 6);
+  });
+});
+
+describe('W2-01 timing engine math fixes (stateTransitionJitter & Poisson content modulation)', () => {
+  it('stateTransitionJitter genuinely perturbs slot transitions instead of algebraic no-op', () => {
+    const baseRules = loadReplyRules();
+    const zeroJitterRules = { ...baseRules, stateTransitionJitter: 0 };
+    const highJitterRules = { ...baseRules, stateTransitionJitter: 0.4 };
+    const slotMs = baseRules.stateDriftIntervalMinutes * 60 * 1000;
+
+    let flippedCount = 0;
+    let activeWithJitter = 0;
+    let totalNonQuiet = 0;
+
+    for (let i = 0; i < 400; i++) {
+      const date = new Date(Date.UTC(2026, 5, 8, 4, 0, 0) + i * slotMs);
+      const s0 = getCurrentReplyState(zeroJitterRules, date);
+      const sj = getCurrentReplyState(highJitterRules, date);
+      if (s0 === 'quiet') continue;
+      totalNonQuiet += 1;
+      if (sj === 'active') activeWithJitter += 1;
+      if (s0 !== sj) flippedCount += 1;
+    }
+
+    expect(totalNonQuiet).toBeGreaterThan(200);
+    // Genuine perturbation: non-zero significant fraction of slots flip when jitter rises 0 -> 0.4
+    expect(flippedCount).toBeGreaterThan(20);
+    // Symmetric around 0.5: active ratio remains balanced
+    const activeRatio = activeWithJitter / totalNonQuiet;
+    expect(activeRatio).toBeGreaterThan(0.35);
+    expect(activeRatio).toBeLessThan(0.65);
+  });
+
+  it('preserves keyword boost, block keyword penalty, and comment length penalty in Poisson mode', async () => {
+    process.env.REPLY_BASE_PROBABILITY = '0.5';
+    process.env.RAMPUP_FIRST_DAY_FACTOR = '1';
+    const rules = loadReplyRules();
+
+    const baseLambda = calculateEffectivePoissonLambda('active', rules.baseReplyProbability, rules);
+    expect(baseLambda).toBeCloseTo(rules.poissonStates.active.lambda, 6);
+
+    const boostedLambda = calculateEffectivePoissonLambda('active', rules.baseReplyProbability + 0.2, rules);
+    const blockedLambda = calculateEffectivePoissonLambda('active', 0, rules);
+    const shortPenaltyLambda = calculateEffectivePoissonLambda('active', rules.baseReplyProbability * 0.5, rules);
+
+    expect(boostedLambda).toBeGreaterThan(baseLambda);
+    expect(shortPenaltyLambda).toBeLessThan(baseLambda);
+    expect(shortPenaltyLambda).toBeGreaterThan(0);
+    expect(blockedLambda).toBe(0);
+
+    // End-to-end deterministic checks in Poisson mode (shouldReplyPoisson returns true iff u > exp(-lambda) = 1 - p_eff):
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-08T04:00:00.000Z'));
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    const activeState = getCurrentReplyState(rules, new Date());
+    const neutralLambda = calculateEffectivePoissonLambda(activeState, rules.baseReplyProbability, rules);
+    const stateBoostedLambda = calculateEffectivePoissonLambda(
+      activeState,
+      rules.baseReplyProbability + rules.keywordBoostProbability,
+      rules,
+    );
+    const neutralL = Math.exp(-neutralLambda);
+    const stateBoostedL = Math.exp(-stateBoostedLambda);
+
+    // Pick u strictly between stateBoostedL and neutralL -> neutral skips, trigger keyword replies!
+    const midU = (stateBoostedL + neutralL) / 2;
+    vi.spyOn(Math, 'random').mockReturnValue(midU);
+    const [neutralReply] = await shouldReplyForInteraction({
+      interaction: buildInteraction('普通评论内容'),
+      styleProfile: 'doro',
+    });
+    const [triggerReply] = await shouldReplyForInteraction({
+      interaction: buildInteraction('请问这个怎么配置'),
+      styleProfile: 'doro',
+    });
+    expect(neutralReply).toBe(false);
+    expect(triggerReply).toBe(true);
+
+    // Block keyword reduces probability by 0.05x (p <= 0.025 -> L >= 0.975), so u=0.9 replies for normal but skips blocked
+    vi.spyOn(Math, 'random').mockReturnValue(0.9);
+    const [normalAtHighU] = await shouldReplyForInteraction({
+      interaction: buildInteraction('普通评论内容'),
+      styleProfile: 'doro',
+    });
+    const [blockedShouldReply] = await shouldReplyForInteraction({
+      interaction: buildInteraction('广告推销链接'),
+      styleProfile: 'doro',
+    });
+    expect(normalAtHighU).toBe(true);
+    expect(blockedShouldReply).toBe(false);
+
+    // Extreme comment length penalty (700 chars -> penalty 0.5 -> p=0 -> lambda=0) never replies even at u=0.99
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    const [longPenalizedReply] = await shouldReplyForInteraction({
+      interaction: buildInteraction('a'.repeat(700)),
+      styleProfile: 'doro',
+    });
+    expect(longPenalizedReply).toBe(false);
   });
 });

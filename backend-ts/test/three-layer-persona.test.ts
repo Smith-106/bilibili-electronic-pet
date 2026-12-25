@@ -128,13 +128,14 @@ describe('three-layer persona: renderThreeLayerPersonaSegment', () => {
     expect(renderThreeLayerPersonaSegment({})).toBe('');
   });
 
-  it('renders Core Traits segment with score labels', () => {
+  it('renders Core Traits segment with score labels including defense_maturity (W2-01)', () => {
     const segment = renderThreeLayerPersonaSegment({
-      core_traits: { openness: 0.8, neuroticism: 0.1 },
+      core_traits: { openness: 0.8, neuroticism: 0.1, defense_maturity: 0.7 },
     });
     expect(segment).toContain('人格底色 (Core Traits)');
     expect(segment).toContain('openness=high');
     expect(segment).toContain('neuroticism=very_low');
+    expect(segment).toContain('defense_maturity=mid');
     expect(segment).not.toContain('Speaking Style');
     expect(segment).not.toContain('Dynamic State');
   });
@@ -238,13 +239,33 @@ describe('three-layer persona: G2 style_hints parse + render query retrieval', (
     expect(persona.speaking_style?.style_hints?.[1]?.formality).toBe(0.5);
   });
 
-  it('sanitizeSpeakingStyle recursion: nested style_hints sanitized independently', () => {
+  it('sanitizeSpeakingStyle recursion: nested style_hints sanitized independently and capped at depth 1 (W2-01)', () => {
     const result = sanitizeSpeakingStyle({
       tone: 'warm',
-      style_hints: [{ formality: 1.5, emoji_usage: -0.3 }],
+      style_hints: [
+        {
+          tone: 'inner',
+          formality: 1.5,
+          emoji_usage: -0.3,
+          style_hints: [{ tone: 'grandchild-should-be-stripped' }],
+        },
+      ],
     });
+    expect(result.style_hints?.[0]?.tone).toBe('inner');
     expect(result.style_hints?.[0]?.formality).toBe(1);
     expect(result.style_hints?.[0]?.emoji_usage).toBe(0);
+    expect(result.style_hints?.[0]?.style_hints).toBeUndefined();
+
+    // Deeply nested malicious payload (150 levels) must terminate safely without stack overflow
+    let deep: Record<string, unknown> = { tone: 'leaf' };
+    for (let i = 0; i < 150; i++) {
+      deep = { tone: `lvl-${i}`, style_hints: [deep] };
+    }
+    const sanitizedDeep = sanitizeSpeakingStyle(deep);
+    expect(sanitizedDeep.tone).toBe('lvl-149');
+    expect(sanitizedDeep.style_hints).toHaveLength(1);
+    expect(sanitizedDeep.style_hints?.[0]?.tone).toBe('lvl-148');
+    expect(sanitizedDeep.style_hints?.[0]?.style_hints).toBeUndefined();
   });
 
   it('render: no query → byte-for-byte single SpeakingStyle (backward-compat)', () => {

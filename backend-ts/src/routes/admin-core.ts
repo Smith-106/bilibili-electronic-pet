@@ -8,7 +8,21 @@ import type {
 } from '../server/contracts.js';
 import { isPetActionName, type PetActionName } from '../server/pet-contracts.js';
 import { isPlatformName } from '../server/platform-contracts.js';
+import {
+  authorizeAdminRequestWithCookieFallback,
+  buildAdminSessionCookie,
+  buildClearAdminSessionCookie,
+  extractAdminSessionCookie,
+  extractAdminSessionTokenFromRequest,
+  isSameOriginCsrfSafe,
+  isSecureRequest,
+  resolveAdminSessionTtlSeconds,
+  revokeAdminSessionToken,
+} from '../server/admin-auth.js';
+import { asBodyRecord } from '../lib/http-body.js';
+import { isDomainHttpError, isPlatformNotConfiguredError } from '../lib/domain-errors.js';
 import { timingSafeStringCompare } from '../lib/timing-safe-compare.js';
+import { hasFastifyRateLimiter } from '../server/fastify-setup.js';
 
 export type AdminCoreRouteDependencies = {
   settings: RuntimeSettings;
@@ -48,31 +62,35 @@ export function registerAdminCoreRoutes(app: FastifyInstance, deps: AdminCoreRou
   const loginAttemptsByIp = new Map<string, number[]>();
 
   app.post('/api/admin/session/login', async (request, reply) => {
-    const now = Date.now();
-    const clientIp = request.ip || 'unknown';
-    const existing = loginAttemptsByIp.get(clientIp) ?? [];
-    const recent = existing.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-    if (recent.length >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS) {
-      const oldest = recent[0] ?? now;
-      const retryAfterSeconds = Math.max(1, Math.ceil((LOGIN_RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
-      reply.header('Retry-After', String(retryAfterSeconds));
-      return reply.code(429).send({ detail: 'rate_limited' });
-    }
-    recent.push(now);
-    if (loginAttemptsByIp.size >= LOGIN_RATE_LIMIT_MAX_TRACKED_IPS && !loginAttemptsByIp.has(clientIp)) {
-      const oldestKey = loginAttemptsByIp.keys().next().value;
-      if (oldestKey !== undefined) {
-        loginAttemptsByIp.delete(oldestKey);
+    // 仅当未挂载 fastify-setup 统一滑动窗口限流器（例如独立路由单测直接挂载裸 Fastify）时启用局部回退限流，
+    // 避免同一请求被双重计数。
+    if (!hasFastifyRateLimiter(app)) {
+      const now = Date.now();
+      const clientIp = request.ip || 'unknown';
+      const existing = loginAttemptsByIp.get(clientIp) ?? [];
+      const recent = existing.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+      if (recent.length >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS) {
+        const oldest = recent[0] ?? now;
+        const retryAfterSeconds = Math.max(1, Math.ceil((LOGIN_RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
+        reply.header('Retry-After', String(retryAfterSeconds));
+        return reply.code(429).send({ detail: 'rate_limited' });
       }
+      recent.push(now);
+      if (loginAttemptsByIp.size >= LOGIN_RATE_LIMIT_MAX_TRACKED_IPS && !loginAttemptsByIp.has(clientIp)) {
+        const oldestKey = loginAttemptsByIp.keys().next().value;
+        if (oldestKey !== undefined) {
+          loginAttemptsByIp.delete(oldestKey);
+        }
+      }
+      loginAttemptsByIp.set(clientIp, recent);
     }
-    loginAttemptsByIp.set(clientIp, recent);
 
     const expectedApiKey = deps.settings.apiKey.trim();
     if (!expectedApiKey) {
       return reply.code(503).send({ detail: 'admin_auth_unconfigured' });
     }
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const providedApiKey = String(body.api_key ?? body.apiKey ?? '').trim();
     // security fix: admin login 端点用 !== 直接比对 request body api_key 与 settings.apiKey (admin
     // 主密钥), 是独立 timing-attack 入口 (不经 checkApiKey — checkApiKey 已修为 timingSafeStringCompare,
@@ -87,6 +105,12 @@ export function registerAdminCoreRoutes(app: FastifyInstance, deps: AdminCoreRou
       return reply.code(503).send({ detail: 'admin_session_unavailable' });
     }
 
+    const ttlSeconds = resolveAdminSessionTtlSeconds(deps.settings);
+    reply.header(
+      'Set-Cookie',
+      buildAdminSessionCookie(session.token, ttlSeconds, { secure: isSecureRequest(request) }),
+    );
+
     return reply.send({
       ok: true,
       session_token: session.token,
@@ -94,28 +118,49 @@ export function registerAdminCoreRoutes(app: FastifyInstance, deps: AdminCoreRou
     });
   });
 
+  app.post('/api/admin/session/logout', async (request, reply) => {
+    const extracted = extractAdminSessionTokenFromRequest(request);
+    if (extracted?.source === 'cookie' && !isSameOriginCsrfSafe(request)) {
+      return reply.code(403).send({ detail: 'csrf_rejected' });
+    }
+
+    let revoked = false;
+    if (extracted?.token) {
+      const result = await revokeAdminSessionToken(extracted.token, deps.settings);
+      revoked = result.revoked;
+    }
+    const cookieToken = extractAdminSessionCookie(request);
+    if (cookieToken && cookieToken !== extracted?.token) {
+      const cookieResult = await revokeAdminSessionToken(cookieToken, deps.settings);
+      revoked = revoked || cookieResult.revoked;
+    }
+
+    reply.header('Set-Cookie', buildClearAdminSessionCookie({ secure: isSecureRequest(request) }));
+    return reply.send({ ok: true, revoked });
+  });
+
   app.get('/api/admin/overview', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const overview = await deps.getAdminOverview();
     return reply.send({ ok: true, ...deps.normalizeAdminOverviewPayload(overview) });
   });
 
   app.get('/api/admin/metrics/overview', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const overview = await deps.getAdminOverview();
     return reply.send(overview);
   });
 
   app.get('/api/admin/pet/overview', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const item = await deps.getCompanionStateV2();
     return reply.send({ ok: true, item });
   });
 
   app.post('/api/admin/pet/actions', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const action = String(body.action ?? '')
       .trim()
       .toLowerCase();
@@ -133,29 +178,39 @@ export function registerAdminCoreRoutes(app: FastifyInstance, deps: AdminCoreRou
   });
 
   app.get('/api/admin/platforms', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const response = await deps.listPlatformConnections();
     return reply.send(response);
   });
 
   app.post('/api/admin/platforms/:platform/control', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const platform = String((request.params as Record<string, unknown>).platform)
       .trim()
       .toLowerCase();
     if (!isPlatformName(platform)) {
       return reply.code(400).send({ detail: 'platform_invalid' });
     }
-    const body = request.body as Record<string, unknown>;
-    const response = await deps.updatePlatformConnectionControl({
-      platform,
-      enabled: Boolean(body.enabled),
-    });
-    return reply.send(response);
+    const body = asBodyRecord(request.body);
+    try {
+      const response = await deps.updatePlatformConnectionControl({
+        platform,
+        enabled: Boolean(body.enabled),
+      });
+      return reply.send(response);
+    } catch (error) {
+      if (isDomainHttpError(error)) {
+        return reply.code(error.statusCode).send({ detail: error.detail });
+      }
+      if (isPlatformNotConfiguredError(error)) {
+        return reply.code(409).send({ detail: 'platform_not_configured' });
+      }
+      throw error;
+    }
   });
 
   app.get('/api/admin/jobs', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.listAdminJobs({

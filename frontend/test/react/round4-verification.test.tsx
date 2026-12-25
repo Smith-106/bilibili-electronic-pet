@@ -22,11 +22,17 @@ const mockApi = vi.hoisted(() => ({
   getMemorySpaces: vi.fn(),
   getMemorySpaceItems: vi.fn(),
   deleteMemoryItem: vi.fn(),
+  getMemoryGrants: vi.fn(),
+  grantMemorySpaceAccess: vi.fn(),
+  revokeMemoryGrant: vi.fn(),
+  getMemoryIdentityLinks: vi.fn(),
+  linkMemoryIdentity: vi.fn(),
   exportJobsCsv: vi.fn(),
 }))
 
 vi.mock('@/lib/admin-api', () => ({
   createAdminApi: () => mockApi,
+  logoutAdminSession: vi.fn().mockResolvedValue({ ok: true }),
 }))
 
 vi.mock('sonner', () => ({

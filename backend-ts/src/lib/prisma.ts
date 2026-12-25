@@ -19,12 +19,16 @@ export function resolveDatabaseUrl(databaseUrl = process.env.DATABASE_URL ?? DEF
     return databaseUrl;
   }
 
-  const filePath = databaseUrl.slice('file:'.length);
+  const withoutScheme = databaseUrl.slice('file:'.length);
+  const suffixIndex = withoutScheme.search(/[?#]/);
+  const filePath = suffixIndex === -1 ? withoutScheme : withoutScheme.slice(0, suffixIndex);
+  const suffix = suffixIndex === -1 ? '' : withoutScheme.slice(suffixIndex);
+
   if (filePath === ':memory:') {
     return databaseUrl;
   }
 
-  return `file:${path.resolve(filePath)}`;
+  return `file:${path.resolve(filePath)}${suffix}`;
 }
 
 export function createPrismaClient(databaseUrl?: string): PrismaClient {

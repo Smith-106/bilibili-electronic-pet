@@ -1,7 +1,33 @@
 /**
- * 统一的环境变量数值解析工具（ISS-011）。
- * 所有环境变量整型/浮点解析均强制要求显式上下界，避免 NaN、Infinity 或越界大值导致静默失效或 OOM。
+ * 统一的环境变量数值与布尔解析工具（ISS-011 / W1-02）。
+ * 所有环境变量整型/浮点解析均强制要求显式上下界，避免 NaN、Infinity 或越界大值导致静默失效、
+ * OOM 或 32-bit `setTimeout`/`setInterval` 溢出退化为 1ms 忙循环。
  */
+
+/** Node.js `setTimeout` / `setInterval` 32-bit 有符号整型最大安全延迟（ms） */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+/** 对应最大安全秒级调度周期（确保 `seconds * 1000 <= MAX_TIMEOUT_MS`） */
+export const MAX_INTERVAL_SECONDS = Math.floor(MAX_TIMEOUT_MS / 1000);
+
+const TRUE_BOOLEAN_TOKENS = new Set(['1', 'true', 'yes', 'on']);
+const FALSE_BOOLEAN_TOKENS = new Set(['0', 'false', 'no', 'off']);
+
+/**
+ * 统一解析布尔环境变量，消除跨进程（API / Worker）布尔语义分歧（如 KILL_SWITCH）。
+ */
+export function parseEnvBoolean(raw: string | undefined, defaultValue: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (TRUE_BOOLEAN_TOKENS.has(normalized)) {
+    return true;
+  }
+  if (FALSE_BOOLEAN_TOKENS.has(normalized)) {
+    return false;
+  }
+  return defaultValue;
+}
 
 export type ParseEnvNumberOptions = {
   /** 下界是否为开区间（默认 false，即 >= min） */

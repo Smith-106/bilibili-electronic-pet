@@ -3,17 +3,39 @@
  * Extracted from admin-management.ts (pure extraction).
  */
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { isDomainHttpError } from '../../lib/domain-errors.js';
 import { DuplicateKeyError } from '../../lib/duplicate-key-error.js';
+import { asBodyRecord } from '../../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../../server/admin-auth.js';
 import {
   parseOptionalInteger,
   parseOptionalString,
   type AdminManagementRouteDependencies,
 } from './deps.js';
 
-export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagementRouteDependencies): void {
+const ALLOWED_MEMORY_ACCESS_LEVELS = new Set(['read', 'write', 'admin']);
+
+type ExtendedMemoryRouteDependencies = AdminManagementRouteDependencies & {
+  revokeMemoryGrant?: (input: {
+    grantId: number;
+    spaceId?: number;
+  }) =>
+    | Promise<{ ok: boolean; revoked: boolean; item: Record<string, unknown> } | null>
+    | { ok: boolean; revoked: boolean; item: Record<string, unknown> }
+    | null;
+  findMemoryIdentityLink?: (input: {
+    platform?: string;
+    externalId: string;
+  }) =>
+    | Promise<{ subject_type: string; subject_id: string; platform: string; external_id: string } | null>
+    | { subject_type: string; subject_id: string; platform: string; external_id: string }
+    | null;
+};
+
+export function registerMemoryRoutes(app: FastifyInstance, deps: ExtendedMemoryRouteDependencies): void {
   app.get('/api/admin/memory/spaces', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const subjectType = parseOptionalString(query.subject_type, 64);
@@ -34,9 +56,9 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.post('/api/admin/memory/spaces', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const spaceKey = String(body.space_key ?? '')
       .trim()
       .slice(0, 128);
@@ -73,7 +95,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.get('/api/admin/memory/items', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const spaceId = parseOptionalInteger(query.space_id);
@@ -93,9 +115,9 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.post('/api/admin/memory/items', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const spaceId = Number.parseInt(String(body.space_id ?? ''), 10);
     const itemKey = String(body.item_key ?? '')
       .trim()
@@ -132,7 +154,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.delete('/api/admin/memory/items/:itemId', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const query = (request.query ?? {}) as Record<string, unknown>;
@@ -158,7 +180,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.get('/api/admin/memory/grants', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const spaceId = parseOptionalInteger(query.space_id);
@@ -177,9 +199,9 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.post('/api/admin/memory/grants', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const spaceId = Number.parseInt(String(body.space_id ?? ''), 10);
     const subjectType = String(body.subject_type ?? '')
       .trim()
@@ -187,7 +209,20 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
     const subjectId = String(body.subject_id ?? '')
       .trim()
       .slice(0, 128);
-    const accessLevel = parseOptionalString(body.access_level, 32);
+    const accessLevelRaw = body.access_level;
+    let accessLevel: string | undefined;
+    if (accessLevelRaw !== undefined && accessLevelRaw !== null) {
+      if (typeof accessLevelRaw !== 'string') {
+        return reply.code(400).send({ detail: 'access_level_invalid' });
+      }
+      const normalized = accessLevelRaw.trim().toLowerCase().slice(0, 32);
+      if (normalized) {
+        if (!ALLOWED_MEMORY_ACCESS_LEVELS.has(normalized)) {
+          return reply.code(400).send({ detail: 'access_level_invalid' });
+        }
+        accessLevel = normalized;
+      }
+    }
 
     if (!Number.isFinite(spaceId) || spaceId <= 0) {
       return reply.code(400).send({ detail: 'space_id_required' });
@@ -199,17 +234,64 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
       return reply.code(400).send({ detail: 'subject_id_required' });
     }
 
-    const response = await deps.grantMemorySpaceAccess({
-      space_id: spaceId,
-      subject_type: subjectType,
-      subject_id: subjectId,
-      access_level: accessLevel,
-    });
+    try {
+      const response = await deps.grantMemorySpaceAccess({
+        space_id: spaceId,
+        subject_type: subjectType,
+        subject_id: subjectId,
+        access_level: accessLevel,
+      });
+      return reply.send(response);
+    } catch (error) {
+      if (isDomainHttpError(error)) {
+        return reply.code(error.statusCode).send({ detail: error.detail });
+      }
+      throw error;
+    }
+  });
+
+  const handleRevokeGrant = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    spaceIdFromPath?: unknown,
+  ) => {
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
+
+    const params = request.params as Record<string, unknown>;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const grantId = parseOptionalInteger(params.grantId);
+    if (grantId === undefined || grantId <= 0) {
+      return reply.code(400).send({ detail: 'grant_id_invalid' });
+    }
+
+    const rawSpaceId = spaceIdFromPath !== undefined ? spaceIdFromPath : query.space_id;
+    const spaceId = parseOptionalInteger(rawSpaceId);
+    if (rawSpaceId !== undefined && (spaceId === undefined || spaceId <= 0)) {
+      return reply.code(400).send({ detail: 'space_id_invalid' });
+    }
+
+    if (!deps.revokeMemoryGrant) {
+      return reply.code(404).send({ detail: 'memory_grant_not_found' });
+    }
+
+    const response = await deps.revokeMemoryGrant({ grantId, spaceId });
+    if (!response) {
+      return reply.code(404).send({ detail: 'memory_grant_not_found' });
+    }
     return reply.send(response);
+  };
+
+  app.delete('/api/admin/memory/grants/:grantId', async (request, reply) => {
+    return handleRevokeGrant(request, reply);
+  });
+
+  app.delete('/api/admin/memory/spaces/:spaceId/grants/:grantId', async (request, reply) => {
+    const params = request.params as Record<string, unknown>;
+    return handleRevokeGrant(request, reply, params.spaceId);
   });
 
   app.get('/api/admin/memory/identity-links', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.listMemoryIdentityLinks({
@@ -224,9 +306,9 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
   });
 
   app.post('/api/admin/memory/identity-links', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const subjectType = String(body.subject_type ?? '')
       .trim()
       .slice(0, 64);
@@ -238,6 +320,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
       .trim()
       .slice(0, 128);
     const displayName = parseOptionalString(body.display_name, 128) ?? null;
+    const allowReassign = body.allow_reassign === true || body.allowReassign === true;
 
     if (!subjectType) {
       return reply.code(400).send({ detail: 'subject_type_required' });
@@ -249,13 +332,40 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AdminManagement
       return reply.code(400).send({ detail: 'external_id_required' });
     }
 
-    const response = await deps.linkMemoryIdentity({
-      subject_type: subjectType,
-      subject_id: subjectId,
-      platform,
-      external_id: externalId,
-      display_name: displayName,
-    });
-    return reply.send(response);
+    if (!allowReassign && deps.findMemoryIdentityLink) {
+      const existing = await deps.findMemoryIdentityLink({
+        platform,
+        externalId,
+      });
+      if (existing && (existing.subject_type !== subjectType || existing.subject_id !== subjectId)) {
+        return reply.code(409).send({ detail: 'identity_link_conflict' });
+      }
+    }
+
+    try {
+      const payload = allowReassign
+        ? {
+            subject_type: subjectType,
+            subject_id: subjectId,
+            platform,
+            external_id: externalId,
+            display_name: displayName,
+            allow_reassign: true,
+          }
+        : {
+            subject_type: subjectType,
+            subject_id: subjectId,
+            platform,
+            external_id: externalId,
+            display_name: displayName,
+          };
+      const response = await deps.linkMemoryIdentity(payload);
+      return reply.send(response);
+    } catch (error) {
+      if (isDomainHttpError(error)) {
+        return reply.code(error.statusCode).send({ detail: error.detail });
+      }
+      throw error;
+    }
   });
 }

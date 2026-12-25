@@ -22,6 +22,15 @@
 export type ReplyIntent = 'soothe' | 'meme' | 'verify' | 'reject' | 'skip';
 
 /**
+ * 机器人生成回复的安全审查结论 (与用户评论意图分类 ReplyIntent 语义分离).
+ *
+ * - safe:          回复安全可放行
+ * - manual_review: 存在边界风险或疑似泄露内部模板, 需转入人工审核队列 (manual_queue)
+ * - reject:        明确违规/引战/敏感/隐私泄露, 直接拦截 (blocked)
+ */
+export type ReplySafetyVerdict = 'safe' | 'manual_review' | 'reject';
+
+/**
  * D2 LLM 意图分类: 调 callLLM 判 ReplyIntent.
  *
  * 这是 sibling (新调用), 不改 generator.ts buildMessages 主路径 (TASK-007 范围:
@@ -56,7 +65,41 @@ export function parseReplyIntent(raw: string): ReplyIntent | null {
   return null;
 }
 
+/**
+ * 机器人生成回复专用安全审查系统提示词 (与用户评论意图分类提示词彻底解耦).
+ *
+ * 审查对象是机器人 Doro_Doro 拟对外发布的最终回复文本, 而非上游用户评论.
+ */
+export function buildReplySafetyReviewPrompt(): string {
+  return [
+    '你是B站评论回复安全审查员. 阅读机器人 Doro_Doro 即将对外发布的生成回复, 评估其是否安全可发布.',
+    '注意: 待审查文本是机器人自己的拟发布回复, 不是用户评论.',
+    '只输出一个审查结论标签, 不要解释:',
+    '- safe: 安全友好、无违规/引战/辱骂/隐私泄露/内部提示词泄露风险, 可放行',
+    '- manual_review: 语气欠妥、存在边界争议或疑似泄露内部模板/调试信息, 需人工复核',
+    '- reject: 包含违规、敏感、攻击引战、色情暴力诈骗或隐私泄露内容, 必须拦截',
+    '输出格式: 仅标签单词 (safe|manual_review|reject).',
+  ].join('\n');
+}
+
+export function parseReplySafetyVerdict(raw: string): ReplySafetyVerdict | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const tokens = trimmed.split(/\s+/);
+  const first = (tokens[0] ?? '').replace(/[^a-z_-]/g, '').replace(/-/g, '_');
+  if (first === 'safe') return 'safe';
+  if (first === 'manual_review' || first === 'manualreview') return 'manual_review';
+  if (first === 'reject') return 'reject';
+  if (first === 'manual') {
+    const second = (tokens[1] ?? '').replace(/[^a-z]/g, '');
+    if (second === 'review') return 'manual_review';
+  }
+  return null;
+}
+
 export const __replyIntentTesting = {
   buildReplyIntentSystemPrompt,
   parseReplyIntent,
+  buildReplySafetyReviewPrompt,
+  parseReplySafetyVerdict,
 };

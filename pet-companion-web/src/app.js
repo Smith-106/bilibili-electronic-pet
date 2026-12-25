@@ -16,6 +16,7 @@ import {
 import { composerSignature, syncComposerContextDom } from './app/composer.js';
 import { normalizeBackendStatus, normalizeState } from './app/state.js';
 import {
+  applyDegradedStateGuards,
   createActionErrorMarkup,
   createErrorMarkup,
   createStateMarkup,
@@ -23,9 +24,11 @@ import {
   renderDegradedPanel,
   renderInteractions,
   renderProactiveSignals,
+  resolveMoodSlug,
 } from './app/markup.js';
 
 const RENDER_CLEANUP = Symbol('petCompanionCleanup');
+const MAX_NOTE_LENGTH = 160;
 const REACTION_LABELS = {
   pat: 'Happy purr!',
   feed: 'Snack enjoyed!',
@@ -70,6 +73,9 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   let showShortcutHelp = false;
   let lastAnnouncement = '';
   let isBusy = false;
+  let isDestroyed = false;
+  let loadGeneration = 0;
+  let activeLoadController = null;
   let activeReaction = null;
   let reactionTimer = null;
   let lastComposerSignature = null;
@@ -90,9 +96,16 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     actionError.hidden = true;
   }
 
+  function bindStateErrorControls() {
+    content?.querySelector('[data-role="state-error-retry"]')?.addEventListener('click', () => {
+      void loadState();
+    });
+  }
+
   function showActionError(action, error) {
     if (!actionError || !latestState) {
       content.innerHTML = createErrorMarkup(error);
+      bindStateErrorControls();
       return;
     }
     actionError.innerHTML = createActionErrorMarkup(getInteractionKindLabel(action), error);
@@ -107,12 +120,25 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   }
 
   function isEditableTarget(node) {
-    return Boolean(
-      node &&
-        typeof node === 'object' &&
-        'tagName' in node &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(String(node.tagName).toUpperCase()),
-    );
+    if (!node || typeof node !== 'object') {
+      return false;
+    }
+    if ('tagName' in node && ['INPUT', 'TEXTAREA', 'SELECT'].includes(String(node.tagName).toUpperCase())) {
+      return true;
+    }
+    if (node.isContentEditable === true) {
+      return true;
+    }
+    if (typeof node.getAttribute === 'function') {
+      const ce = node.getAttribute('contenteditable');
+      if (ce === '' || String(ce).toLowerCase() === 'true') {
+        return true;
+      }
+    }
+    if (typeof node.closest === 'function') {
+      return Boolean(node.closest('[contenteditable=""], [contenteditable="true"]'));
+    }
+    return false;
   }
 
   function getFocusableTarget(node) {
@@ -238,9 +264,9 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
     const existingValue = actionNote.value.trim();
     if (mode === 'append' && existingValue) {
-      actionNote.value = `${existingValue}\n${pendingTemplateValue}`;
+      actionNote.value = `${existingValue}\n${pendingTemplateValue}`.slice(0, MAX_NOTE_LENGTH);
     } else {
-      actionNote.value = pendingTemplateValue;
+      actionNote.value = pendingTemplateValue.slice(0, MAX_NOTE_LENGTH);
     }
 
     actionNote.focus();
@@ -310,11 +336,17 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   }
 
   function pulseReaction(action) {
+    if (isDestroyed) {
+      return;
+    }
     if (reactionTimer) {
       clearTimeout(reactionTimer);
     }
     activeReaction = { action, label: REACTION_LABELS[action] || 'Noted!' };
     reactionTimer = setTimeout(() => {
+      if (isDestroyed) {
+        return;
+      }
       activeReaction = null;
       reactionTimer = null;
       content?.querySelector('[data-role="avatar-pat"]')?.classList.remove('is-reacting', `is-reacting-${action}`);
@@ -357,6 +389,10 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   }
 
   function handleDocumentKeydown(event) {
+    if (isDestroyed) {
+      return;
+    }
+
     if (event.key === 'Escape' && pendingTemplateValue) {
       event.preventDefault();
       clearPendingTemplateAction();
@@ -407,6 +443,10 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       return;
     }
 
+    if (isEditableTarget(event.target)) {
+      return;
+    }
+
     const filterIndex = Number.parseInt(event.key, 10) - 1;
     if (Number.isNaN(filterIndex) || filterIndex < 0 || filterIndex >= INTERACTION_FILTER_ORDER.length) {
       return;
@@ -417,11 +457,21 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
     setTimelineFilter(nextFilter, { announcement: `Timeline filter set to ${getInteractionKindLabel(nextFilter)}.` });
   }
 
+  function handleVisibilityChange() {
+    if (isDestroyed || isBusy) {
+      return;
+    }
+    if (ownerDocument.visibilityState === 'visible') {
+      void loadState();
+    }
+  }
+
   ownerDocument.addEventListener('click', handleDocumentClick);
   ownerDocument.addEventListener('keydown', handleDocumentKeydown);
+  ownerDocument.addEventListener('visibilitychange', handleVisibilityChange);
 
   async function triggerAction(action) {
-    if (!action) {
+    if (!action || isBusy || isDestroyed) {
       return;
     }
 
@@ -437,7 +487,7 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
       return;
     }
 
-    const note = typeof actionNote?.value === 'string' ? actionNote.value.trim() : '';
+    const note = typeof actionNote?.value === 'string' ? actionNote.value.trim().slice(0, MAX_NOTE_LENGTH) : '';
 
     clearActionError();
     setControlsDisabled(true);
@@ -446,15 +496,28 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
 
     try {
       await adapter.performAction(action, note || undefined);
+      if (isDestroyed) {
+        return;
+      }
       clearPendingTemplateAction();
       selectedTimelineFilter = normalizeInteractionFilter(action);
       if (actionNote) {
         actionNote.value = '';
       }
       pulseReaction(action);
-      await loadState();
-      announce(`${getInteractionKindLabel(action)} action sent.`);
+      const refreshed = await loadState();
+      if (isDestroyed) {
+        return;
+      }
+      if (refreshed) {
+        announce(`${getInteractionKindLabel(action)} action sent.`);
+      } else {
+        announce(`${getInteractionKindLabel(action)} action sent, but refreshing companion state failed.`);
+      }
     } catch (error) {
+      if (isDestroyed) {
+        return;
+      }
       showActionError(action, error);
       setAdapterStatus('Adapter: action failed', { degraded: true });
       setControlsDisabled(false);
@@ -507,25 +570,51 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   }
 
   async function loadState() {
+    if (isDestroyed) {
+      return false;
+    }
+
+    const generation = ++loadGeneration;
+    if (activeLoadController) {
+      activeLoadController.abort();
+      activeLoadController = null;
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    activeLoadController = controller;
+
     clearActionError();
     setControlsDisabled(true);
     refreshButton.textContent = 'Refreshing...';
     setAdapterStatus('Adapter: syncing companion state');
 
     try {
-      const state = await adapter.getCompanionState();
-      const normalized = normalizeState(state);
+      const state = await adapter.getCompanionState(controller ? { signal: controller.signal } : undefined);
+      if (isDestroyed || generation !== loadGeneration) {
+        return false;
+      }
+      const normalized = applyDegradedStateGuards(state, normalizeState(state));
       latestState = normalized;
       renderCurrentState();
       setAdapterStatus(`Adapter: ${normalized.adapterLabel}`, { degraded: normalized.degraded });
+      return true;
     } catch (error) {
+      if (isDestroyed || generation !== loadGeneration) {
+        return false;
+      }
       latestState = null;
       content.innerHTML = createErrorMarkup(error);
+      bindStateErrorControls();
       setAdapterStatus('Adapter: degraded', { degraded: true });
       announce('Companion state unavailable.');
+      return false;
     } finally {
-      setControlsDisabled(false);
-      refreshButton.textContent = 'Refresh mood';
+      if (activeLoadController === controller) {
+        activeLoadController = null;
+      }
+      if (!isDestroyed && generation === loadGeneration) {
+        setControlsDisabled(false);
+        refreshButton.textContent = 'Refresh mood';
+      }
     }
   }
 
@@ -541,12 +630,19 @@ export async function renderPetCompanion(target, { adapter = createLocalPetAdapt
   });
 
   function destroy() {
+    isDestroyed = true;
+    loadGeneration += 1;
+    if (activeLoadController) {
+      activeLoadController.abort();
+      activeLoadController = null;
+    }
     if (reactionTimer) {
       clearTimeout(reactionTimer);
       reactionTimer = null;
     }
     ownerDocument.removeEventListener('click', handleDocumentClick);
     ownerDocument.removeEventListener('keydown', handleDocumentKeydown);
+    ownerDocument.removeEventListener('visibilitychange', handleVisibilityChange);
     delete target[RENDER_CLEANUP];
   }
 
@@ -577,9 +673,11 @@ export const __testHooks = {
   formatInteractionTimestamp,
   normalizeBackendStatus,
   normalizeState,
+  applyDegradedStateGuards,
   renderProactiveSignals,
   renderInteractions,
   renderDegradedPanel,
+  resolveMoodSlug,
   createStateMarkup,
   createErrorMarkup,
 };

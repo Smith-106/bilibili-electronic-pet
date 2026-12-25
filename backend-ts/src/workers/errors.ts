@@ -2,14 +2,18 @@
  * Worker error classification for retry strategy
  */
 
+import { UnrecoverableError } from 'bullmq';
+
 /**
  * Non-retryable worker error - should NOT be retried
- * Used for input payload or context errors that cannot be recovered
+ * Extends BullMQ UnrecoverableError so BullMQ skips remaining retry attempts
+ * and moves the job directly to failed.
  */
-export class NonRetryableWorkerError extends Error {
+export class NonRetryableWorkerError extends UnrecoverableError {
   constructor(message: string) {
     super(message);
     this.name = 'NonRetryableWorkerError';
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 

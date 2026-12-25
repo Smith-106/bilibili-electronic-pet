@@ -3,8 +3,12 @@
  * Phase 3 of Enhancement Plan
  */
 
+import { parseEnvInt } from '../lib/env-parse.js';
+import { httpRequest } from '../lib/http-client.js';
+import { normalizeBaseUrl, resolveBilibiliUrlGuardOptions } from '../lib/outbound-url-guard.js';
 import { loadBilibiliRuntimeConfig, type BilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 import { fetchCommentsPage } from './bilibili-poller.js';
+import { parsePositiveBigInt } from './bilibili-poller-fetch.js';
 
 // ============================================================
 // Configuration
@@ -41,23 +45,41 @@ async function loadBilibiliConfig(): Promise<BilibiliConfig | null> {
 // HTTP Helpers
 // ============================================================
 
-function buildHeaders(config: BilibiliConfig): Record<string, string> {
-  return {
-    'Content-Type': 'application/json',
-    'User-Agent': config.userAgent,
-    Cookie: `SESSDATA=${config.sessdata}; bili_jct=${config.biliJct}; BUVID3=${config.buvid};`,
-    Referer: 'https://api.bilibili.com',
-    Origin: 'https://api.bilibili.com',
-  };
+function buildCookieHeader(config: {
+  sessdata?: string;
+  biliJct?: string;
+  buvid?: string;
+  buvid4?: string;
+}): string | undefined {
+  const parts: string[] = [];
+  const sessdata = config.sessdata?.trim();
+  const biliJct = config.biliJct?.trim();
+  const buvid = config.buvid?.trim();
+  const buvid4 = config.buvid4?.trim();
+  if (sessdata) parts.push(`SESSDATA=${sessdata}`);
+  if (biliJct) parts.push(`bili_jct=${biliJct}`);
+  if (buvid) parts.push(`BUVID3=${buvid}`);
+  if (buvid4) parts.push(`buvid4=${buvid4}`);
+  return parts.length > 0 ? parts.join('; ') : undefined;
 }
 
-function buildAbortController(timeoutMs: number): {
-  controller: AbortController;
-  timeoutId: ReturnType<typeof setTimeout>;
-} {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  return { controller, timeoutId };
+function buildHeaders(config: BilibiliConfig): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'User-Agent': config.userAgent,
+    Referer: 'https://www.bilibili.com/',
+    Origin: 'https://www.bilibili.com',
+  };
+  const cookie = buildCookieHeader(config);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+  return headers;
+}
+
+function normalizePositiveIntString(value: string | number | bigint | undefined | null): string | null {
+  const parsed = parsePositiveBigInt(value);
+  return parsed !== null ? parsed.toString() : null;
 }
 
 function resolveAuthProbeTimeoutMs(timeoutMs: number): number {
@@ -106,6 +128,12 @@ export type PostReplyMockConfig = {
   };
 };
 
+export type PostReplyTargetOptions = {
+  oid?: string | number | bigint;
+  root?: string | number | bigint;
+  parent?: string | number | bigint;
+};
+
 /**
  * Post a reply to a comment
  */
@@ -113,6 +141,7 @@ export async function postReply(
   commentId: string,
   replyText: string,
   config?: BilibiliConfig | PostReplyMockConfig,
+  target?: PostReplyTargetOptions,
 ): Promise<PostReplyResult> {
   // Mock injection short-circuit (P3 warmup / L7): when config.mockPostReplyResult
   // is set, return the canned PostReplyResult WITHOUT issuing a fetch. Lets the
@@ -139,61 +168,82 @@ export async function postReply(
     // generic 'publish_failed', hiding the real credential/decrypt root cause.
     throw new NotConfiguredError();
   }
-  const url = `${resolvedConfig.baseUrl}/x/v2/reply/add`;
-  const body = JSON.stringify({
-    type: 1,
-    oid: commentId,
-    message: replyText,
-    csrf: resolvedConfig.biliJct,
+  const url = `${normalizeBaseUrl(resolvedConfig.baseUrl)}/x/v2/reply/add`;
+  const hasTargetOid = target?.oid !== undefined && String(target.oid).trim() !== '';
+  const resolvedOid = hasTargetOid ? String(target.oid).trim() : String(commentId).trim();
+  const params = new URLSearchParams();
+  params.set('type', '1');
+  params.set('oid', resolvedOid);
+  if (hasTargetOid) {
+    const resolvedRoot = normalizePositiveIntString(target.root ?? commentId);
+    const resolvedParent = normalizePositiveIntString(target.parent ?? commentId);
+    if (resolvedRoot) {
+      params.set('root', resolvedRoot);
+    }
+    if (resolvedParent) {
+      params.set('parent', resolvedParent);
+    }
+  } else {
+    const resolvedRoot = normalizePositiveIntString(target?.root);
+    const resolvedParent = normalizePositiveIntString(target?.parent);
+    if (resolvedRoot) {
+      params.set('root', resolvedRoot);
+    }
+    if (resolvedParent) {
+      params.set('parent', resolvedParent);
+    }
+  }
+  params.set('message', replyText);
+  params.set('csrf', resolvedConfig.biliJct);
+  const body = params.toString();
+
+  // retries: 0 (default) — non-idempotent reply POST must never double-post.
+  const response = await httpRequest<Record<string, unknown>>(url, {
+    method: 'POST',
+    headers: buildHeaders(resolvedConfig),
+    body,
+    timeoutMs: resolvedConfig.timeout,
+    urlGuard: resolveBilibiliUrlGuardOptions(),
+    responseType: 'auto',
   });
 
-  const { controller, timeoutId } = buildAbortController(resolvedConfig.timeout);
-
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: buildHeaders(resolvedConfig),
-      body,
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      // Try JSON parse first, fallback to text - handles both API error responses (JSON)
-      // and HTML error pages (non-JSON) gracefully (COR-001 fix)
-      let errorBody;
-      try {
-        errorBody = await response.json();
-      } catch {
-        errorBody = await response.text();
-      }
-      throw new Error(`Bilibili reply API error: ${response.status}: ${typeof errorBody === 'object' ? JSON.stringify(errorBody) : errorBody}`);
-    }
-
-    const data = await response.json();
-    if (data.code === 0 && data.data?.rpid) {
-      return { success: true, rpid: String(data.data.rpid) };
-    }
-
-    // -352 behavior_anomaly: surface error_code + v_voucher so the publisher can
-    // route to classifyAntiriskSubclass and the A-layer backoff can apply the
-    // behavior_anomaly cap (600s) distinct from generic rate_limit (60s).
-    if (data.code === -352) {
-      const voucher = data.data?.v_voucher;
-      return {
-        success: false,
-        rpid: '',
-        error_code: -352,
-        v_voucher: voucher !== undefined && voucher !== null ? String(voucher) : undefined,
-      };
-    }
-
-    // Other non-zero API codes: surface error_code so callers can branch on it.
-    return { success: false, rpid: '', error_code: data.code };
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
+  if (!response.ok) {
+    // Handles both API error responses (JSON) and HTML error pages (non-JSON) gracefully (COR-001 fix).
+    const errorBody = response.data !== undefined ? response.data : response.text;
+    throw new Error(
+      `Bilibili reply API error: ${response.status}: ${typeof errorBody === 'object' ? JSON.stringify(errorBody) : errorBody}`,
+    );
   }
+
+  if (response.jsonError !== undefined) {
+    throw response.jsonError;
+  }
+
+  const data = (response.data ?? {}) as {
+    code?: number;
+    data?: { rpid?: number | string; rpid_str?: string; v_voucher?: unknown };
+  };
+  const returnedRpid = data.data?.rpid_str ?? data.data?.rpid;
+  const returnedRpidStr = returnedRpid !== undefined && returnedRpid !== null ? String(returnedRpid).trim() : '';
+  if (data.code === 0 && returnedRpidStr !== '' && returnedRpidStr !== '0') {
+    return { success: true, rpid: returnedRpidStr };
+  }
+
+  // -352 behavior_anomaly: surface error_code + v_voucher so the publisher can
+  // route to classifyAntiriskSubclass and the A-layer backoff can apply the
+  // behavior_anomaly cap (600s) distinct from generic rate_limit (60s).
+  if (data.code === -352) {
+    const voucher = data.data?.v_voucher;
+    return {
+      success: false,
+      rpid: '',
+      error_code: -352,
+      v_voucher: voucher !== undefined && voucher !== null ? String(voucher) : undefined,
+    };
+  }
+
+  // Other non-zero API codes: surface error_code so callers can branch on it.
+  return { success: false, rpid: '', error_code: data.code };
 }
 
 export async function probeBilibiliAuth(config?: BilibiliConfig): Promise<BilibiliAuthProbeResult> {
@@ -202,21 +252,27 @@ export async function probeBilibiliAuth(config?: BilibiliConfig): Promise<Bilibi
     return { ok: false, reason: 'not_configured' };
   }
 
-  const { controller, timeoutId } = buildAbortController(resolveAuthProbeTimeoutMs(resolvedConfig.timeout));
+  const url = `${normalizeBaseUrl(resolvedConfig.baseUrl)}/x/web-interface/nav`;
 
   try {
-    const response = await fetch(`${resolvedConfig.baseUrl}/x/web-interface/nav`, {
+    const response = await httpRequest<{ code?: number; data?: { isLogin?: unknown } }>(url, {
       method: 'GET',
       headers: buildHeaders(resolvedConfig),
-      signal: controller.signal,
+      timeoutMs: resolveAuthProbeTimeoutMs(resolvedConfig.timeout),
+      urlGuard: resolveBilibiliUrlGuardOptions(),
+      responseType: 'json',
+      readErrorBody: false,
     });
-    clearTimeout(timeoutId);
 
     if (!response.ok) {
       return { ok: false, reason: `http_${response.status}`, status: response.status };
     }
 
-    const payload = await response.json();
+    if (response.jsonError !== undefined) {
+      return { ok: false, reason: 'probe_failed' };
+    }
+
+    const payload = response.data;
     if (payload?.code !== 0) {
       // BUG-004 (security): the raw upstream payload.message can contain account-specific
       // context (per the SEC-002 note in probe-scheduler.ts) and flows into /api/admin/
@@ -230,7 +286,6 @@ export async function probeBilibiliAuth(config?: BilibiliConfig): Promise<Bilibi
 
     return { ok: true, reason: 'verified', status: response.status };
   } catch {
-    clearTimeout(timeoutId);
     // BUG-004 (security): error.message can contain URL fragments / upstream context —
     // return the safe 'probe_failed' enum instead (mirrors probe-scheduler safeReason).
     return { ok: false, reason: 'probe_failed' };
@@ -285,134 +340,82 @@ export interface VisibilityProbeConfig {
   sessdata: string;
   biliJct: string;
   buvid: string;
+  buvid4?: string;
   userAgent: string;
   timeout: number;
 }
 
-// WARN-1 fix: the /x/v2/reply list returns the top-N replies by heat (pn=${page}&ps=20&sort=1).
-// A single page (pn=1, top 20 by heat) misses replies on high-volume videos (>20 replies) or
-// replies that have not yet bubbled to page 1. Probing only page 1 caused both views to report
-// rpid-absent and the dual-view logic collapsed to 'shadowbanned' — a false positive that
-// triggers the 600s shadowban backoff (reused behavior_anomaly cap) and withholds legitimate
-// publishing. Mirror the poller's MAX_PAGES=5 pagination: scan pages 1..MAX_PROBE_PAGES, rpid
-// present on ANY page → visible; all pages fetched successfully with rpid absent → shadowban.
-// Override via VISIBILITY_PROBE_MAX_PAGES (same env-flag pattern as backoff-decision.ts).
-const MAX_PROBE_PAGES = (() => {
-  const raw = process.env.VISIBILITY_PROBE_MAX_PAGES ?? '';
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 && parsed <= 20 ? parsed : 5;
-})();
+const VISIBILITY_PROBE_PAGE_SIZE = 20;
+
+function resolveMaxProbePages(): number {
+  return parseEnvInt(process.env.VISIBILITY_PROBE_MAX_PAGES, 5, 1, 20);
+}
 
 /**
- * Verify a freshly-posted reply is actually visible on the Bilibili comment list
- * (D1 platform-side semantic closure). Returns a fail-closed/fail-open-classified
- * result; NEVER throws — all fetch/parse failures collapse to status='probe_failed'
- * so the publisher can applyBackoff only on confirmed shadowbanned verdicts.
+ * Verify a freshly-posted reply is actually publicly visible on the Bilibili comment
+ * list (D1 platform-side semantic closure, W0-01 inverted Avalon dual-view order).
+ * Returns a fail-closed/fail-open-classified result; NEVER throws.
  *
- * Dual-view probe (R2):
- *  1. sender_cookie — list /x/v2/reply with the publisher's own SESSDATA cookie. A
- *     present rpid means visible. A missing rpid is suspicious (the platform may be
- *     filtering the author's own shadowbanned reply from their own view) so we fall
- *     through to the anonymous view rather than declaring shadowban on one sample.
- *  2. seek_rpid fallback — re-list the page WITHOUT the auth cookie (anonymous view).
- *     If the rpid is still absent, the reply is genuinely not publicly visible →
- *     'shadowbanned' (fail-closed). If the anonymous view surfaces it, the reply is
- *     visible to the public (the sender's own view was just filtered) → 'visible'.
- *
- * WARN-1: each view paginates pages 1..MAX_PROBE_PAGES (default 5, mirrors poller
- * MAX_PAGES) rather than sampling only page 1. The /x/v2/reply list is sorted by heat
- * (sort=1, ps=20); a fresh reply or one on a high-volume video (>20 replies) lands on
- * a later page, so a single-page probe would see rpid-absent in BOTH views and falsely
- * return 'shadowbanned'. rpid present on ANY page → visible; all pages fetched
- * successfully with rpid absent across both views → shadowbanned. A mid-scan page
- * fetch fault → probe_failed (fail-open, C-004) — never shadowbanned on a fault.
- *
- * `commentId` is the oid (video aid) the reply was posted under — /x/v2/reply lists
- * by oid, so we need it to scope the page fetch. Mirrors postReply's oid semantics.
- *
- * C-004 error classification:
- *  - Network / non-2xx HTTP / AbortError from fetchCommentsPage → 'probe_failed'
- *    (fail-open). The thrown Error.message is NOT persisted verbatim upstream —
- *    publisher.ts stores only the safe 'probe_failed' enum in failure_reason.
- *  - Successful list fetch with the rpid absent in BOTH views → 'shadowbanned'
- *    (fail-closed → shadowban antirisk subclass + applyBackoff + readiness red).
+ * Dual-view order (W0-01):
+ *  1. seek_rpid (primary anonymous public view — NO Cookie header): check whether
+ *     anonymous readers can actually see the reply. Present on any page → 'visible'.
+ *     Early-breaks pagination when `replies.length === 0 || replies.length < 20`.
+ *     Fetch/network/HTTP/non-zero API code fault → 'probe_failed' (fail-open, C-004).
+ *  2. sender_cookie (secondary diagnostic view): ONLY runs when the anonymous public
+ *     view succeeded without finding the rpid (already confirmed 'shadowbanned').
+ *     Distinguishes `reason: 'self_visible_shadowban'` (classic Avalon "仅自己可见")
+ *     from `reason: 'rpid_absent_dual_view'`. Errors here are swallowed so a confirmed
+ *     shadowban never flips back to visible or probe_failed.
  */
 export async function verifyReplyVisible(
-  rpid: string | number,
-  commentId: string,
+  rpid: string | number | bigint,
+  oidOrCommentId: string | number | bigint,
   config: VisibilityProbeConfig,
 ): Promise<ReplyVisibilityResult> {
-  const targetRpid = Number(rpid);
-  if (!Number.isFinite(targetRpid) || targetRpid <= 0) {
-    // A non-finite / non-positive rpid means postReply did not actually surface a real
-    // rpid — there is nothing to verify. Treat as probe_failed (fail-open) rather than
-    // shadowbanned so we do not punish a publish that did not even return an rpid.
+  const targetRpid = parsePositiveBigInt(rpid);
+  if (targetRpid === null) {
     return {
       visible: false,
       status: 'probe_failed',
-      probe_method: 'sender_cookie',
+      probe_method: 'seek_rpid',
       reason: 'invalid_rpid',
     };
   }
 
-  const aid = Number(commentId);
-  if (!Number.isFinite(aid) || aid <= 0) {
-    // Without a valid oid we cannot list the comment page — fail-open (probe_failed),
-    // not fail-closed (shadowbanned), so a malformed commentId does not trigger backoff.
+  const targetOid = parsePositiveBigInt(oidOrCommentId);
+  if (targetOid === null) {
     return {
       visible: false,
       status: 'probe_failed',
-      probe_method: 'sender_cookie',
+      probe_method: 'seek_rpid',
       reason: 'invalid_oid',
     };
   }
 
-  // View 1: sender_cookie (publisher's own auth). fetchCommentsPage throws on
-  // network / non-2xx / abort — catch collapses to probe_failed (fail-open, C-004).
-  // WARN-1: paginate pages 1..MAX_PROBE_PAGES; rpid on any page → visible. A mid-scan
-  // fault (page 2+ network failure) is still probe_failed, never shadowbanned.
-  try {
-    for (let page = 1; page <= MAX_PROBE_PAGES; page++) {
-      const replies = await fetchCommentsPage(aid, page, config);
-      if (replies.some((r) => r.rpid === targetRpid)) {
-        return { visible: true, status: 'visible', probe_method: 'sender_cookie' };
-      }
-    }
-  } catch {
-    // Fail-open: a probe infrastructure fault (incl. mid-pagination network fault) is
-    // NOT a shadowban. Persist the safe enum upstream (publisher stores 'probe_failed'
-    // in failure_reason), never the raw error.message (can carry URL fragments / upstream
-    // bodies — BUG-006 pattern).
-    return {
-      visible: false,
-      status: 'probe_failed',
-      probe_method: 'sender_cookie',
-      reason: 'fetch_failed',
-    };
-  }
+  const targetRpidStr = targetRpid.toString();
+  const maxProbePages = resolveMaxProbePages();
 
-  // View 2: seek_rpid fallback (anonymous — no auth cookie). The Bilibili reply list
-  // endpoint is public; passing an empty SESSDATA/bili_jct/buvid yields the anonymous
-  // view. A shadowbanned reply is absent from BOTH views; a reply visible to the public
-  // but filtered from the author's own view surfaces here.
+  // View 1 (Primary): anonymous public view (no auth Cookie header).
   const anonymousConfig: VisibilityProbeConfig = {
     ...config,
     sessdata: '',
     biliJct: '',
     buvid: '',
+    buvid4: '',
   };
   try {
-    for (let page = 1; page <= MAX_PROBE_PAGES; page++) {
-      const replies = await fetchCommentsPage(aid, page, anonymousConfig);
-      if (replies.some((r) => r.rpid === targetRpid)) {
-        // Anonymous view sees the reply → it is publicly visible (sender's own view was
-        // just filtered, e.g. by author-self-hide). Not a shadowban.
+    for (let page = 1; page <= maxProbePages; page++) {
+      const replies = await fetchCommentsPage(targetOid, page, anonymousConfig);
+      if (replies.some((r) => r.rpid_str === targetRpidStr)) {
         return { visible: true, status: 'visible', probe_method: 'seek_rpid' };
+      }
+      if (replies.length === 0 || replies.length < VISIBILITY_PROBE_PAGE_SIZE) {
+        break;
       }
     }
   } catch {
-    // seek_rpid fetch faulted (incl. mid-pagination fault) — still fail-open
-    // (probe_failed), never shadowbanned.
+    // Fail-open (C-004): infrastructure / upstream error JSON / mid-scan fault is
+    // probe_failed, never shadowbanned.
     return {
       visible: false,
       status: 'probe_failed',
@@ -421,12 +424,31 @@ export async function verifyReplyVisible(
     };
   }
 
-  // Both views succeeded across all MAX_PROBE_PAGES pages and neither surfaced the
-  // rpid — fail-closed: shadowbanned.
+  // View 2 (Diagnostic-only): sender_cookie view solely to differentiate
+  // self-visible Avalon shadowban from dual-view absence. Never overrides shadowbanned.
+  let selfVisible = false;
+  const hasSenderAuth = Boolean(config.sessdata?.trim() || config.biliJct?.trim() || config.buvid?.trim());
+  if (hasSenderAuth) {
+    try {
+      for (let page = 1; page <= maxProbePages; page++) {
+        const replies = await fetchCommentsPage(targetOid, page, config);
+        if (replies.some((r) => r.rpid_str === targetRpidStr)) {
+          selfVisible = true;
+          break;
+        }
+        if (replies.length === 0 || replies.length < VISIBILITY_PROBE_PAGE_SIZE) {
+          break;
+        }
+      }
+    } catch {
+      // Diagnostic-only secondary view: ignore errors without changing verdict.
+    }
+  }
+
   return {
     visible: false,
     status: 'shadowbanned',
     probe_method: 'seek_rpid',
-    reason: 'rpid_absent_dual_view',
+    reason: selfVisible ? 'self_visible_shadowban' : 'rpid_absent_dual_view',
   };
 }

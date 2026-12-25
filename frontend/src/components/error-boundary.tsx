@@ -3,6 +3,8 @@ import { Button } from '@/components/ui/button'
 
 interface ErrorBoundaryProps {
   children: ReactNode
+  /** 当 resetKey 变化（如路由切换）时自动重置错误边界状态 */
+  resetKey?: string | number
 }
 
 interface ErrorBoundaryState {
@@ -20,6 +22,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     return {
       hasError: true,
       errorMessage: error?.message || 'unexpected_render_error',
+    }
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, errorMessage: '' })
     }
   }
 

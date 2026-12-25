@@ -120,13 +120,14 @@ describe('sidecar-webhook helpers', () => {
     );
   });
 
-  it('falls back to an ok result when sidecar JSON parsing fails', async () => {
+  it('rejects non-JSON HTTP 200 responses as fail-closed upstream_invalid_response (W1-02)', async () => {
     process.env.PLATFORM_DOUYIN_WEBHOOK_URL = 'https://sidecar.example.test/publish';
     process.env.PLATFORM_DOUYIN_WEBHOOK_TOKEN = 'token-1';
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockRejectedValue(new Error('invalid json')),
       }),
     );
@@ -139,9 +140,10 @@ describe('sidecar-webhook helpers', () => {
       traceId: 'trace-1',
     });
 
-    expect(result.published).toBe(true);
-    expect(result.reason).toBe('sidecar_webhook_ok');
-    expect(result.publishedAt).toBeInstanceOf(Date);
+    expect(result).toEqual({
+      published: false,
+      reason: 'upstream_invalid_response',
+    });
   });
 
   it('uses the current time when published_at is absent from a sidecar success response', async () => {
@@ -260,5 +262,64 @@ describe('sidecar-webhook helpers', () => {
       published: false,
       reason: 'sidecar_http_502',
     });
+  });
+
+  it('guards against Invalid Date, sanitizes 2xx wording/reason, enforces redirect:error, and blocks cloud metadata SSRF (W1-02)', async () => {
+    vi.useFakeTimers();
+    const now = new Date('2026-06-09T12:00:00.000Z');
+    vi.setSystemTime(now);
+
+    // 1. Cloud metadata IP is always blocked even though sidecar allows private/loopback hosts
+    process.env.PLATFORM_QQ_WEBHOOK_URL = 'http://169.254.169.254/latest/meta-data/';
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      publishViaSidecarWebhook({
+        platform: 'qq',
+        commentId: 'meta-1',
+        replyText: 'hi',
+        forcePublish: false,
+        traceId: 'trace-meta-1',
+      }),
+    ).resolves.toEqual({
+      published: false,
+      reason: 'unsafe_webhook_url',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Local loopback HTTP sidecar is allowed; Invalid Date falls back to now; raw wording/reason is sanitized
+    process.env.PLATFORM_QQ_WEBHOOK_URL = 'http://127.0.0.1:9001/publish';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        published: false,
+        wording: 'OneBot internal exception: /app/secret.py line 42',
+        published_at: 'not-a-date',
+      }),
+    });
+
+    const result = await publishViaSidecarWebhook({
+      platform: 'qq',
+      commentId: 'loopback-1',
+      replyText: 'hi',
+      forcePublish: false,
+      traceId: 'trace-loopback-1',
+    });
+
+    expect(result.published).toBe(false);
+    expect(result.reason).toBe('sidecar_rejected');
+    expect(result.publishedAt).toEqual(now);
+    expect(Number.isNaN(result.publishedAt?.getTime())).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:9001/publish',
+      expect.objectContaining({
+        redirect: 'error',
+        headers: expect.objectContaining({
+          'X-Trace-Id': 'trace-loopback-1',
+        }),
+      }),
+    );
   });
 });

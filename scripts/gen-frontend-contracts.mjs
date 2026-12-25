@@ -20,17 +20,12 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = join(ROOT, 'backend-ts/src/server/contracts.ts');
 const PLATFORM_SRC = join(ROOT, 'backend-ts/src/domain/contracts/platform.ts');
+const PET_SRC = join(ROOT, 'backend-ts/src/domain/contracts/pet.ts');
+const RUNTIME_SRC = join(ROOT, 'backend-ts/src/domain/contracts/runtime.ts');
 const OUT = join(ROOT, 'frontend/src/lib/contracts.generated.ts');
 
-// 需要从后端契约抽取的类型名 -> 前端导出别名
-const WIRE_TYPES = [
-  ['RoleCardValue', 'RoleCardValue'],
-  ['AdminJobItem', 'AdminJobItem'],
-  ['AdminBilibiliCredential', 'AdminBilibiliCredential'],
-  ['BilibiliVideo', 'BackendBilibiliVideo'],
-  ['RoleCard', 'BackendRoleCard'],
-  ['MemorySpace', 'BackendMemorySpace'],
-  ['MemoryItem', 'BackendMemoryItem'],
+const RUNTIME_WIRE_TYPES = [
+  'BilibiliDiagnostics',
 ];
 
 const PLATFORM_WIRE_TYPES = [
@@ -39,73 +34,146 @@ const PLATFORM_WIRE_TYPES = [
   'PlatformConnectionSnapshot',
 ];
 
+// Pet Core 契约类型（PetActionName 从 PET_ACTION_NAMES 提取为纯联合类型）
+const PET_WIRE_TYPES = [
+  'CompanionInteractionKind',
+  'CompanionInteraction',
+  'PetNeedSnapshot',
+  'PetRelationshipState',
+  'PetProgressState',
+  'PetProfile',
+  'PetProactiveSignal',
+  'PetCoreStateSnapshot',
+  'CompanionState',
+  'CompanionStateV2',
+  'CompanionActionEnvelope',
+];
+
+// 需要从 backend-ts/src/server/contracts.ts 抽取的完整 14 类 Admin 契约类型
+const SERVER_WIRE_TYPES = [
+  'RoleCardValue',
+  'RoleCard',
+  'KnowledgeEntry',
+  'MemorySpace',
+  'MemoryGrant',
+  'MemoryItem',
+  'IdentityLink',
+  'ReplyJob',
+  'BilibiliVideo',
+  'AdminJobItem',
+  'AdminBilibiliCredential',
+  'AdminOverviewResponse',
+  'AdminMetricsOverviewResponse',
+  'AdminObservabilitySummary',
+  'AdminObservabilitySummaryResponse',
+  'AdminAuditSummaryResponse',
+  'AdminAuditLogItem',
+  'AdminAuditLogsResponse',
+  'AdminGatewayLogItem',
+  'AdminGatewayLogsListResponse',
+  'DailyMetricPoint',
+  'AdminDailyMetricsResponse',
+  'AdminKnowledgeListResponse',
+  'AdminKnowledgeItemResponse',
+  'StyleProfileResponse',
+  'RoleProfileResponse',
+  'AdminRoleCardsResponse',
+  'AdminRoleCardItemResponse',
+  'AdminMemorySpacesResponse',
+  'AdminMemorySpaceItemResponse',
+  'AdminMemoryItemsResponse',
+  'AdminMemoryItemResponse',
+  'AdminMemoryGrantsResponse',
+  'AdminMemoryGrantItemResponse',
+  'AdminMemoryIdentityLinksResponse',
+  'AdminMemoryIdentityLinkItemResponse',
+  'AdminJobsListResponse',
+  'AdminJobDetailResponse',
+  'AdminBatchActionItemResult',
+  'AdminBatchActionResponse',
+  'AdminCommentRecord',
+  'AdminCommentsListResponse',
+  'AdminCommentDetailResponse',
+  'AdminBilibiliStatusResponse',
+  'AdminBilibiliVideosResponse',
+  'AdminBilibiliCredentialsResponse',
+  'AdminPlatformsResponse',
+  'AdminPlatformControlResponse',
+  'AdminPetOverviewResponse',
+  'AdminPetActionResponse',
+  'ReadinessStatusResponse',
+];
+
+function extractConstStringUnion(source, constName, sourceLabel) {
+  const regex = new RegExp(`export const ${constName} = (\\[[^\\]]+\\]) as const;`);
+  const match = source.match(regex);
+  if (!match) throw new Error(`${constName} not found in ${sourceLabel}`);
+  return JSON.parse(match[1].replace(/'/g, '"'))
+    .map((name) => `'${name}'`)
+    .join(' | ');
+}
+
 function extractType(source, name) {
-  const marker = `export type ${name} = `;
-  const start = source.indexOf(marker);
-  if (start === -1) throw new Error(`contract type not found: ${name}`);
-  const bodyStart = start + `export type `.length; // points at `X = ...`
-  // 找到以 `};` 或 `;` 结尾的语句边界 (简单 brace 配平)
-  let i = source.indexOf('=', bodyStart) + 1;
-  const decl = source.slice(source.indexOf('=', start) + 1);
-  // 类型体可能是 `= { ... }` (object) 或 `= 'a' | 'b'` (union) —— 用 brace 配平找结尾
+  const match = new RegExp(`(?:^|\\r?\\n)export type ${name} = `).exec(source);
+  if (!match) throw new Error(`contract type not found: ${name}`);
+  const declStart = match.index + match[0].length;
+  const decl = source.slice(declStart);
+  // 类型体可能是 `{ ... }` (object) 或 `'a' | 'b'` (union) —— 用括弧配平找语句结尾
   let depth = 0;
   let end = -1;
   for (let j = 0; j < decl.length; j++) {
     const c = decl[j];
     if (c === '{' || c === '(' || c === '[') depth++;
     else if (c === '}' || c === ')' || c === ']') depth--;
-    else if (c === ';' && depth === 0) { end = j; break; }
+    else if (c === ';' && depth === 0) {
+      end = j;
+      break;
+    }
   }
   if (end === -1) throw new Error(`unterminated contract type: ${name}`);
-  return decl.slice(0, end).trim();
+  return decl.slice(0, end).replace(/\r\n/g, '\n').trim();
 }
 
 const source = readFileSync(SRC, 'utf8');
 const platformSource = readFileSync(PLATFORM_SRC, 'utf8');
+const petSource = readFileSync(PET_SRC, 'utf8');
+const runtimeSource = readFileSync(RUNTIME_SRC, 'utf8');
 const parts = [];
 
 parts.push(`// GENERATED FILE — DO NOT EDIT.
-// 由 scripts/gen-frontend-contracts.mjs 从 backend-ts/src/server/contracts.ts 生成。
+// 由 scripts/gen-frontend-contracts.mjs 从以下单一真源生成:
+// - backend-ts/src/domain/contracts/runtime.ts
+// - backend-ts/src/domain/contracts/platform.ts
+// - backend-ts/src/domain/contracts/pet.ts
+// - backend-ts/src/server/contracts.ts
 // 重新生成: npm run gen:contracts
 `);
 
-const extracted = {};
-for (const [contractName] of WIRE_TYPES) {
-  extracted[contractName] = extractType(source, contractName);
+// 1. Runtime domain contracts
+for (const contractName of RUNTIME_WIRE_TYPES) {
+  parts.push(`export type ${contractName} = ${extractType(runtimeSource, contractName)};\n`);
 }
 
-const platformNamesMatch = platformSource.match(/export const PLATFORM_NAMES = (\[[^\]]+\]) as const;/);
-if (!platformNamesMatch) throw new Error('PLATFORM_NAMES not found in platform-contracts.ts');
-const platformNamesUnion = JSON.parse(platformNamesMatch[1].replace(/'/g, '"'))
-  .map((name) => `'${name}'`)
-  .join(' | ');
-const extractedPlatform = {};
-for (const contractName of PLATFORM_WIRE_TYPES) {
-  extractedPlatform[contractName] = extractType(platformSource, contractName);
-}
-
-// 原样输出后端契约体 (作为具名内部类型), 再组合出前端消费名。
-const renames = {
-  BackendBilibiliVideo: 'BilibiliVideo',
-  BackendRoleCard: 'RoleCard',
-  BackendMemorySpace: 'MemorySpace',
-  BackendMemoryItem: 'MemoryItem',
-};
-
-for (const [contractName, alias] of WIRE_TYPES) {
-  const body = extracted[contractName];
-  // 若前端导出别名与后端契约同名 (RoleCardValue/AdminJobItem/AdminBilibiliCredential) 直接输出;
-  // 否则以后端契约名命名 (BilibiliVideo/RoleCard/MemorySpace/MemoryItem) 作为内部类型。
-  const emitName = alias.startsWith('Backend') ? contractName : alias;
-  parts.push(`export type ${emitName} = ${body};\n`);
-}
-
+// 2. Platform domain contracts
+const platformNamesUnion = extractConstStringUnion(platformSource, 'PLATFORM_NAMES', 'domain/contracts/platform.ts');
 parts.push(`export type PlatformName = ${platformNamesUnion};\n`);
 for (const contractName of PLATFORM_WIRE_TYPES) {
-  parts.push(`export type ${contractName} = ${extractedPlatform[contractName]};\n`);
+  parts.push(`export type ${contractName} = ${extractType(platformSource, contractName)};\n`);
 }
 
-// 前端消费别名: 后端 wire 字段 + 前端防御性别名 (恒为 undefined 的兼容读)。
+// 3. Pet Core domain contracts
+const petActionNamesUnion = extractConstStringUnion(petSource, 'PET_ACTION_NAMES', 'domain/contracts/pet.ts');
+parts.push(`export type PetActionName = ${petActionNamesUnion};\n`);
+for (const contractName of PET_WIRE_TYPES) {
+  parts.push(`export type ${contractName} = ${extractType(petSource, contractName)};\n`);
+}
+
+// 4. Server Admin API wire contracts (14 endpoints)
+for (const contractName of SERVER_WIRE_TYPES) {
+  parts.push(`export type ${contractName} = ${extractType(source, contractName)};\n`);
+}
+
+// 5. 前端消费别名: 后端 wire 字段 + 前端防御性别名 (恒为 undefined 的兼容读) 与语义别名。
 parts.push(`/** admin-api Job 视图 = 后端 AdminJobItem wire。 */
 export type Job = AdminJobItem;
 
@@ -123,6 +191,24 @@ export type MemorySpaceView = MemorySpace;
 
 /** admin-api MemoryItem 视图 = 后端 wire。 */
 export type MemoryItemView = MemoryItem;
+
+/** admin-api MemoryIdentityLink 视图 = 后端 IdentityLink wire。 */
+export type MemoryIdentityLink = IdentityLink;
+
+/** admin-api KnowledgeDocument 视图 = 后端 KnowledgeEntry wire。 */
+export type KnowledgeDocument = KnowledgeEntry;
+
+/** admin-api AuditLog 视图 = 后端 AdminAuditLogItem wire。 */
+export type AuditLog = AdminAuditLogItem;
+
+/** admin-api AuditLogSummary 视图 = 后端 AdminAuditSummaryResponse wire。 */
+export type AuditLogSummary = AdminAuditSummaryResponse;
+
+/** admin-api GatewayPublishLog 视图 = 后端 AdminGatewayLogItem wire。 */
+export type GatewayPublishLog = AdminGatewayLogItem;
+
+/** admin-api PetOverview 视图 = 后端 AdminPetOverviewResponse wire。 */
+export type PetOverview = AdminPetOverviewResponse;
 
 /** admin-api PlatformConnection 视图 = 后端 PlatformConnectionSnapshot wire。 */
 export type PlatformConnection = PlatformConnectionSnapshot;

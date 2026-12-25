@@ -18,6 +18,8 @@ import {
   fetchCommentsPage,
   fetchCommentsWithRetry,
   fetchVideoAidByBvid,
+  parseNonNegativeBigInt,
+  parsePositiveBigInt,
   type BilibiliComment,
 } from './bilibili-poller-fetch.js';
 
@@ -76,13 +78,13 @@ async function loadConfig(prisma: PrismaClient): Promise<BilibiliRuntimeConfig |
 
 async function pollVideoComments(
   prisma: PrismaClient,
-  video: { id: number; bvid: string; aid: number | null; last_rpid: number },
+  video: { id: number; bvid: string; aid: bigint | number | null; last_rpid: bigint | number },
   config: BilibiliRuntimeConfig,
 ): Promise<PollVideoResult> {
-  let aid = video.aid;
-  if (!aid) {
+  let aid = parsePositiveBigInt(video.aid);
+  if (aid === null) {
     aid = await fetchVideoAidByBvid(video.bvid, config);
-    if (aid) {
+    if (aid !== null) {
       await prisma.bilibiliVideo.update({
         where: { id: video.id },
         data: { aid },
@@ -96,15 +98,17 @@ async function pollVideoComments(
     }
   }
 
-  const lastRpid = video.last_rpid;
-  const commentByRpid = new Map<number, BilibiliComment>();
+  const lastRpid = parseNonNegativeBigInt(video.last_rpid) ?? 0n;
+  const commentByRpid = new Map<bigint, BilibiliComment>();
   let hasMore = true;
   let page = 1;
+  let partialFailure = false;
 
   while (hasMore && page <= MAX_PAGES) {
     const comments = await fetchCommentsWithRetry(aid, page, config);
 
     if (comments === null) {
+      partialFailure = true;
       await prisma.bilibiliVideo.update({
         where: { id: video.id },
         data: { last_poll_status: 'error', last_poll_error: 'retry_exhausted' },
@@ -117,7 +121,7 @@ async function pollVideoComments(
       break;
     }
 
-    if (lastRpid > 0) {
+    if (lastRpid > 0n) {
       const newOnes = comments.filter((c) => c.rpid > lastRpid);
       if (newOnes.length > 0) {
         for (const comment of newOnes) {
@@ -148,22 +152,22 @@ async function pollVideoComments(
 
   let injected = 0;
   if (allComments.length > 0) {
-    const candidateIds = allComments.map((c) => `bilibili:${c.rpid}`);
+    const candidateIds = allComments.map((c) => `bilibili:${c.rpid_str}`);
     const existing = await prisma.comment.findMany({
       where: { canonical_comment_id: { in: candidateIds } },
       select: { canonical_comment_id: true },
     });
     const existingSet = new Set(existing.map((e) => e.canonical_comment_id));
     const newComments: Prisma.CommentCreateManyInput[] = allComments
-      .filter((c) => !existingSet.has(`bilibili:${c.rpid}`))
+      .filter((c) => !existingSet.has(`bilibili:${c.rpid_str}`))
       .map((c) => ({
         platform: 'bilibili',
-        canonical_comment_id: `bilibili:${c.rpid}`,
-        comment_id: String(c.rpid),
+        canonical_comment_id: `bilibili:${c.rpid_str}`,
+        comment_id: c.rpid_str,
         video_id: video.bvid,
-        user_id: String(c.mid),
+        user_id: c.mid.toString(),
         content: c.content,
-        parent_id: c.parent_rpid ? String(c.parent_rpid) : null,
+        parent_id: c.parent_rpid > 0n ? c.parent_rpid.toString() : null,
       }));
     const persistedRows: Prisma.CommentCreateManyInput[] = [];
     if (newComments.length > 0) {
@@ -246,17 +250,26 @@ async function pollVideoComments(
       `[bilibili-poller] bvid=${video.bvid} total=${allComments.length} injected=${injected} duplicates_skipped=${skipped} queued=${queuedCount} gated=${gatedCount} backlog=${backlogCount}`,
     );
 
-    const maxRpid = Math.max(...allComments.map((c) => c.rpid));
-    await prisma.bilibiliVideo.update({
-      where: { id: video.id },
-      data: {
-        last_rpid: maxRpid,
-        last_polled_at: new Date(),
-        last_poll_status: 'ok',
-        last_poll_error: null,
-      },
-    });
-  } else {
+    // W0-02 watermark guard: on partial page failure (page 2+ retry_exhausted), keep
+    // last_poll_status='error' and NEVER advance last_rpid past unpolled pages.
+    if (!partialFailure) {
+      let maxRpid = lastRpid;
+      for (const comment of allComments) {
+        if (comment.rpid > maxRpid) {
+          maxRpid = comment.rpid;
+        }
+      }
+      await prisma.bilibiliVideo.update({
+        where: { id: video.id },
+        data: {
+          last_rpid: maxRpid,
+          last_polled_at: new Date(),
+          last_poll_status: 'ok',
+          last_poll_error: null,
+        },
+      });
+    }
+  } else if (!partialFailure) {
     const current = await prisma.bilibiliVideo.findUnique({ where: { id: video.id } });
     if (current?.last_poll_status !== 'error') {
       await prisma.bilibiliVideo.update({
@@ -266,7 +279,10 @@ async function pollVideoComments(
     }
   }
 
-  return { status: 'success', new_comments: injected };
+  return {
+    status: partialFailure ? (allComments.length > 0 ? 'partial_error' : 'error') : 'success',
+    new_comments: injected,
+  };
 }
 
 export async function pollAllVideos(): Promise<PollResult> {

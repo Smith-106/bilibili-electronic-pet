@@ -111,4 +111,79 @@ describe('platform control state coverage gaps', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('propagates explicit reset tombstones and refreshes stale shared control state after 5s TTL (W1-02)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-09T04:00:00.000Z'));
+    const { dir, filePath } = createTempStatePath();
+
+    const backing = new Map<string, string>();
+    const sharedStore = {
+      async get(key: string) {
+        return backing.get(key) ?? null;
+      },
+      async set(key: string, value: string) {
+        backing.set(key, value);
+      },
+      async del(key: string) {
+        backing.delete(key);
+      },
+      async incrBy(key: string, delta: number) {
+        const next = Number.parseInt(backing.get(key) ?? '0', 10) + delta;
+        backing.set(key, String(next));
+        return next;
+      },
+    };
+
+    try {
+      const controlState = await importFreshControlState(filePath);
+      const sharedRuntime = await import('../src/lib/shared-runtime-state.js');
+      sharedRuntime.setSharedRuntimeStoreForTest(sharedStore);
+
+      // Process A sets qq paused
+      controlState.setPlatformControlState('qq', {
+        enabled: false,
+        updatedAt: '2026-06-09T04:00:00.000Z',
+      });
+      await Promise.resolve();
+
+      // Advance 6s and simulate remote reset tombstone written by another process
+      vi.advanceTimersByTime(6_000);
+      await sharedStore.set(
+        'bili-pet:runtime:control:platform_overrides',
+        JSON.stringify({
+          __v: 2,
+          overrides: {},
+          tombstones: {},
+          resetAt: '2026-06-09T04:00:05.000Z',
+        }),
+      );
+
+      // TTL refresh clears stale local override instead of resurrecting it
+      const effective = await controlState.resolvePlatformEffectiveEnabledShared(true, 'qq');
+      expect(effective).toBe(true);
+      expect(controlState.getPlatformControlState('qq')).toBeNull();
+
+      // Verify per-platform reset writes tombstone envelope so older overrides cannot resurrect
+      vi.advanceTimersByTime(6_000);
+      controlState.setPlatformControlState('douyin', {
+        enabled: false,
+        updatedAt: '2026-06-09T04:00:10.000Z',
+      });
+      vi.advanceTimersByTime(1_000);
+      controlState.resetPlatformControlState('douyin');
+      await Promise.resolve();
+
+      const stored = JSON.parse(backing.get('bili-pet:runtime:control:platform_overrides') ?? '{}') as {
+        __v?: number;
+        tombstones?: Record<string, string>;
+      };
+      expect(stored.__v).toBe(2);
+      expect(typeof stored.tombstones?.douyin).toBe('string');
+
+      sharedRuntime.__resetSharedRuntimeStoreForTest();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -40,11 +40,10 @@ import {
 import {
   isPublishLogStorageError,
   normalizeFailureReason,
-  classifyAntiriskSubclass,
+  classifyAntiriskSubclass as baseClassifyAntiriskSubclass,
   type AntiriskSubclass,
 } from './publisher-failure.js';
 import {
-  safeCreatePublishLog,
   createReplyHash,
   resolveIntentCommentId,
   resolveIntentReplyText,
@@ -53,10 +52,12 @@ import {
   type PublishLogContext,
 } from './publisher-store.js';
 import {
+  STALE_PENDING_RESERVATION_MS,
   publishManualQueue,
   publishSimulated,
   publishWebhook,
   publishReal,
+  recordOrReclaimPublishLog,
 } from './publisher-modes.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -64,7 +65,38 @@ const log = createLogger('publisher');
 
 // ── Public re-exports (backward compatibility) ─────────────
 export { setStageReadyResolver, __resetStageReadyResolverForTest, type PublisherMode };
-export { classifyAntiriskSubclass, type AntiriskSubclass };
+export { type AntiriskSubclass };
+
+/**
+ * Antirisk subclass classifier (W0-02): preserves -352 (behavior_anomaly), -429 (rate_limit),
+ * shadowban, and additionally recognizes Bilibili -412 / HTTP 412 risk-control throttling as rate_limit.
+ */
+export function classifyAntiriskSubclass(error: unknown): AntiriskSubclass | null {
+  const base = baseClassifyAntiriskSubclass(error);
+  if (base) {
+    return base;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : typeof (error as { message?: unknown })?.message === 'string'
+          ? String((error as { message?: unknown }).message)
+          : String(error ?? '');
+  const lower = message.toLowerCase();
+  const code = (error as { code?: unknown })?.code;
+  if (
+    code === -412 ||
+    code === 412 ||
+    message.includes('-412') ||
+    /(^|\D)412(\D|$)/.test(lower) ||
+    lower.includes('precondition failed')
+  ) {
+    return 'rate_limit';
+  }
+  return null;
+}
 
 // ── Public API ─────────────────────────────────────────────
 
@@ -161,10 +193,15 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
 
     let existing: { id: number; published_at: Date | null } | null = null;
     try {
+      const stalePendingCutoff = new Date(Date.now() - STALE_PENDING_RESERVATION_MS);
       existing = await prisma.publishLog.findFirst({
         where: {
           canonical_comment_id: canonicalCommentId,
           reply_hash: replyHash,
+          OR: [
+            { status: 'published' },
+            { status: 'pending', created_at: { gte: stalePendingCutoff } },
+          ],
         },
         select: {
           id: true,
@@ -215,11 +252,11 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
         result = await publishSimulated(context, replyText);
         break;
       case 'webhook':
-        result = await publishWebhook(commentId, replyText, intent.traceId);
+        result = await publishWebhook(context, replyText, intent.traceId);
         break;
       case 'real_publish':
       default:
-        result = await publishReal(context, replyText, intent.traceId);
+        result = await publishReal(context, replyText, intent.traceId, intent.target.route);
         break;
     }
 
@@ -240,7 +277,7 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
 
     try {
       const replyHash = createReplyHash(commentId, replyText);
-      await safeCreatePublishLog({
+      await recordOrReclaimPublishLog({
         platform,
         canonical_comment_id: canonicalCommentId,
         comment_id: commentId,
@@ -285,8 +322,13 @@ export const publishIntentWithResult: PublishIntentService = async (intent) => {
     // for all non-configuration errors so sustained outages actually open the breaker.
     recordFailure(platform);
 
+    const detectedSubclass = classifyAntiriskSubclass(error);
+    const antiriskError =
+      detectedSubclass === 'rate_limit' && !baseClassifyAntiriskSubclass(error)
+        ? Object.assign(new Error('Bilibili reply API error: -412 rate_limit'), { code: -412 })
+        : error;
     const subclass = await applyUnifiedAntiriskFailure({
-      error,
+      error: antiriskError,
       platform,
       commentId,
       traceId: intent.traceId ?? canonicalCommentId,

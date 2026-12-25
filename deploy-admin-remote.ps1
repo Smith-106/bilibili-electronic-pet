@@ -30,9 +30,59 @@ function Assert-RequiredValue {
   }
 }
 
+function Assert-SafeToken {
+  param(
+    [Parameter(Mandatory = $true)][string]$Name,
+    [Parameter(Mandatory = $true)][string]$Value,
+    [Parameter(Mandatory = $true)][string]$Pattern
+  )
+
+  if ($Value -notmatch $Pattern) {
+    throw "$Name contains unsupported characters: $Value"
+  }
+}
+
+function Invoke-RemoteScript {
+  param(
+    [Parameter(Mandatory = $true)][string]$Remote,
+    [Parameter(Mandatory = $true)][string]$TempKey,
+    [Parameter(Mandatory = $true)][string]$Script,
+    [string[]]$Arguments = @()
+  )
+
+  $normalizedScript = ($Script -replace "`r`n", "`n").Replace("`r", "`n")
+  $localScript = Join-Path $env:TEMP ("bili-pet-admin-remote-" + [guid]::NewGuid().ToString("N") + ".sh")
+  $remoteScriptPath = "/tmp/bili-pet-admin-remote-$([guid]::NewGuid().ToString('N')).sh"
+  $sshArgs = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=30', '-i', $TempKey)
+  try {
+    [System.IO.File]::WriteAllText($localScript, $normalizedScript, [Text.UTF8Encoding]::new($false))
+    & scp @sshArgs $localScript "${Remote}:$remoteScriptPath"
+    if ($LASTEXITCODE -ne 0) {
+      throw "remote script upload failed"
+    }
+
+    $quotedArgs = ($Arguments | ForEach-Object { "'" + $_.Replace("'", "'`"'`"'") + "'" }) -join ' '
+    $remoteCmd = if ($quotedArgs) {
+      "bash '$remoteScriptPath' $quotedArgs; code=`$?; rm -f '$remoteScriptPath'; exit `$code"
+    } else {
+      "bash '$remoteScriptPath'; code=`$?; rm -f '$remoteScriptPath'; exit `$code"
+    }
+    & ssh @sshArgs $Remote $remoteCmd
+    if ($LASTEXITCODE -ne 0) {
+      throw "remote script execution failed"
+    }
+  } finally {
+    if (Test-Path -LiteralPath $localScript) {
+      Remove-Item -LiteralPath $localScript -Force
+    }
+  }
+}
+
 Assert-RequiredValue -Name 'KeyPath' -Value $KeyPath -Hint 'Pass -KeyPath or set BILI_PET_DEPLOY_KEY_PATH.'
 Assert-RequiredValue -Name 'User' -Value $User -Hint 'Pass -User or set BILI_PET_DEPLOY_USER.'
 Assert-RequiredValue -Name 'RemoteHost' -Value $RemoteHost -Hint 'Pass -RemoteHost or set BILI_PET_DEPLOY_HOST.'
+Assert-SafeToken -Name 'ApiContainer' -Value $ApiContainer -Pattern '^[A-Za-z0-9._-]+$'
+Assert-SafeToken -Name 'ComposeFile' -Value $ComposeFile -Pattern '^[A-Za-z0-9._/@:-]+$'
 if ($VerifyPublic) {
   Assert-RequiredValue -Name 'PublicBaseUrl' -Value $PublicBaseUrl -Hint 'Pass -PublicBaseUrl or set BILI_PET_PUBLIC_BASE_URL.'
   $PublicBaseUrl = $PublicBaseUrl.TrimEnd('/')
@@ -53,7 +103,7 @@ if (-not $SkipBuild) {
   }
 }
 
-if (-not (Test-Path $indexPath)) {
+if (-not (Test-Path -LiteralPath $indexPath)) {
   throw "missing admin bundle: $indexPath"
 }
 
@@ -65,17 +115,35 @@ if ($assetRefs.Count -eq 0) {
   throw "no admin assets found in index.html"
 }
 
+foreach ($asset in $assetRefs) {
+  $localAsset = Join-Path $adminDir ($asset -replace '^assets/', 'assets\')
+  if (-not (Test-Path -LiteralPath $localAsset)) {
+    throw "missing local asset referenced by index.html: $localAsset"
+  }
+}
+
+$assetsDir = Join-Path $adminDir "assets"
+if (-not (Test-Path -LiteralPath $assetsDir)) {
+  throw "missing admin assets directory: $assetsDir"
+}
+$allBundleFiles = @(Get-ChildItem -LiteralPath $adminDir -Recurse -File)
+$allAssetFiles = @(Get-ChildItem -LiteralPath $assetsDir -Recurse -File)
+if ($allAssetFiles.Count -lt $assetRefs.Count) {
+  throw "admin assets directory has fewer files ($($allAssetFiles.Count)) than index.html references ($($assetRefs.Count))"
+}
+
 $tmpKey = Join-Path $env:TEMP ("bili-pet-admin-deploy-key-" + [guid]::NewGuid().ToString("N"))
+$archivePath = Join-Path $env:TEMP ("bili-admin-bundle-" + [guid]::NewGuid().ToString("N") + ".tar.gz")
 Copy-Item -LiteralPath $KeyPath -Destination $tmpKey -Force
 icacls $tmpKey /inheritance:r | Out-Null
 icacls $tmpKey /grant:r "$env:USERNAME`:(F)" | Out-Null
 
 $remote = "$User@$RemoteHost"
-$remoteBundleDir = "/tmp/bili-admin-bundle"
+$remoteArchive = "/tmp/bili-admin-bundle-$([guid]::NewGuid().ToString('N')).tar.gz"
 
 try {
   Write-Output "[deploy-admin] checking current remote api image source"
-  $currentApiImage = (& ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $remote "sudo -n docker inspect --format '{{.Config.Image}}' $ApiContainer 2>/dev/null || true").Trim()
+  $currentApiImage = (& ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $remote "sudo -n docker inspect --format '{{.Config.Image}}' '$ApiContainer' 2>/dev/null || true").Trim()
   if ($LASTEXITCODE -ne 0) {
     throw "remote image source probe failed"
   }
@@ -88,64 +156,80 @@ try {
     throw "live api is running from GHCR image $currentApiImage. Refusing to persist or recreate via local-image compose. Use ./deploy-remote.ps1 -Mode ghcr -GitRef origin/master, or rerun with -AllowImageSourceChange if you intentionally want to switch runtime source."
   }
 
-  Write-Output "[deploy-admin] preparing remote bundle directory"
-  & ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $remote "rm -rf $remoteBundleDir && mkdir -p $remoteBundleDir/assets"
+  Write-Output ("[deploy-admin] packaging full admin dist directory ({0} files, {1} assets including lazy chunks)" -f $allBundleFiles.Count, $allAssetFiles.Count)
+  & tar.exe -czf $archivePath -C $adminDir .
   if ($LASTEXITCODE -ne 0) {
-    throw "remote bundle directory preparation failed"
+    throw "admin bundle archive creation failed"
   }
 
-  Write-Output "[deploy-admin] uploading index.html"
-  & scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $indexPath "${remote}:$remoteBundleDir/index.html"
+  Write-Output "[deploy-admin] uploading full admin dist archive"
+  & scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $archivePath "${remote}:$remoteArchive"
   if ($LASTEXITCODE -ne 0) {
-    throw "index.html upload failed"
-  }
-
-  foreach ($asset in $assetRefs) {
-    $localAsset = Join-Path $adminDir ($asset -replace '^assets/', 'assets\')
-    if (-not (Test-Path $localAsset)) {
-      throw "missing local asset: $localAsset"
-    }
-    Write-Output "[deploy-admin] uploading $asset"
-    & scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $localAsset "${remote}:$remoteBundleDir/$asset"
-    if ($LASTEXITCODE -ne 0) {
-      throw "asset upload failed: $asset"
-    }
+    throw "admin bundle archive upload failed"
   }
 
   $persistFlag = if ($SkipPersistImage) { "0" } else { "1" }
   $recreateFlag = if ($SkipRecreate) { "0" } else { "1" }
-  $publicFlag = if ($VerifyPublic) { "1" } else { "0" }
 
-$remoteScript = @"
+  $remoteScript = @'
 set -euo pipefail
-sudo -n docker cp $remoteBundleDir/. ${ApiContainer}:/app/public/admin/
-if [ "$persistFlag" = "1" ]; then
-  sudo -n docker commit $ApiContainer bilibili-electronic-pet_api:latest >/tmp/bili-admin-commit.out
+remote_archive="$1"
+api_container="$2"
+compose_file="$3"
+persist_flag="$4"
+recreate_flag="$5"
+expected_min_assets="$6"
+
+remote_bundle_dir="$(mktemp -d /tmp/bili-admin-bundle.XXXXXX)"
+cleanup() {
+  rm -rf "$remote_bundle_dir" "$remote_archive"
+}
+trap cleanup EXIT
+
+tar -xzf "$remote_archive" -C "$remote_bundle_dir"
+if [ ! -f "$remote_bundle_dir/index.html" ] || [ ! -d "$remote_bundle_dir/assets" ]; then
+  echo "extracted admin archive missing index.html or assets/" >&2
+  exit 1
 fi
-if [ "$recreateFlag" = "1" ]; then
-  sudo -n docker-compose -f $ComposeFile up -d --force-recreate api
+extracted_assets="$(find "$remote_bundle_dir/assets" -type f | wc -l | tr -d ' ')"
+echo "extracted_admin_assets=$extracted_assets"
+if [ "$extracted_assets" -lt "$expected_min_assets" ]; then
+  echo "extracted asset count ($extracted_assets) below expected ($expected_min_assets)" >&2
+  exit 1
+fi
+
+sudo -n docker exec -u 0 "$api_container" sh -lc 'mkdir -p /app/public/admin && rm -rf /app/public/admin/*'
+sudo -n docker cp "$remote_bundle_dir/." "${api_container}:/app/public/admin/"
+if [ "$persist_flag" = "1" ]; then
+  sudo -n docker commit "$api_container" bilibili-electronic-pet_api:latest >/tmp/bili-admin-commit.out
+fi
+if [ "$recreate_flag" = "1" ]; then
+  sudo -n docker-compose -f "$compose_file" up -d --force-recreate api
 else
-  sudo -n docker restart $ApiContainer
+  sudo -n docker restart "$api_container"
 fi
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-  status=`$(sudo -n docker inspect --format '{{.State.Health.Status}}' $ApiContainer 2>/dev/null || echo missing)
-  echo "api_health=`$status"
-  if [ "`$status" = "healthy" ]; then
+  status="$(sudo -n docker inspect --format '{{.State.Health.Status}}' "$api_container" 2>/dev/null || echo missing)"
+  echo "api_health=$status"
+  if [ "$status" = "healthy" ]; then
     break
   fi
   sleep 5
 done
-[ "`$(sudo -n docker inspect --format '{{.State.Health.Status}}' $ApiContainer)" = "healthy" ]
-sudo -n docker exec $ApiContainer sh -lc 'grep -o "/assets/index-[A-Za-z0-9_-]*\.js" /app/public/admin/index.html | head -n 1'
+[ "$(sudo -n docker inspect --format '{{.State.Health.Status}}' "$api_container")" = "healthy" ]
+sudo -n docker exec "$api_container" sh -lc 'grep -o "/assets/index-[A-Za-z0-9_-]*\.js" /app/public/admin/index.html | head -n 1'
 curl -fsS http://127.0.0.1:18000/health
-rm -rf $remoteBundleDir
-"@
+'@
 
-  Write-Output "[deploy-admin] applying bundle on remote container"
-  & ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $tmpKey $remote $remoteScript
-  if ($LASTEXITCODE -ne 0) {
-    throw "remote apply failed"
-  }
+  Write-Output "[deploy-admin] applying full admin bundle on remote container"
+  Invoke-RemoteScript -Remote $remote -TempKey $tmpKey -Script $remoteScript -Arguments @(
+    $remoteArchive,
+    $ApiContainer,
+    $ComposeFile,
+    $persistFlag,
+    $recreateFlag,
+    [string]$allAssetFiles.Count
+  )
 
   if ($VerifyPublic) {
     $expectedAsset = "/" + ($scriptRefs | Select-Object -First 1)
@@ -170,7 +254,10 @@ rm -rf $remoteBundleDir
     }
   }
 } finally {
-  if (Test-Path $tmpKey) {
+  if (Test-Path -LiteralPath $archivePath) {
+    Remove-Item -LiteralPath $archivePath -Force
+  }
+  if (Test-Path -LiteralPath $tmpKey) {
     Remove-Item -LiteralPath $tmpKey -Force
   }
 }

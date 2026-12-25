@@ -1,8 +1,27 @@
+import { createHmac } from 'node:crypto';
 import Fastify from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { registerGatewayPublishRoutes, type GatewayPublishRouteDependencies } from '../src/routes/gateway-publish.js';
+import {
+  __resetGatewayReplayCacheForTest,
+  registerGatewayPublishRoutes,
+  type GatewayPublishRouteDependencies,
+} from '../src/routes/gateway-publish.js';
+import {
+  __resetSharedRuntimeStoreForTest,
+  setSharedRuntimeStoreForTest,
+} from '../src/lib/shared-runtime-state.js';
+import {
+  ADMIN_SESSION_COOKIE_NAME,
+  __resetRevokedAdminSessionsForTest,
+  issueAdminSession,
+  revokeAdminSessionToken,
+} from '../src/server/admin-auth.js';
+import { checkApiKey } from '../src/server/auth-prehandler.js';
 import type { GatewayPublishPayload, RuntimeSettings } from '../src/server/contracts.js';
+import { gatewaySignaturePayload } from '../src/server/defaults/gateway-payload-helpers.js';
+import { defaultVerifyPayloadSignature } from '../src/server/defaults/publish-execution.js';
+import { stableStringify } from '../src/server/normalizers.js';
 
 const prisma = vi.hoisted(() => ({
   publishLog: {
@@ -145,41 +164,96 @@ const payload = {
   source: 'manual',
 };
 
+const trackedEnvKeys = ['NODE_ENV', 'GATEWAY_HMAC_REQUIRE_TIMESTAMP'] as const;
+const savedEnv = new Map<string, string | undefined>();
+
+function signCanonicalPayload(data: Record<string, unknown>, secret: string): string {
+  return createHmac('sha256', secret).update(stableStringify(data), 'utf8').digest('hex');
+}
+
+beforeEach(() => {
+  savedEnv.clear();
+  for (const key of trackedEnvKeys) {
+    savedEnv.set(key, process.env[key]);
+  }
+  delete process.env.GATEWAY_HMAC_REQUIRE_TIMESTAMP;
+  __resetGatewayReplayCacheForTest();
+  setSharedRuntimeStoreForTest(null);
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const key of trackedEnvKeys) {
+    const previous = savedEnv.get(key);
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  }
+  __resetGatewayReplayCacheForTest();
+  setSharedRuntimeStoreForTest(null);
   prisma.publishLog.count.mockReset();
   prisma.publishLog.findMany.mockReset();
 });
 
 describe('gateway publish route coverage', () => {
-  it('rejects invalid publish payloads and production partial auth configuration', async () => {
-    const previous = process.env.NODE_ENV;
+  it('enforces auth before payload validation in production (W0-06)', async () => {
     process.env.NODE_ENV = 'production';
-    const { app } = createApp({
+    const partialApp = createApp({
       settings: buildSettings({ apiKey: 'api-key', gatewayToken: 'token', gatewayHmacSecret: '' }),
+    });
+    const fullAuthApp = createApp({
+      settings: buildSettings({ apiKey: 'api-key', gatewayToken: 'token', gatewayHmacSecret: 'hmac-secret' }),
+      gatewaySignaturePayload,
+      verifyPayloadSignature: defaultVerifyPayloadSignature,
     });
 
     try {
-      const invalid = await app.inject({
+      // Production with partial auth must fail closed (503) BEFORE payload validation (400)
+      const invalidUnderPartialAuth = await partialApp.app.inject({
         method: 'POST',
         url: '/gateway/publish',
         payload: { comment_id: 'comment-1' },
       });
-      const partialAuth = await app.inject({
+      const partialAuth = await partialApp.app.inject({
         method: 'POST',
         url: '/gateway/publish',
         payload,
         headers: { 'x-api-key': 'api-key', authorization: 'Bearer token' },
       });
 
-      expect(invalid.statusCode).toBe(400);
-      expect(invalid.json()).toEqual({ detail: 'invalid_payload' });
+      expect(invalidUnderPartialAuth.statusCode).toBe(503);
+      expect(invalidUnderPartialAuth.json()).toEqual({ detail: 'gateway_auth_unconfigured' });
       expect(partialAuth.statusCode).toBe(503);
       expect(partialAuth.json()).toEqual({ detail: 'gateway_auth_unconfigured' });
+
+      // Full auth configured: unauthenticated invalid payload gets 401 BEFORE 400
+      const unauthInvalid = await fullAuthApp.app.inject({
+        method: 'POST',
+        url: '/gateway/publish',
+        payload: { comment_id: 'comment-1' },
+      });
+      expect(unauthInvalid.statusCode).toBe(401);
+      expect(unauthInvalid.json()).toEqual({ detail: 'unauthorized' });
+
+      // Only a fully authenticated + validly signed request reaches 400 invalid_payload
+      const ts = String(Math.floor(Date.now() / 1000));
+      const invalidBody = { comment_id: 'comment-1' };
+      const sig = signCanonicalPayload({ ...invalidBody, platform: 'bilibili', timestamp: ts }, 'hmac-secret');
+      const authInvalid = await fullAuthApp.app.inject({
+        method: 'POST',
+        url: '/gateway/publish',
+        headers: {
+          'x-api-key': 'api-key',
+          authorization: 'Bearer token',
+          'x-timestamp': ts,
+          'x-signature': sig,
+        },
+        payload: invalidBody,
+      });
+      expect(authInvalid.statusCode).toBe(400);
+      expect(authInvalid.json()).toEqual({ detail: 'invalid_payload' });
     } finally {
-      if (previous == null) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = previous;
-      await app.close();
+      await partialApp.app.close();
+      await fullAuthApp.app.close();
     }
   });
 
@@ -470,5 +544,290 @@ describe('gateway publish route coverage', () => {
     expect(listAdminGatewayLogs).toHaveBeenCalledWith({ commentId: 'c-2', limit: 200 });
 
     await app.close();
+  });
+
+  it('binds platform + x-timestamp in HMAC, enforces ±300s window, and rejects replays (W0-06)', async () => {
+    process.env.GATEWAY_HMAC_REQUIRE_TIMESTAMP = 'true';
+    const secret = 'hmac-secret-w006';
+    const { app } = createApp({
+      settings: buildSettings({
+        apiKey: 'api-key',
+        gatewayToken: 'token',
+        gatewayHmacSecret: secret,
+      }),
+      gatewaySignaturePayload,
+      verifyPayloadSignature: defaultVerifyPayloadSignature,
+    });
+
+    const parsed = parsePublishPayload(payload)!;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ts = String(nowSec);
+    const douyinSignedPayload = gatewaySignaturePayload(parsed, { platform: 'douyin', timestamp: ts });
+    const douyinSig = signCanonicalPayload(douyinSignedPayload, secret);
+
+    // 1. Missing x-timestamp rejected when timestamp enforcement is active
+    const missingTs = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/douyin',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-signature': douyinSig,
+      },
+      payload,
+    });
+    expect(missingTs.statusCode).toBe(401);
+    expect(missingTs.json()).toEqual({ detail: 'timestamp_out_of_window' });
+
+    // 2. Stale (>300s), future (>300s), and malformed x-timestamp rejected
+    for (const badTs of [String(nowSec - 301), String(nowSec + 301), 'not-a-ts']) {
+      const badTsSig = signCanonicalPayload(
+        gatewaySignaturePayload(parsed, { platform: 'douyin', timestamp: badTs }),
+        secret,
+      );
+      const res = await app.inject({
+        method: 'POST',
+        url: '/gateway/publish/douyin',
+        headers: {
+          'x-api-key': 'api-key',
+          authorization: 'Bearer token',
+          'x-timestamp': badTs,
+          'x-signature': badTsSig,
+        },
+        payload,
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toEqual({ detail: 'timestamp_out_of_window' });
+    }
+
+    // 3. Cross-platform replay (signature bound to 'douyin' sent to '/gateway/publish/qq') rejected
+    const crossPlatform = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/qq',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-timestamp': ts,
+        'x-signature': douyinSig,
+      },
+      payload,
+    });
+    expect(crossPlatform.statusCode).toBe(401);
+    expect(crossPlatform.json()).toEqual({ detail: 'invalid_signature' });
+
+    // 4. First valid signed request succeeds
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/douyin',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-timestamp': ts,
+        'x-signature': douyinSig,
+      },
+      payload,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json()).toMatchObject({ ok: true, published: true });
+
+    // 5. Replaying exact same signed request within 300s is rejected (in-memory fallback)
+    const replayRes = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/douyin',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-timestamp': ts,
+        'x-signature': douyinSig,
+      },
+      payload,
+    });
+    expect(replayRes.statusCode).toBe(401);
+    expect(replayRes.json()).toEqual({ detail: 'replay_detected' });
+
+    // 6. Shared runtime store (Redis-backed anti-replay) detects replay across instances
+    const counters = new Map<string, number>();
+    setSharedRuntimeStoreForTest({
+      get: async () => null,
+      set: async () => {},
+      del: async () => {},
+      incrBy: async (key: string, by = 1) => {
+        const next = (counters.get(key) ?? 0) + by;
+        counters.set(key, next);
+        return next;
+      },
+    });
+    const nonceSig = signCanonicalPayload(
+      gatewaySignaturePayload(parsed, { platform: 'douyin', timestamp: ts, nonce: 'nonce-redis-1' }),
+      secret,
+    );
+    const firstShared = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/douyin',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-timestamp': ts,
+        'x-nonce': 'nonce-redis-1',
+        'x-signature': nonceSig,
+      },
+      payload,
+    });
+    expect(firstShared.statusCode).toBe(200);
+    // Simulate second process with empty local replay cache hitting same shared store
+    __resetGatewayReplayCacheForTest();
+    const secondShared = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish/douyin',
+      headers: {
+        'x-api-key': 'api-key',
+        authorization: 'Bearer token',
+        'x-timestamp': ts,
+        'x-nonce': 'nonce-redis-1',
+        'x-signature': nonceSig,
+      },
+      payload,
+    });
+    expect(secondShared.statusCode).toBe(401);
+    expect(secondShared.json()).toEqual({ detail: 'replay_detected' });
+
+    await app.close();
+  });
+
+  it('short-circuits dry_run before reservePublishLog and finalizes reservation on unexpected dispatch throw (W0-02)', async () => {
+    const reservePublishLog = vi.fn(() => ({ duplicate: false, reservationKey: 'reservation-throw' }));
+    const finalizePublishLog = vi.fn();
+    const publishGatewayReply = vi.fn();
+
+    const dryApp = createApp({
+      settings: buildSettings({ publisherMode: 'dry_run' }),
+      reservePublishLog,
+      finalizePublishLog,
+      publishGatewayReply,
+    });
+    const dryRes = await dryApp.app.inject({
+      method: 'POST',
+      url: '/gateway/publish',
+      payload,
+    });
+    expect(dryRes.statusCode).toBe(200);
+    expect(dryRes.json()).toMatchObject({ ok: true, published: true, reason: 'dry_run_skipped' });
+    expect(reservePublishLog).not.toHaveBeenCalled();
+    expect(publishGatewayReply).not.toHaveBeenCalled();
+    await dryApp.app.close();
+
+    // Unexpected throw after reservePublishLog must finalize reservation as 'failed' (no pending zombie)
+    const throwingGateway = vi.fn().mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    const throwApp = createApp({
+      settings: buildSettings({ publisherMode: 'real_publish' }),
+      reservePublishLog,
+      finalizePublishLog,
+      publishGatewayReply: throwingGateway,
+      normalizePublishFailureReason: (reason) => (reason?.includes('ECONNREFUSED') ? 'network_error' : 'publish_failed'),
+    });
+    const throwRes = await throwApp.app.inject({
+      method: 'POST',
+      url: '/gateway/publish',
+      payload,
+    });
+    expect(throwRes.statusCode).toBe(200);
+    expect(throwRes.json()).toMatchObject({ ok: false, published: false, reason: 'network_error' });
+    expect(reservePublishLog).toHaveBeenCalledOnce();
+    expect(finalizePublishLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reservationKey: 'reservation-throw',
+        status: 'failed',
+        failureReason: 'network_error',
+      }),
+    );
+    await throwApp.app.close();
+  });
+
+  it('uses 2x HMAC window TTL (600s) for gateway anti-replay and enforces cross-instance Redis revocation on log routes (STD-001/STD-002)', async () => {
+    const secret = 'hmac-secret-2x-window';
+    const settings = buildSettings({
+      apiKey: 'api-key',
+      adminSessionSecret: 'gateway-log-session-secret',
+      adminSessionTtlSeconds: 3600,
+      gatewayToken: 'token',
+      gatewayHmacSecret: secret,
+    });
+    const capturedTtls: number[] = [];
+    const sharedMap = new Map<string, string>();
+    const counters = new Map<string, number>();
+    setSharedRuntimeStoreForTest({
+      async get(key) {
+        return sharedMap.get(key) ?? null;
+      },
+      async set(key, value) {
+        sharedMap.set(key, value);
+      },
+      async del(key) {
+        sharedMap.delete(key);
+      },
+      async incrBy(key, by = 1, ttlMs = 0) {
+        capturedTtls.push(ttlMs);
+        const next = (counters.get(key) ?? 0) + by;
+        counters.set(key, next);
+        return next;
+      },
+    });
+
+    prisma.publishLog.count.mockResolvedValue(0);
+    prisma.publishLog.findMany.mockResolvedValue([]);
+
+    const { app } = createApp({
+      settings,
+      checkApiKey: (request, reply) => checkApiKey(request, reply, settings),
+      verifyPayloadSignature: defaultVerifyPayloadSignature,
+      gatewaySignaturePayload,
+    });
+
+    try {
+      const ts = String(Math.floor(Date.now() / 1000) + 120);
+      const parsed = parsePublishPayload(payload)!;
+      const sig = createHmac('sha256', secret)
+        .update(stableStringify(gatewaySignaturePayload(parsed, { platform: 'douyin', timestamp: ts, nonce: 'n-2x' })), 'utf8')
+        .digest('hex');
+
+      const publishRes = await app.inject({
+        method: 'POST',
+        url: '/gateway/publish/douyin',
+        headers: {
+          'x-api-key': 'api-key',
+          authorization: 'Bearer token',
+          'x-timestamp': ts,
+          'x-nonce': 'n-2x',
+          'x-signature': sig,
+        },
+        payload,
+      });
+      expect(publishRes.statusCode).toBe(200);
+      expect(capturedTtls).toContain(600_000);
+
+      // 日志读取端点在跨进程 Redis 吊销后必须返回 401
+      const token = issueAdminSession(settings)!.token;
+      const beforeRevoke = await app.inject({
+        method: 'GET',
+        url: '/gateway/publish-logs',
+        headers: { cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}` },
+      });
+      expect(beforeRevoke.statusCode).toBe(200);
+
+      await revokeAdminSessionToken(token, settings);
+      __resetRevokedAdminSessionsForTest();
+
+      const afterRevoke = await app.inject({
+        method: 'GET',
+        url: '/gateway/publish-logs',
+        headers: { cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}` },
+      });
+      expect(afterRevoke.statusCode).toBe(401);
+    } finally {
+      __resetGatewayReplayCacheForTest();
+      __resetRevokedAdminSessionsForTest();
+      __resetSharedRuntimeStoreForTest();
+      await app.close();
+    }
   });
 });

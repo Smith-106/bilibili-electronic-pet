@@ -2,7 +2,11 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { decrypt, encrypt, isEncryptionAvailable } from '../src/services/credential-crypto.js';
 
-const trackedEnvKeys = ['CREDENTIAL_ENCRYPTION_KEY', 'BILIBILI_COOKIE_ENCRYPTION_KEY'] as const;
+const trackedEnvKeys = [
+  'CREDENTIAL_ENCRYPTION_KEY',
+  'CREDENTIAL_ENCRYPTION_KEY_PREVIOUS',
+  'BILIBILI_COOKIE_ENCRYPTION_KEY',
+] as const;
 const originalEnv = Object.fromEntries(trackedEnvKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof trackedEnvKeys)[number],
   string | undefined
@@ -87,5 +91,37 @@ describe('credential crypto service', () => {
     process.env.CREDENTIAL_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
     expect(() => decrypt('not-valid-base64')).toThrowError();
+  });
+
+  it('enforces strict 64-char hex validation and rejects non-hex or padded keys (W1-02)', () => {
+    // 64 chars with non-hex characters
+    process.env.CREDENTIAL_ENCRYPTION_KEY = `${'g'.repeat(2)}${'a'.repeat(62)}`;
+    expect(isEncryptionAvailable()).toBe(false);
+
+    // 66 chars with valid 64-hex prefix + trailing junk (Buffer.from alone would silently truncate)
+    process.env.CREDENTIAL_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefzz';
+    expect(isEncryptionAvailable()).toBe(false);
+  });
+
+  it('supports zero-downtime key rotation via CREDENTIAL_ENCRYPTION_KEY_PREVIOUS (W1-02)', () => {
+    const oldKey = '1111111111111111111111111111111111111111111111111111111111111111';
+    const newKey = '2222222222222222222222222222222222222222222222222222222222222222';
+
+    process.env.CREDENTIAL_ENCRYPTION_KEY = oldKey;
+    const oldCiphertext = encrypt('rotated-cookie-secret');
+
+    // Rotate primary key while keeping old key in CREDENTIAL_ENCRYPTION_KEY_PREVIOUS
+    process.env.CREDENTIAL_ENCRYPTION_KEY = newKey;
+    process.env.CREDENTIAL_ENCRYPTION_KEY_PREVIOUS = oldKey;
+
+    expect(decrypt(oldCiphertext)).toBe('rotated-cookie-secret');
+
+    const newCiphertext = encrypt('fresh-cookie-secret');
+    expect(decrypt(newCiphertext)).toBe('fresh-cookie-secret');
+
+    // Removing previous key stops decrypting old ciphertext while new ciphertext still decrypts
+    delete process.env.CREDENTIAL_ENCRYPTION_KEY_PREVIOUS;
+    expect(() => decrypt(oldCiphertext)).toThrowError();
+    expect(decrypt(newCiphertext)).toBe('fresh-cookie-secret');
   });
 });

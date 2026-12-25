@@ -1,12 +1,21 @@
 import { getPrisma } from '../../lib/prisma.js';
 import { DuplicateKeyError, isPrismaP2002 } from '../../lib/duplicate-key-error.js';
+import {
+  getEffectiveRoleProfile,
+  getEffectiveStyleProfile,
+  refreshRuntimeProfilesIfStale,
+  setEffectiveRoleProfile,
+  setEffectiveStyleProfile,
+} from '../../services/runtime-profiles.js';
 import type { RoleCard, RoleCardValue } from '../contracts.js';
 import { normalizeNullableIsoTimestamp, normalizeRoleCardRecord, serializeRoleCardValue } from '../normalizers.js';
+
+export { refreshRuntimeProfilesIfStale };
 
 export function defaultGetStyleProfile(): { ok: boolean; style_profile: string; preset_profiles: string[] } {
   return {
     ok: true,
-    style_profile: 'auto',
+    style_profile: getEffectiveStyleProfile(),
     preset_profiles: ['auto', 'empathy', 'meme', 'normal'],
   };
 }
@@ -14,18 +23,17 @@ export function defaultGetStyleProfile(): { ok: boolean; style_profile: string; 
 export async function defaultSetStyleProfile(input: {
   styleProfile: string;
 }): Promise<{ ok: boolean; style_profile: string }> {
-  // Update runtime setting via environment override
-  process.env.STYLE_PROFILE_DEFAULT = input.styleProfile;
+  const styleProfile = await setEffectiveStyleProfile(input.styleProfile);
   return {
     ok: true,
-    style_profile: input.styleProfile,
+    style_profile: styleProfile,
   };
 }
 
 export function defaultGetRoleProfile(): { ok: boolean; role_profile: string; preset_profiles: string[] } {
   return {
     ok: true,
-    role_profile: process.env.ROLE_PROFILE_DEFAULT || 'auto',
+    role_profile: getEffectiveRoleProfile('auto'),
     preset_profiles: ['auto', 'default', 'comfort', 'playful'],
   };
 }
@@ -33,11 +41,10 @@ export function defaultGetRoleProfile(): { ok: boolean; role_profile: string; pr
 export async function defaultSetRoleProfile(input: {
   roleProfile: string;
 }): Promise<{ ok: boolean; role_profile: string }> {
-  // Update runtime setting via environment override
-  process.env.ROLE_PROFILE_DEFAULT = input.roleProfile;
+  const roleProfile = await setEffectiveRoleProfile(input.roleProfile);
   return {
     ok: true,
-    role_profile: input.roleProfile,
+    role_profile: roleProfile,
   };
 }
 
@@ -169,24 +176,34 @@ export async function defaultDisableRoleCard(input: {
 
 export async function defaultActivateRoleCard(input: {
   cardKey: string;
-}): Promise<{ ok: boolean; active_role_card_key: string }> {
+}): Promise<{ ok: boolean; active_role_card_key: string } | null> {
   const prisma = getPrisma();
-  await prisma.roleCard.updateMany({
-    data: {
-      is_active: false,
-    },
-  });
-  const item = await prisma.roleCard.update({
-    where: { key: input.cardKey },
-    data: {
-      enabled: true,
-      is_active: true,
-      updated_at: new Date(),
-    },
-  });
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.roleCard.findUnique({
+      where: { key: input.cardKey },
+    });
+    if (!existing) {
+      return null;
+    }
 
-  return {
-    ok: true,
-    active_role_card_key: item.key,
-  };
+    await tx.roleCard.updateMany({
+      where: { key: { not: input.cardKey } },
+      data: {
+        is_active: false,
+      },
+    });
+    const item = await tx.roleCard.update({
+      where: { key: input.cardKey },
+      data: {
+        enabled: true,
+        is_active: true,
+        updated_at: new Date(),
+      },
+    });
+
+    return {
+      ok: true,
+      active_role_card_key: item.key,
+    };
+  });
 }

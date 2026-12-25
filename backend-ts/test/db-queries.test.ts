@@ -617,12 +617,13 @@ describe('knowledge, user state, and publish log queries', () => {
       where: { user_id: 'alice' },
       update: {
         recent_phrases: JSON.stringify({ phrases: ['world'] }),
-        cooldown_enabled: false,
+        updated_at: expect.any(Date),
       },
       create: {
         user_id: 'alice',
         recent_phrases: JSON.stringify({ phrases: ['world'] }),
         cooldown_enabled: false,
+        updated_at: expect.any(Date),
       },
     });
   });
@@ -663,13 +664,13 @@ describe('knowledge, user state, and publish log queries', () => {
     expect(mockPrisma.userState.upsert).toHaveBeenCalledWith({
       where: { user_id: 'bob' },
       update: {
-        recent_phrases: JSON.stringify({}),
-        cooldown_enabled: false,
+        updated_at: expect.any(Date),
       },
       create: {
         user_id: 'bob',
         recent_phrases: JSON.stringify({}),
         cooldown_enabled: false,
+        updated_at: expect.any(Date),
       },
     });
   });
@@ -1220,7 +1221,6 @@ describe('memory repository and service', () => {
         content: 'Default item',
         content_type: 'note',
         source: 'operator',
-        item_metadata: '{}',
         updated_at: expect.any(Date),
       },
       create: {

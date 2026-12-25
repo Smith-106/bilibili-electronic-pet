@@ -349,6 +349,37 @@ describe('douyin sidecar server', () => {
     await app.close();
   });
 
+  it('rejects mock driver mode in production even with a valid bearer token', async () => {
+    const app = createServer({
+      NODE_ENV: 'production',
+      DOUYIN_SIDECAR_TOKEN: 'secret-token',
+      DOUYIN_DRIVER_MODE: 'mock',
+    });
+    const healthz = await app.inject({ method: 'GET', url: '/healthz' });
+    expect(healthz.statusCode).toBe(200);
+    expect(healthz.json()).toMatchObject({ ok: true, service: 'douyin-sidecar', mode: 'mock' });
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer secret-token' },
+      payload: {
+        platform: 'douyin',
+        comment_id: 'comment-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-prod-mock-1',
+      },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      published: false,
+      reason: 'mock_mode_forbidden_in_production',
+    });
+    await app.close();
+  });
+
   it('rejects wrong-length bearer tokens and propagates x-trace-id header', async () => {
     const app = createServer({ DOUYIN_SIDECAR_TOKEN: 'secret-token' });
     const badResponse = await app.inject({

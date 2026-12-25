@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -9,20 +9,67 @@ interface CopyableIdProps {
   className?: string
 }
 
+function fallbackCopyWithTextarea(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) return false
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '-9999px'
+  textarea.style.left = '-9999px'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  try {
+    textarea.focus()
+    textarea.select()
+    return typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+  } catch {
+    return false
+  } finally {
+    document.body.removeChild(textarea)
+  }
+}
+
 /**
  * 可点击复制的等宽标识符（Job ID / BVID / Space Key 等），复制后提供 1.6s 视觉与屏幕阅读器反馈。
+ * 在非 HTTPS 或禁用 Clipboard API 环境下自动降级为临时 textarea + execCommand('copy')，卸载时清理定时器。
  */
 export function CopyableId({ value, display, label, className }: CopyableIdProps) {
   const [copied, setCopied] = useState(false)
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
+      }
+    }
+  }, [])
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard?.writeText(value)
-    } catch {
-      // 忽略受限环境下的剪贴板错误
+    let copiedOk = false
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(value)
+        copiedOk = true
+      } catch {
+        copiedOk = fallbackCopyWithTextarea(value)
+      }
+    } else {
+      copiedOk = fallbackCopyWithTextarea(value)
     }
+
+    if (!copiedOk) return
+
     setCopied(true)
-    setTimeout(() => setCopied(false), 1600)
+    if (resetTimerRef.current !== null) {
+      clearTimeout(resetTimerRef.current)
+    }
+    resetTimerRef.current = setTimeout(() => {
+      resetTimerRef.current = null
+      setCopied(false)
+    }, 1600)
   }
 
   return (
@@ -38,9 +85,9 @@ export function CopyableId({ value, display, label, className }: CopyableIdProps
     >
       <span className="truncate">{display ?? value}</span>
       {copied ? (
-        <Check className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+        <Check className="size-3.5 shrink-0 text-success" aria-hidden="true" focusable="false" />
       ) : (
-        <Copy className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <Copy className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" focusable="false" />
       )}
     </button>
   )

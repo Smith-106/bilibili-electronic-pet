@@ -145,7 +145,7 @@ export type AdminManagementRouteDependencies = {
     | { ok: boolean; item: { key: string; enabled: boolean; is_active: boolean; updated_at: string | null } };
   activateRoleCard: (input: {
     cardKey: string;
-  }) => Promise<{ ok: boolean; active_role_card_key: string }> | { ok: boolean; active_role_card_key: string };
+  }) => Promise<{ ok: boolean; active_role_card_key: string } | null> | { ok: boolean; active_role_card_key: string } | null;
 };
 
 export function parseOptionalString(value: unknown, maxLength = 255): string | undefined {

@@ -7,7 +7,9 @@
  */
 
 import type { SearchWebService, BuildSearchContextService } from './interfaces.js';
+import { computeTokenOverlapScore, tokenizeCjk } from '../lib/cjk-tokenizer.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { fetchJson } from '../lib/http-client.js';
 import { createLogger } from '../lib/logger.js';
 import { ensureTraceId, recordObservabilityEvent } from './observability.js';
 
@@ -95,22 +97,38 @@ interface RawSearchItem {
 // Query expansion (migrated from Python _expand_queries)
 // ============================================================
 
+const CJK_ONLY_REGEX = /^[\u3400-\u4dbf\u4e00-\u9fff]+$/u;
+
 function expandQueries(query: string): string[] {
   const cleaned = cleanQuery(query);
   if (!cleaned) return [];
 
   const tokens = cleaned.split(/\s+/).filter(Boolean);
-  if (tokens.length <= 2) return [cleaned];
+  if (tokens.length > 2) {
+    // Original + first-half and second-half token groups for broader recall
+    const queries = [cleaned];
+    const mid = Math.ceil(tokens.length / 2);
+    const firstHalf = tokens.slice(0, mid).join(' ');
+    const secondHalf = tokens.slice(mid).join(' ');
+    queries.push(firstHalf);
+    if (secondHalf !== firstHalf) queries.push(secondHalf);
+    return queries.slice(0, 3); // Max 3 expanded queries
+  }
 
-  // Original + first-half and second-half token groups for broader recall
-  const queries = [cleaned];
-  const mid = Math.ceil(tokens.length / 2);
-  const firstHalf = tokens.slice(0, mid).join(' ');
-  const secondHalf = tokens.slice(mid).join(' ');
-  queries.push(firstHalf);
-  if (secondHalf !== firstHalf) queries.push(secondHalf);
+  // Unspaced CJK sentences (length >= 6): split into overlapping halves for multi-term CJK recall.
+  if (tokens.length === 1 && CJK_ONLY_REGEX.test(cleaned)) {
+    const chars = Array.from(cleaned);
+    if (chars.length >= 6) {
+      const mid = Math.ceil(chars.length / 2);
+      const firstHalf = chars.slice(0, mid).join('');
+      const secondHalf = chars.slice(mid).join('');
+      const queries = [cleaned, firstHalf];
+      if (secondHalf && secondHalf !== firstHalf) queries.push(secondHalf);
+      return queries.slice(0, 3);
+    }
+  }
 
-  return queries.slice(0, 3); // Max 3 expanded queries
+  return [cleaned];
 }
 
 // ============================================================
@@ -126,25 +144,22 @@ function cleanQuery(query: string): string {
 }
 
 // ============================================================
-// Reranking (migrated from Python _rerank_items)
+// Reranking (migrated from Python _rerank_items, upgraded with CJK tokenizer)
 // ============================================================
 
 function rerankItems(items: RawSearchItem[], query: string): RawSearchItem[] {
   if (items.length === 0) return items;
 
-  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return items;
+  const queryTokens = tokenizeCjk(query);
+  if (queryTokens.length === 0) return items;
 
-  const scored = items.map((item) => {
-    const text = `${item.title || ''} ${item.snippet || ''}`.toLowerCase();
-    let score = 0;
-    for (const token of tokens) {
-      if (text.includes(token)) score += 1;
-    }
-    return { item, score };
+  const scored = items.map((item, index) => {
+    const text = `${item.title || ''} ${item.snippet || ''}`;
+    const score = computeTokenOverlapScore(query, text);
+    return { item, score, index };
   });
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return scored.map((s) => s.item);
 }
 
@@ -184,24 +199,22 @@ function truncateSnippet(snippet: string | undefined): string | undefined {
 
 async function searchSerpAPI(query: string, config: SearchConfig): Promise<RawSearchItem[]> {
   try {
-    const url = `${config.baseUrl}?api_key=${config.apiKey}&q=${encodeURIComponent(query)}&num=${config.maxResults}`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-
-    try {
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeoutId);
-      if (!response.ok) return [];
-      const data = await response.json();
-      return (data.organic_results || []).map((r: { link: string; title?: string; snippet?: string }) => ({
-        source: r.link,
-        title: r.title,
-        snippet: r.snippet,
-      }));
-    } catch (error) {
-      clearTimeout(timeoutId);
-      throw error;
-    }
+    const url = `${config.baseUrl}?api_key=${encodeURIComponent(config.apiKey)}&q=${encodeURIComponent(query)}&num=${config.maxResults}`;
+    const response = await fetchJson<{ organic_results?: Array<{ link: string; title?: string; snippet?: string }> }>(
+      url,
+      {
+        timeoutMs: config.timeout,
+        urlGuard: { allowPrivate: false, allowHttp: false },
+        readErrorBody: false,
+      },
+    );
+    if (!response.ok) return [];
+    const data = response.data ?? {};
+    return (data.organic_results || []).map((r) => ({
+      source: r.link,
+      title: r.title,
+      snippet: r.snippet,
+    }));
   } catch (error) {
     log.error('[search] SerpAPI error', error);
     emitSearchProviderFailed('serpapi', error);
@@ -212,29 +225,24 @@ async function searchSerpAPI(query: string, config: SearchConfig): Promise<RawSe
 async function searchBing(query: string, config: SearchConfig): Promise<RawSearchItem[]> {
   try {
     const url = `${config.baseUrl}?q=${encodeURIComponent(query)}&count=${config.maxResults}`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-
-    try {
-      const response = await fetch(url, {
-        headers: { 'Ocp-Apim-Subscription-Key': config.apiKey },
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (!response.ok) return [];
-      const data = await response.json();
-      if (data.webPages?.value) {
-        return data.webPages.value.map((item: { url: string; name?: string; snippet?: string }) => ({
-          source: item.url,
-          title: item.name,
-          snippet: item.snippet,
-        }));
-      }
-      return [];
-    } catch (error) {
-      clearTimeout(timeoutId);
-      throw error;
+    const response = await fetchJson<{
+      webPages?: { value?: Array<{ url: string; name?: string; snippet?: string }> };
+    }>(url, {
+      headers: { 'Ocp-Apim-Subscription-Key': config.apiKey },
+      timeoutMs: config.timeout,
+      urlGuard: { allowPrivate: false, allowHttp: false },
+      readErrorBody: false,
+    });
+    if (!response.ok) return [];
+    const data = response.data ?? {};
+    if (data.webPages?.value) {
+      return data.webPages.value.map((item) => ({
+        source: item.url,
+        title: item.name,
+        snippet: item.snippet,
+      }));
     }
+    return [];
   } catch (error) {
     log.error('[search] Bing error', error);
     emitSearchProviderFailed('bing', error);
@@ -245,27 +253,22 @@ async function searchBing(query: string, config: SearchConfig): Promise<RawSearc
 async function searchGoogle(query: string, config: SearchConfig): Promise<RawSearchItem[]> {
   try {
     const cx = process.env.SEARCH_CX || '';
-    const url = `${config.baseUrl}?key=${config.apiKey}&cx=${cx}&q=${encodeURIComponent(query)}&num=${config.maxResults}`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-
-    try {
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeoutId);
-      if (!response.ok) return [];
-      const data = await response.json();
-      if (data.items) {
-        return data.items.map((item: { link: string; title?: string; snippet?: string }) => ({
-          source: item.link,
-          title: item.title,
-          snippet: item.snippet,
-        }));
-      }
-      return [];
-    } catch (error) {
-      clearTimeout(timeoutId);
-      throw error;
+    const url = `${config.baseUrl}?key=${encodeURIComponent(config.apiKey)}&cx=${encodeURIComponent(cx)}&q=${encodeURIComponent(query)}&num=${config.maxResults}`;
+    const response = await fetchJson<{ items?: Array<{ link: string; title?: string; snippet?: string }> }>(url, {
+      timeoutMs: config.timeout,
+      urlGuard: { allowPrivate: false, allowHttp: false },
+      readErrorBody: false,
+    });
+    if (!response.ok) return [];
+    const data = response.data ?? {};
+    if (data.items) {
+      return data.items.map((item) => ({
+        source: item.link,
+        title: item.title,
+        snippet: item.snippet,
+      }));
     }
+    return [];
   } catch (error) {
     log.error('[search] Google error', error);
     emitSearchProviderFailed('google', error);

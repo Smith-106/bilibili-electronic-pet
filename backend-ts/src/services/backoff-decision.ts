@@ -126,6 +126,7 @@ export const DEFAULT_BACKOFF_CAP_SHADOWBAN_SECONDS = 600;
 export const DEFAULT_BACKOFF_CAP_RATE_LIMIT_SECONDS = 60;
 
 const MAX_BACKOFF_CAP_SECONDS = 86_400;
+const REBUILD_BACKOFF_MAX_ROWS = 2000;
 
 function resolveBackoffCapSeconds(subclass: AntiriskSubclass): number {
   if (subclass === 'behavior_anomaly') {
@@ -277,9 +278,9 @@ export async function applyBackoff(
 export async function rebuildBackoffFromDb(): Promise<void> {
   const prisma = getPrisma();
   const maxCapSeconds = Math.max(
-    DEFAULT_BACKOFF_CAP_BEHAVIOR_ANOMALY_SECONDS,
-    DEFAULT_BACKOFF_CAP_SHADOWBAN_SECONDS,
-    DEFAULT_BACKOFF_CAP_RATE_LIMIT_SECONDS,
+    resolveBackoffCapSeconds('behavior_anomaly'),
+    resolveBackoffCapSeconds('shadowban'),
+    resolveBackoffCapSeconds('rate_limit'),
   );
   const since = new Date(Date.now() - maxCapSeconds * 1000);
 
@@ -303,6 +304,7 @@ export async function rebuildBackoffFromDb(): Promise<void> {
         created_at: true,
       },
       orderBy: { created_at: 'desc' },
+      take: REBUILD_BACKOFF_MAX_ROWS,
     });
   } catch (error) {
     // Fix-Don't-Hide: log the failure, do not silently swallow. The backoffState

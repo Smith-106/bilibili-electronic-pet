@@ -2,17 +2,34 @@ name: manual-ghcr-release
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - master
+    inputs:
+      PUBLISHER_MODE:
+        description: "Publisher mode for manual pre-release smoke (safe default: manual_queue)"
+        required: false
+        default: "manual_queue"
+        type: choice
+        options:
+          - manual_queue
+          - dry_run
+          - webhook
+          - native_bilibili
+          - real_publish
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: manual-ghcr-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   pre-release-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pre-release-smoke-target
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -35,7 +52,7 @@ jobs:
           COMMENT_INGRESS_TOKEN: ${{ secrets.COMMENT_INGRESS_TOKEN }}
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
           SEARCH_PROVIDER: ${{ vars.SEARCH_PROVIDER }}
-          PUBLISHER_MODE: ${{ vars.PUBLISHER_MODE }}
+          PUBLISHER_MODE: ${{ inputs.PUBLISHER_MODE || vars.PUBLISHER_MODE || 'manual_queue' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
           SEARCH_API_KEY: ${{ secrets.SEARCH_API_KEY }}
@@ -51,6 +68,9 @@ jobs:
           BILIBILI_DEDEUSERID: ${{ secrets.BILIBILI_DEDEUSERID }}
           CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CREDENTIAL_ENCRYPTION_KEY }}
         run: |
+          set -euo pipefail
+          RESOLVED_MODE="${PUBLISHER_MODE:-manual_queue}"
+
           if [[ -z "${PRE_RELEASE_SMOKE_BASE_URL}" || -z "${PRE_RELEASE_SMOKE_API_KEY}" ]]; then
             echo "::error::Missing PRE_RELEASE_SMOKE_BASE_URL or PRE_RELEASE_SMOKE_API_KEY."
             exit 1
@@ -59,36 +79,43 @@ jobs:
             echo "::error::Missing COMMENT_INGRESS_TOKEN."
             exit 1
           fi
-
           if [[ -z "${LLM_PROVIDER}" ]]; then
             echo "::warning::LLM_PROVIDER missing; defaulting to openai."
-            export LLM_PROVIDER="openai"
           fi
-
           if [[ -z "${LLM_API_KEY}" ]]; then
             echo "::error::Missing LLM_API_KEY."
             exit 1
           fi
 
-          if [[ "${PUBLISHER_MODE}" == "webhook" ]]; then
-            if [[ -z "${PUBLISHER_WEBHOOK_URL}" ]]; then
-              echo "::error::Missing PUBLISHER_WEBHOOK_URL for webhook release smoke."
+          case "${RESOLVED_MODE}" in
+            manual_queue|dry_run)
+              echo "Validated safe non-publishing smoke mode: ${RESOLVED_MODE}"
+              ;;
+            webhook)
+              if [[ -z "${PUBLISHER_WEBHOOK_URL}" ]]; then
+                echo "::error::Missing PUBLISHER_WEBHOOK_URL for webhook release smoke."
+                exit 1
+              fi
+              ;;
+            native_bilibili|real_publish)
+              if [[ "${BILIBILI_ENABLED}" != "true" || "${BILIBILI_PUBLISH_ENABLED}" != "true" ]]; then
+                echo "::error::BILIBILI_ENABLED and BILIBILI_PUBLISH_ENABLED must both be true for native release smoke."
+                exit 1
+              fi
+              if [[ -z "${BILIBILI_SESSDATA}" || -z "${BILIBILI_BILI_JCT}" || -z "${BILIBILI_BUVID3}" ]]; then
+                echo "::error::Missing native Bilibili credentials."
+                exit 1
+              fi
+              if [[ -z "${CREDENTIAL_ENCRYPTION_KEY}" ]]; then
+                echo "::error::Missing CREDENTIAL_ENCRYPTION_KEY."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported PUBLISHER_MODE value: ${RESOLVED_MODE}"
               exit 1
-            fi
-          else
-            if [[ "${BILIBILI_ENABLED}" != "true" || "${BILIBILI_PUBLISH_ENABLED}" != "true" ]]; then
-              echo "::error::BILIBILI_ENABLED and BILIBILI_PUBLISH_ENABLED must both be true for native release smoke."
-              exit 1
-            fi
-            if [[ -z "${BILIBILI_SESSDATA}" || -z "${BILIBILI_BILI_JCT}" || -z "${BILIBILI_BUVID3}" ]]; then
-              echo "::error::Missing native Bilibili credentials."
-              exit 1
-            fi
-            if [[ -z "${CREDENTIAL_ENCRYPTION_KEY}" ]]; then
-              echo "::error::Missing CREDENTIAL_ENCRYPTION_KEY."
-              exit 1
-            fi
-          fi
+              ;;
+          esac
 
       - name: Run release smoke
         env:
@@ -98,7 +125,7 @@ jobs:
           SMOKE_DIRECT_IP: ${{ vars.PRE_RELEASE_SMOKE_ORIGIN_IP }}
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
           SEARCH_PROVIDER: ${{ vars.SEARCH_PROVIDER }}
-          PUBLISHER_MODE: ${{ vars.PUBLISHER_MODE }}
+          PUBLISHER_MODE: ${{ inputs.PUBLISHER_MODE || vars.PUBLISHER_MODE || 'manual_queue' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
           SEARCH_API_KEY: ${{ secrets.SEARCH_API_KEY }}
@@ -114,18 +141,29 @@ jobs:
           BILIBILI_DEDEUSERID: ${{ secrets.BILIBILI_DEDEUSERID }}
           CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CREDENTIAL_ENCRYPTION_KEY }}
         run: |
+          set -euo pipefail
           export LLM_PROVIDER="${LLM_PROVIDER:-openai}"
           export LLM_FALLBACK_TO_MOCK="false"
           export SEARCH_PROVIDER="${SEARCH_PROVIDER:-serpapi}"
-          export PUBLISHER_MODE="${PUBLISHER_MODE:-webhook}"
+          export PUBLISHER_MODE="${PUBLISHER_MODE:-manual_queue}"
           export BILIBILI_ENABLED="${BILIBILI_ENABLED:-false}"
           export BILIBILI_PUBLISH_ENABLED="${BILIBILI_PUBLISH_ENABLED:-false}"
 
-          if [[ "${PUBLISHER_MODE}" == "webhook" ]]; then
-            bash smoke.sh strict --base-url "$BASE_URL" --api-key "$API_KEY"
-          else
-            bash smoke.sh real-chain --base-url "$BASE_URL" --api-key "$API_KEY"
-          fi
+          case "${PUBLISHER_MODE}" in
+            manual_queue|dry_run)
+              bash smoke.sh --base-url "$BASE_URL" --api-key "$API_KEY"
+              ;;
+            webhook)
+              bash smoke.sh strict --base-url "$BASE_URL" --api-key "$API_KEY"
+              ;;
+            native_bilibili|real_publish)
+              bash smoke.sh real-chain --base-url "$BASE_URL" --api-key "$API_KEY"
+              ;;
+            *)
+              echo "::error::Unsupported PUBLISHER_MODE value: ${PUBLISHER_MODE}"
+              exit 1
+              ;;
+          esac
 
       - name: Upload pre-release smoke reports
         if: always()
@@ -138,6 +176,7 @@ jobs:
   build-release:
     needs: [pre-release-smoke]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout

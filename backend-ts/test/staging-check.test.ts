@@ -492,6 +492,7 @@ BILIBILI_PUBLISH_ENABLED=true
       'webhook_publish',
       'native_bilibili_publish',
       'comment_ingress_auth',
+      'credential_encryption',
     ]);
     expect(report.delivery_preflight.capabilities.map((entry) => entry.capability)).toEqual([
       'llm_generation',
@@ -499,11 +500,13 @@ BILIBILI_PUBLISH_ENABLED=true
       'webhook_publish',
       'native_bilibili_publish',
       'comment_ingress_auth',
+      'credential_encryption',
       'external_platform_trial',
     ]);
   });
 
   it('reports a ready preflight when delivery prerequisites are configured', () => {
+    const validEncryptionKey = '0123456789abcdef'.repeat(4);
     const { result, report } = runPreflight(`
 LLM_PROVIDER=openai
 LLM_API_KEY=sk-test
@@ -518,7 +521,7 @@ BILIBILI_PUBLISH_ENABLED=true
 BILIBILI_SESSDATA=test-sess
 BILIBILI_BILI_JCT=test-jct
 BILIBILI_BUVID3=test-buvid3
-CREDENTIAL_ENCRYPTION_KEY=test-secret
+CREDENTIAL_ENCRYPTION_KEY=${validEncryptionKey}
 COMMENT_INGRESS_TOKEN=comment-token
 `);
 
@@ -527,6 +530,7 @@ COMMENT_INGRESS_TOKEN=comment-token
     expect(result.stdout).toContain('preflight search_enrichment: status=configured');
     expect(result.stdout).toContain('preflight webhook_publish: status=configured');
     expect(result.stdout).toContain('preflight native_bilibili_publish: status=configured');
+    expect(result.stdout).toContain('preflight credential_encryption: status=configured');
     expect(report.status).toBe('preflight_ready');
     expect(report.delivery_preflight.blockers).toEqual([]);
     expect(report.delivery_preflight.capabilities).toEqual([
@@ -535,8 +539,107 @@ COMMENT_INGRESS_TOKEN=comment-token
       expect.objectContaining({ capability: 'webhook_publish', status: 'configured' }),
       expect.objectContaining({ capability: 'native_bilibili_publish', status: 'configured' }),
       expect.objectContaining({ capability: 'comment_ingress_auth', status: 'configured' }),
+      expect.objectContaining({ capability: 'credential_encryption', status: 'configured' }),
       expect.objectContaining({ capability: 'external_platform_trial', status: 'inactive' }),
     ]);
+  });
+
+  it('enforces CREDENTIAL_ENCRYPTION_KEY presence and 64-char hex format in strict preflight', () => {
+    const baseStrictEnv = `
+API_KEY=strict-local-key
+COMMENT_INGRESS_TOKEN=comment-token
+LLM_PROVIDER=openai
+LLM_API_KEY=sk-test
+LLM_FALLBACK_TO_MOCK=false
+SEARCH_PROVIDER=serpapi
+SEARCH_API_KEY=search-key
+PUBLISHER_MODE=webhook
+PUBLISHER_WEBHOOK_URL=https://example.com/webhook
+BILIBILI_ENABLED=false
+BILIBILI_PUBLISH_ENABLED=false
+`;
+
+    // 1. Missing key under --strict -> preflight_incomplete
+    const missing = runPreflight(baseStrictEnv, ['--strict']);
+    expect(missing.result.status).toBe(0);
+    expect(missing.report.status).toBe('preflight_incomplete');
+    expect(missing.report.delivery_preflight.blockers).toContain('credential_encryption');
+    expect(
+      missing.report.delivery_preflight.capabilities.find((entry) => entry.capability === 'credential_encryption'),
+    ).toMatchObject({
+      active: true,
+      status: 'missing_inputs',
+      missing_inputs: ['CREDENTIAL_ENCRYPTION_KEY (64-char hex)'],
+    });
+    expect(
+      missing.report.env_matrix.find((entry) => entry.name.startsWith('CREDENTIAL_ENCRYPTION_KEY')),
+    ).toMatchObject({
+      required: true,
+      present: false,
+      valid_format: false,
+    });
+
+    // 2. Non-hex or wrong-length key -> invalid_inputs
+    const invalid = runPreflight(`${baseStrictEnv}CREDENTIAL_ENCRYPTION_KEY=not-a-valid-64-hex-key\n`, ['--strict']);
+    expect(invalid.result.status).toBe(0);
+    expect(invalid.report.status).toBe('preflight_incomplete');
+    expect(invalid.report.delivery_preflight.blockers).toContain('credential_encryption');
+    expect(
+      invalid.report.delivery_preflight.capabilities.find((entry) => entry.capability === 'credential_encryption'),
+    ).toMatchObject({
+      active: true,
+      status: 'invalid_inputs',
+      missing_inputs: ['CREDENTIAL_ENCRYPTION_KEY (must match /^[0-9a-fA-F]{64}$/)'],
+    });
+
+    // 3. Valid 64-char hex key -> preflight_ready
+    const validKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90A1B2C3D4E5F60718293A4B5C6D7E8F90';
+    const valid = runPreflight(`${baseStrictEnv}CREDENTIAL_ENCRYPTION_KEY=${validKey}\n`, ['--strict']);
+    expect(valid.result.status).toBe(0);
+    expect(valid.report.status).toBe('preflight_ready');
+    expect(valid.report.delivery_preflight.blockers).toEqual([]);
+    expect(
+      valid.report.delivery_preflight.capabilities.find((entry) => entry.capability === 'credential_encryption'),
+    ).toMatchObject({
+      active: true,
+      status: 'configured',
+      missing_inputs: [],
+    });
+  });
+
+  it('validates repository .env.strict.local.example as strict preflight ready', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'staging-check-strict-example-'));
+    const reportPath = join(tempDir, 'report.json');
+    tempDirs.push(tempDir);
+
+    const result = spawnSync(
+      process.execPath,
+      [
+        scriptPath,
+        '--preflight-only',
+        '--strict',
+        '--env-file',
+        resolve(backendRoot, '../.env.strict.local.example'),
+        '--report',
+        reportPath,
+      ],
+      {
+        cwd: backendRoot,
+        env: buildSpawnEnv(),
+        encoding: 'utf8',
+      },
+    );
+
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+    expect(result.status).toBe(0);
+    expect(report.status).toBe('preflight_ready');
+    expect(report.delivery_preflight.blockers).toEqual([]);
+    expect(
+      report.delivery_preflight.capabilities.find((entry) => entry.capability === 'credential_encryption'),
+    ).toMatchObject({
+      active: true,
+      status: 'configured',
+    });
   });
 
   it('treats real_publish mode as native delivery capability and reports missing credentials', () => {

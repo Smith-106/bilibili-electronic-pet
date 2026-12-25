@@ -2,12 +2,25 @@ import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { registerAdminReportingRoutes } from '../src/routes/admin-reporting.js';
+import {
+  __resetSharedRuntimeStoreForTest,
+  setSharedRuntimeStoreForTest,
+} from '../src/lib/shared-runtime-state.js';
+import {
+  ADMIN_SESSION_COOKIE_NAME,
+  __resetRevokedAdminSessionsForTest,
+  issueAdminSession,
+  revokeAdminSessionToken,
+} from '../src/server/admin-auth.js';
+import { checkApiKey } from '../src/server/auth-prehandler.js';
+import { summarizeAuditLogsWindow } from '../src/services/db-queries-admin.js';
 import type { RuntimeSettings } from '../src/server/contracts.js';
 
 const mockPrisma = vi.hoisted(() => ({
   operationAuditLog: {
     count: vi.fn(),
     findMany: vi.fn(),
+    groupBy: vi.fn(),
   },
   comment: {
     count: vi.fn(),
@@ -115,6 +128,7 @@ function buildApp(options: { authorized?: boolean } = {}) {
 function resetMockPrisma(): void {
   mockPrisma.operationAuditLog.count.mockReset();
   mockPrisma.operationAuditLog.findMany.mockReset();
+  mockPrisma.operationAuditLog.groupBy.mockReset();
   mockPrisma.comment.count.mockReset();
   mockPrisma.comment.findMany.mockReset();
   mockPrisma.replyJob.count.mockReset();
@@ -393,7 +407,8 @@ describe('admin reporting route registration', () => {
     await app.close();
   });
 
-  it('aggregates non-admin audit summary by action status and result', async () => {
+  it('aggregates non-admin audit summary by action status and result with exact SQL count and deterministic order', async () => {
+    mockPrisma.operationAuditLog.count.mockResolvedValue(3);
     mockPrisma.operationAuditLog.findMany.mockResolvedValue([
       {
         action: 'z_action',
@@ -419,12 +434,20 @@ describe('admin reporting route registration', () => {
     });
 
     expect(response.statusCode).toBe(200);
+    expect(mockPrisma.operationAuditLog.count).toHaveBeenCalledWith({
+      where: {
+        created_at: { gte: expect.any(Date) },
+        action: 'a_action',
+        ok: true,
+      },
+    });
     expect(mockPrisma.operationAuditLog.findMany).toHaveBeenCalledWith({
       where: {
         created_at: { gte: expect.any(Date) },
         action: 'a_action',
         ok: true,
       },
+      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       take: expect.any(Number),
     });
     expect(response.json()).toEqual({
@@ -449,6 +472,7 @@ describe('admin reporting route registration', () => {
   });
 
   it('aggregates audit summary without optional filters and null payload fallback', async () => {
+    mockPrisma.operationAuditLog.count.mockResolvedValue(1);
     mockPrisma.operationAuditLog.findMany.mockResolvedValue([
       {
         action: 'retry',
@@ -468,6 +492,7 @@ describe('admin reporting route registration', () => {
       where: {
         created_at: { gte: expect.any(Date) },
       },
+      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       take: expect.any(Number),
     });
     expect(response.json()).toEqual({
@@ -482,7 +507,7 @@ describe('admin reporting route registration', () => {
     await app.close();
   });
 
-  it('serves daily metrics with null dates and missing status buckets', async () => {
+  it('serves daily metrics ordered descending so latest days are preserved under take limits', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-08T12:00:00.000Z'));
 
@@ -507,13 +532,13 @@ describe('admin reporting route registration', () => {
     expect(mockPrisma.comment.findMany).toHaveBeenCalledWith({
       where: { created_at: { gte: expect.any(Date) } },
       select: { created_at: true },
-      orderBy: { created_at: 'asc' },
+      orderBy: { created_at: 'desc' },
       take: expect.any(Number),
     });
     expect(mockPrisma.replyJob.findMany).toHaveBeenCalledWith({
       where: { created_at: { gte: expect.any(Date) } },
       select: { created_at: true, status: true },
-      orderBy: { created_at: 'asc' },
+      orderBy: { created_at: 'desc' },
       take: expect.any(Number),
     });
     const body = response.json();
@@ -579,7 +604,7 @@ describe('admin reporting route registration', () => {
     expect(mockPrisma.observabilityEvent.groupBy).toHaveBeenCalledWith({
       by: ['error_subclass'],
       where: {
-        event_type: { in: ['backoff_applied', 'antirisk_signal_detected'] },
+        event_type: { in: ['antirisk_signal_detected', 'reply_visibility_check', 'account_alive_probe_failed'] },
         created_at: { gte: expect.any(Date) },
         error_subclass: { not: null },
       },
@@ -672,5 +697,107 @@ describe('admin reporting route registration', () => {
     expect(mockPrisma.operationAuditLog.count).not.toHaveBeenCalled();
 
     await app.close();
+  });
+
+  it('unifies exact SQL audit counts across /audit-logs/summary, /api/audit-logs/summary, and summarizeAuditLogsWindow', async () => {
+    mockPrisma.operationAuditLog.count.mockResolvedValue(1500);
+    mockPrisma.operationAuditLog.groupBy.mockResolvedValue([
+      { action: 'approve', ok: true, _count: { _all: 1200 } },
+      { action: 'approve', ok: false, _count: { _all: 300 } },
+    ]);
+    mockPrisma.operationAuditLog.findMany.mockResolvedValue([
+      { action: 'approve', ok: true, payload: JSON.stringify({ status: 'published' }) },
+    ]);
+
+    const unified = await summarizeAuditLogsWindow({ days: 7, action: 'approve' });
+    expect(unified.total).toBe(1500);
+    expect(unified.totals).toEqual({ audit_logs: 1500, ok: 1200, failed: 300 });
+    expect(unified.by_action).toEqual({ approve: 1500 });
+    expect(unified.by_result).toEqual({ ok: 1200, failed: 300 });
+
+    const app = buildApp();
+    const compact = await app.inject({ method: 'GET', url: '/api/audit-logs/summary?days=7&action=approve' });
+    const detailed = await app.inject({ method: 'GET', url: '/audit-logs/summary?days=7&action=approve' });
+
+    expect(compact.statusCode).toBe(200);
+    expect(compact.json()).toEqual({ ok: true, days: 7, total: 1500 });
+    expect(detailed.statusCode).toBe(200);
+    expect(detailed.json().totals.audit_logs).toBe(1500);
+
+    await app.close();
+  });
+
+  it('rejects cross-instance Redis-revoked admin sessions on reporting routes (STD-001 / SPEC-006)', async () => {
+    const sharedMap = new Map<string, string>();
+    setSharedRuntimeStoreForTest({
+      async get(key) {
+        return sharedMap.get(key) ?? null;
+      },
+      async set(key, value) {
+        sharedMap.set(key, value);
+      },
+      async del(key) {
+        sharedMap.delete(key);
+      },
+      async incrBy() {
+        return null;
+      },
+    });
+
+    const settings = {
+      apiKey: 'master-reporting-key',
+      adminSessionSecret: 'reporting-session-secret',
+      adminSessionTtlSeconds: 3600,
+    } as RuntimeSettings;
+    const issued = issueAdminSession(settings);
+    expect(issued).not.toBeNull();
+    const token = issued!.token;
+
+    const app = Fastify();
+    registerAdminReportingRoutes(app, {
+      settings,
+      checkApiKey: (request, reply) => checkApiKey(request, reply, settings),
+      parseAdminString,
+      parseAdminLimit,
+      parseAdminOffset,
+      parseAdminBoolean,
+      parseJsonRecord,
+      getAuditLogDetail: (payload) => (typeof payload.detail === 'string' ? payload.detail : null),
+      csvEscape,
+      summarizeAdminAuditLogs: () => ({ ok: true, days: 7, total: 0, totals: { audit_logs: 0, ok: 0, failed: 0 } }),
+      normalizeAdminAuditSummaryPayload: (summary) => summary,
+      getObservabilitySummary: () => ({ ok: true, summary: { window_minutes: 60 } }),
+    });
+
+    try {
+      const allowed = await app.inject({
+        method: 'GET',
+        url: '/api/admin/audit/summary',
+        headers: { cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}` },
+      });
+      expect(allowed.statusCode).toBe(200);
+
+      await revokeAdminSessionToken(token, settings);
+      // 模拟另一进程实例：清空本地吊销缓存，仅保留共享 Redis 吊销记录
+      __resetRevokedAdminSessionsForTest();
+
+      const deniedCookie = await app.inject({
+        method: 'GET',
+        url: '/api/admin/audit/summary',
+        headers: { cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}` },
+      });
+      const deniedHeader = await app.inject({
+        method: 'GET',
+        url: '/api/admin/observability/summary',
+        headers: { 'x-admin-session': token },
+      });
+
+      expect(deniedCookie.statusCode).toBe(401);
+      expect(deniedHeader.statusCode).toBe(401);
+    } finally {
+      __resetRevokedAdminSessionsForTest();
+      __resetSharedRuntimeStoreForTest();
+      await app.close();
+    }
   });
 });

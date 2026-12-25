@@ -3,20 +3,24 @@
  */
 
 import type { FastifyInstance } from 'fastify';
+import { asBodyRecord } from '../../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../../server/admin-auth.js';
+import { refreshRuntimeProfilesIfStale } from '../../server/defaults/role-card-and-profile.js';
 import type { AdminManagementRouteDependencies } from './deps.js';
 
 export function registerProfileRoutes(app: FastifyInstance, deps: AdminManagementRouteDependencies): void {
   app.get('/api/admin/style-profile', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
+    await refreshRuntimeProfilesIfStale();
     const response = await deps.getStyleProfile();
     return reply.send(deps.normalizeStyleProfilePayload(response as unknown as Record<string, unknown>));
   });
 
   app.post('/api/admin/style-profile', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const value = String(body.style_profile ?? body.style ?? '')
       .trim()
       .toLowerCase();
@@ -30,16 +34,17 @@ export function registerProfileRoutes(app: FastifyInstance, deps: AdminManagemen
   });
 
   app.get('/api/admin/role-profile', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
+    await refreshRuntimeProfilesIfStale();
     const response = await deps.getRoleProfile();
     return reply.send(deps.normalizeRoleProfilePayload(response as unknown as Record<string, unknown>));
   });
 
   app.post('/api/admin/role-profile', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const value = String(body.role_profile ?? body.role ?? '')
       .trim()
       .toLowerCase();

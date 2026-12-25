@@ -1,5 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { asBodyRecord } from '../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../server/admin-auth.js';
 import type { ReplyJob, RuntimeSettings } from '../server/contracts.js';
 import { getDefaultJobRouteServiceDeps, type JobRouteServiceDeps } from '../server/route-defaults.js';
 
@@ -68,7 +70,7 @@ function parseJobId(value: unknown): number | null {
 
 export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependencies): void {
   const handleRetryJobRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const jobId = parseJobId(params.job_id);
@@ -76,7 +78,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
       return reply.code(404).send({ detail: 'job_not_found' });
     }
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const response = await deps.retryJob({
       jobId,
       forceLong: body.force_long ? Boolean(body.force_long) : undefined,
@@ -91,7 +93,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   app.post('/api/jobs/:job_id/retry', handleRetryJobRoute);
 
   const handleApproveJobRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const jobId = parseJobId(params.job_id);
@@ -99,7 +101,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
       return reply.code(404).send({ detail: 'job_not_found' });
     }
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const response = await deps.approveJob({
       jobId,
       styleProfile: body.style_profile ? String(body.style_profile) : undefined,
@@ -113,9 +115,9 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   app.post('/api/jobs/:job_id/approve', handleApproveJobRoute);
 
   const handleApproveJobsBatchRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const jobIds = Array.isArray(body.job_ids)
       ? body.job_ids.map((id) => Number.parseInt(String(id), 10)).filter((id) => Number.isFinite(id) && id > 0)
       : [];
@@ -132,9 +134,9 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   app.post('/api/jobs/approve-batch', handleApproveJobsBatchRoute);
 
   const handleRetryJobsBatchRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const jobIds = Array.isArray(body.job_ids)
       ? body.job_ids.map((id) => Number.parseInt(String(id), 10)).filter((id) => Number.isFinite(id) && id > 0)
       : [];
@@ -154,7 +156,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   app.post('/api/jobs/retry-batch', handleRetryJobsBatchRoute);
 
   const handleGetJobRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const jobId = parseJobId(params.job_id);
@@ -180,7 +182,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   app.get('/api/jobs/:job_id', handleGetJobRoute);
 
   app.get('/jobs', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.listJobs({
@@ -192,7 +194,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   });
 
   app.get('/export/jobs.csv', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const csv = await deps.exportJobsCsv({
@@ -204,7 +206,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobsRouteDependenc
   });
 
   app.get('/api/jobs', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const limit = deps.parseAdminLimit(query.limit, 50, 1, 500);

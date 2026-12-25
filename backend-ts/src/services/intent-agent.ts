@@ -11,8 +11,15 @@
  *
  * Fail-open: LLM 调用失败返回 null (规则决策生效, 不阻断).
  */
-import { buildReplyIntentSystemPrompt, parseReplyIntent, type ReplyIntent } from '../domain/reply-intent.js';
-import { __llmClientTesting } from './llm-client.js';
+import {
+  buildReplyIntentSystemPrompt,
+  buildReplySafetyReviewPrompt,
+  parseReplyIntent,
+  parseReplySafetyVerdict,
+  type ReplyIntent,
+  type ReplySafetyVerdict,
+} from '../domain/reply-intent.js';
+import { invokeLLM } from './llm-client.js';
 import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -24,21 +31,16 @@ export function isLlmReviewGateEnabled(): boolean {
 
 /**
  * LLM 意图分类. gate 关闭时返回 null. 调用失败返回 null (fail-open).
- *
- * 注: callLLM/loadLLMConfig 通过 __llmClientTesting 在调用时解构 (非模块加载时),
- * 以便测试用 vi.spyOn(__llmClientTesting, 'callLLM') 注入固定 intent.
  */
 export async function classifyReplyIntent(userComment: string): Promise<ReplyIntent | null> {
   if (!isLlmReviewGateEnabled()) return null;
 
   try {
-    const { callLLM, loadLLMConfig } = __llmClientTesting;
-    const config = loadLLMConfig();
     const messages = [
       { role: 'system' as const, content: buildReplyIntentSystemPrompt() },
       { role: 'user' as const, content: userComment },
     ];
-    const response = await callLLM(messages, config);
+    const response = await invokeLLM(messages);
     return parseReplyIntent(response.content);
   } catch (error) {
     // OBS-006: LLM intent 失败 fail-open 返回 null (规则决策生效), 原仅 console.warn.
@@ -55,6 +57,39 @@ export async function classifyReplyIntent(userComment: string): Promise<ReplyInt
     });
     // fail-open: LLM 失败不阻断, 规则决策生效 (意图是加严非安全门).
     log.warn('[intent-agent] LLM intent classification failed, fail-open to rule', error);
+    return null;
+  }
+}
+
+/**
+ * 机器人生成回复安全审查 (与用户评论意图分类 classifyReplyIntent 语义分离).
+ *
+ * - LLM_REVIEW_GATE_ENABLED !== 'true' 时短路返回 null (byte-for-byte 现有规则行为)
+ * - 仅用于 safetyCheck() 在规则检查为 ok 时的加严复核 (C-005: 规则优先, LLM 只能加严)
+ * - Fail-open: LLM 调用失败或解析失败返回 null (规则 ok 决策生效, 不阻断)
+ */
+export async function reviewGeneratedReplySafety(replyText: string): Promise<ReplySafetyVerdict | null> {
+  if (!isLlmReviewGateEnabled()) return null;
+
+  try {
+    const messages = [
+      { role: 'system' as const, content: buildReplySafetyReviewPrompt() },
+      { role: 'user' as const, content: replyText },
+    ];
+    const response = await invokeLLM(messages);
+    return parseReplySafetyVerdict(response.content);
+  } catch (error) {
+    void recordObservabilityEvent({
+      event_type: 'reply_safety_review_failed',
+      trace_id: ensureTraceId(),
+      status: 'failed',
+      metadata: { error_class: error instanceof Error ? error.name : typeof error },
+    }).catch((err: unknown) => {
+      log.warn('reply_safety_review_failed_event_record_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    log.warn('[intent-agent] LLM reply safety review failed, fail-open to rule', error);
     return null;
   }
 }

@@ -1,5 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { redactCompanionStateForPublic, redactCompanionStateV2ForPublic } from '../app/pet-core/service.js';
+import { asBodyRecord } from '../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../server/admin-auth.js';
 import type { CompanionState, CompanionStateV2, RuntimeSettings } from '../server/contracts.js';
 import { isPetActionName, type PetActionName } from '../server/pet-contracts.js';
 
@@ -14,11 +17,11 @@ export type CompanionRouteDependencies = {
   }) => Promise<{ ok: boolean; action: string; item_key: string }> | { ok: boolean; action: string; item_key: string };
 };
 
-function authorizeCompanionAction(
+async function authorizeCompanionAction(
   request: FastifyRequest,
   reply: FastifyReply,
   deps: CompanionRouteDependencies,
-): boolean {
+): Promise<boolean> {
   if (deps.settings.publicCompanionActionsEnabled === true) {
     return true;
   }
@@ -29,17 +32,18 @@ function authorizeCompanionAction(
     return false;
   }
 
-  return deps.checkApiKey(request, reply, deps.settings);
+  return authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey);
 }
 
 export function registerCompanionRoutes(app: FastifyInstance, deps: CompanionRouteDependencies): void {
-  app.get('/companion/state', async () => deps.getCompanionState());
-  app.get('/companion/state-v2', async () => deps.getCompanionStateV2());
+  // 公开 companion 视图必须剥离 PetAction 原始操作员/用户 note 中的 PII，仅保留受控摘要
+  app.get('/companion/state', async () => redactCompanionStateForPublic(await deps.getCompanionState()));
+  app.get('/companion/state-v2', async () => redactCompanionStateV2ForPublic(await deps.getCompanionStateV2()));
 
   app.post('/companion/actions', async (request, reply) => {
-    if (!authorizeCompanionAction(request, reply, deps)) return;
+    if (!(await authorizeCompanionAction(request, reply, deps))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const action = String(body.action ?? '')
       .trim()
       .toLowerCase();

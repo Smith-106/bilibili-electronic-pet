@@ -2,9 +2,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { DuplicateKeyError } from '../lib/duplicate-key-error.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { asBodyRecord } from '../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../server/admin-auth.js';
 import type { RuntimeSettings } from '../server/contracts.js';
+import { maskBilibiliBuvid3 } from '../server/normalizers.js';
 import {
   getDefaultBilibiliAdminRouteServiceDeps,
+  getDefaultReadinessRouteServiceDeps,
   type BilibiliAdminRouteServiceDeps,
 } from '../server/route-defaults.js';
 
@@ -48,11 +52,14 @@ export type BilibiliAdminRouteDependencies = {
     row: Record<string, unknown>,
     options?: { commentCount?: number },
   ) => Record<string, unknown>;
+  isCompliancePassive?: () => boolean;
+  decrypt?: (ciphertext: string) => string;
 } & Partial<BilibiliAdminRouteServiceDeps>;
 
 export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: BilibiliAdminRouteDependencies): void {
-  const resolveServices = (): BilibiliAdminRouteServiceDeps => ({
+  const resolveServices = () => ({
     ...getDefaultBilibiliAdminRouteServiceDeps(),
+    isCompliancePassive: deps.isCompliancePassive ?? getDefaultReadinessRouteServiceDeps().isCompliancePassive,
     ...(deps.activateBilibiliCredential ? { activateBilibiliCredential: deps.activateBilibiliCredential } : {}),
     ...(deps.countBilibiliCredentials ? { countBilibiliCredentials: deps.countBilibiliCredentials } : {}),
     ...(deps.countCommentsByVideoId ? { countCommentsByVideoId: deps.countCommentsByVideoId } : {}),
@@ -70,13 +77,13 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     ...(deps.encrypt ? { encrypt: deps.encrypt } : {}),
   });
   app.get('/api/admin/bilibili/status', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const response = await deps.getBilibiliStatus();
     return reply.send(deps.normalizeBilibiliStatusPayload(response as unknown as Record<string, unknown>));
   });
 
   app.get('/api/admin/bilibili/videos', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const pollEnabledRaw = query.poll_enabled;
@@ -96,9 +103,9 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/videos', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const bvid = String(body.bvid ?? '')
       .trim()
       .slice(0, 20);
@@ -127,7 +134,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/videos/:videoId/toggle-poll', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
@@ -135,10 +142,10 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
     const video = await svc.getBilibiliVideoById(videoId);
     if (!video) return reply.code(404).send({ detail: 'video_not_found' });
 
-    const body = request.body as Record<string, unknown> | undefined;
+    const body = asBodyRecord(request.body);
     const requestedPollEnabled =
-      body?.poll_enabled !== undefined ? deps.parseAdminBoolean(body.poll_enabled) : undefined;
-    if (body?.poll_enabled !== undefined && requestedPollEnabled === undefined) {
+      body.poll_enabled !== undefined ? deps.parseAdminBoolean(body.poll_enabled) : undefined;
+    if (body.poll_enabled !== undefined && requestedPollEnabled === undefined) {
       return reply.code(400).send({ detail: 'invalid_poll_enabled' });
     }
     const pollEnabled = requestedPollEnabled ?? !video.poll_enabled;
@@ -148,7 +155,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.delete('/api/admin/bilibili/videos/:videoId', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
@@ -161,11 +168,15 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/videos/:videoId/sync', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
+    const svc = resolveServices();
+    if (svc.isCompliancePassive()) {
+      return reply.code(409).send({ detail: 'compliance_mode_passive' });
+    }
+
     const videoId = Number((request.params as Record<string, string>).videoId);
     if (!Number.isFinite(videoId)) return reply.code(400).send({ detail: 'invalid_video_id' });
 
-    const svc = resolveServices();
     const video = await svc.getBilibiliVideoById(videoId);
     if (!video) return reply.code(404).send({ detail: 'video_not_found' });
 
@@ -192,8 +203,12 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/poll', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
-    const result = await resolveServices().pollAllVideos();
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
+    const svc = resolveServices();
+    if (svc.isCompliancePassive()) {
+      return reply.code(409).send({ detail: 'compliance_mode_passive' });
+    }
+    const result = await svc.pollAllVideos();
     if (result.status === 'disabled') {
       return reply.code(409).send({ detail: 'bilibili_not_configured', result });
     }
@@ -201,7 +216,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.get('/api/admin/bilibili/credentials', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const credLimit = parseEnvInt(process.env.BILIBILI_CREDENTIAL_LIST_LIMIT, 100, 1, 1000);
     const items = await resolveServices().listBilibiliCredentials(credLimit);
 
@@ -213,7 +228,7 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
         is_active: item.is_active,
         has_sessdata: Boolean(item.sessdata),
         has_bili_jct: Boolean(item.bili_jct),
-        buvid3: item.buvid3 && item.buvid3.length > 8 ? item.buvid3.slice(0, 8) + '...' : item.buvid3,
+        buvid3: maskBilibiliBuvid3(item.buvid3, deps.decrypt),
         expires_at: item.expires_at?.toISOString() ?? null,
         last_used_at: item.last_used_at?.toISOString() ?? null,
         created_at: item.created_at?.toISOString() ?? null,
@@ -223,8 +238,8 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/credentials', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
-    const body = request.body as Record<string, unknown>;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
+    const body = asBodyRecord(request.body);
     const name = String(body.name ?? '')
       .trim()
       .slice(0, 64);
@@ -280,21 +295,19 @@ export function registerBilibiliAdminRoutes(app: FastifyInstance, deps: Bilibili
   });
 
   app.post('/api/admin/bilibili/credentials/:credentialId/activate', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const credentialId = Number((request.params as Record<string, string>).credentialId);
     if (!Number.isFinite(credentialId)) return reply.code(400).send({ detail: 'invalid_credential_id' });
 
     const svc = resolveServices();
-    const credential = await svc.getBilibiliCredentialById(credentialId);
-    if (!credential) return reply.code(404).send({ detail: 'credential_not_found' });
-
-    await svc.activateBilibiliCredential(credentialId);
+    const activated = await svc.activateBilibiliCredential(credentialId);
+    if (activated === null) return reply.code(404).send({ detail: 'credential_not_found' });
 
     return reply.send({ ok: true, active_credential_id: credentialId });
   });
 
   app.delete('/api/admin/bilibili/credentials/:credentialId', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
     const credentialId = Number((request.params as Record<string, string>).credentialId);
     if (!Number.isFinite(credentialId)) return reply.code(400).send({ detail: 'invalid_credential_id' });
 

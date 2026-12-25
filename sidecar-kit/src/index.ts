@@ -1,6 +1,135 @@
 import { timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import type Fastify from 'fastify';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.internal',
+  'instance-data',
+  'fd00:ec2::254',
+]);
+
+export const SAFE_SIDECAR_ERROR_REASONS: ReadonlySet<string> = new Set([
+  'auth',
+  'sidecar_auth_unconfigured',
+  'not_configured',
+  'invalid_payload',
+  'unsupported_target',
+  'upstream_error',
+  'onebot_http_error',
+  'rate_limited',
+  'upstream_busy',
+  'upstream_rejected',
+  'upstream_invalid_response',
+  'unsafe_upstream_url',
+  'mock_mode_forbidden_in_production',
+  'missing_group_id',
+  'missing_user_id',
+]);
+
+export const SAFE_SIDECAR_OK_REASONS: ReadonlySet<string> = new Set([
+  ...SAFE_SIDECAR_ERROR_REASONS,
+  'sidecar_publish_ok',
+  'sidecar_webhook_ok',
+  'upstream_publish_ok',
+  'onebot_http_ok',
+  'qq_sidecar_publish_ok',
+  'douyin_sidecar_publish_ok',
+  'published',
+  'accepted',
+  'queued',
+  'manual_review',
+  'duplicate_reply',
+  'dry_run',
+  'skipped',
+  'blocked_by_policy',
+  'sidecar_rejected',
+]);
+
+export function sanitizeSidecarReason(
+  raw: unknown,
+  fallback: string,
+  allowlist: ReadonlySet<string> = SAFE_SIDECAR_OK_REASONS,
+): string {
+  if (typeof raw !== 'string') {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || !allowlist.has(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((segment) => Number.parseInt(segment, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c, d] = parts;
+  // Block unspecified (0.0.0.0/8), link-local / AWS+GCP+Azure IMDS (169.254.0.0/16),
+  // and Alibaba Cloud metadata (100.100.100.200).
+  if (a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function isBlockedIpv6(rawHost: string): boolean {
+  const normalized = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+  if (normalized === '::' || normalized === 'fd00:ec2::254') {
+    return true;
+  }
+  if (/^fe[89ab][0-9a-f]:/.test(normalized)) {
+    return true;
+  }
+  const v4MappedDotted = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4MappedDotted && isBlockedIpv4(v4MappedDotted[1])) {
+    return true;
+  }
+  const v4MappedHex = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (v4MappedHex) {
+    const hi = Number.parseInt(v4MappedHex[1], 16);
+    const lo = Number.parseInt(v4MappedHex[2], 16);
+    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedIpv4(dotted);
+  }
+  return false;
+}
+
+/**
+ * Zero-dependency SSRF guard for sidecar outbound upstream calls:
+ * permits http/https (including internal Docker/loopback hosts) while unconditionally
+ * blocking non-HTTP schemes, link-local ranges, and cloud metadata endpoints.
+ */
+export function assertSafeSidecarUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('invalid_upstream_url');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('unsafe_upstream_protocol');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || BLOCKED_METADATA_HOSTS.has(host)) {
+    throw new Error('blocked_metadata_host');
+  }
+  const ipVersion = isIP(host);
+  if (ipVersion === 4 && isBlockedIpv4(host)) {
+    throw new Error('blocked_ipv4_target');
+  }
+  if (ipVersion === 6 && isBlockedIpv6(host)) {
+    throw new Error('blocked_ipv6_target');
+  }
+  return parsed;
+}
 
 export interface BasePublishPayload<TPlatform extends string = string> {
   platform: TPlatform;
@@ -121,6 +250,21 @@ export async function publishViaWebhookProxy<TPlatform extends string>(
     return { published: false, reason: 'not_configured' };
   }
 
+  let targetUrl: URL;
+  try {
+    targetUrl = assertSafeSidecarUrl(options.upstreamUrl);
+  } catch (error) {
+    log.error(
+      {
+        err: error,
+        trace_id: payload.trace_id,
+        comment_id: payload.comment_id,
+      },
+      options.failureLogEvent,
+    );
+    return { published: false, reason: 'unsafe_upstream_url' };
+  }
+
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -131,31 +275,60 @@ export async function publishViaWebhookProxy<TPlatform extends string>(
   }
 
   try {
-    const response = await fetch(options.upstreamUrl, {
+    const response = await fetch(targetUrl.toString(), {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: AbortSignal.timeout(options.timeoutSeconds * 1000),
     });
-    const parsed = (await response.json().catch(() => ({}))) as Record<
-      string,
-      unknown
-    >;
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const raw: unknown = await response.json();
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+
     if (!response.ok) {
       return {
         published: false,
-        reason:
-          typeof parsed.reason === 'string' && parsed.reason
-            ? parsed.reason
-            : `upstream_${response.status}`,
+        reason: sanitizeSidecarReason(
+          parsed?.reason,
+          `upstream_${response.status}`,
+          SAFE_SIDECAR_ERROR_REASONS,
+        ),
       };
     }
+
+    // Fail-closed on non-JSON / non-object HTTP 200 responses (e.g. HTML proxy error pages).
+    if (!parsed) {
+      log.error(
+        {
+          status: response.status,
+          trace_id: payload.trace_id,
+          comment_id: payload.comment_id,
+        },
+        options.failureLogEvent,
+      );
+      return {
+        published: false,
+        reason: 'upstream_invalid_response',
+      };
+    }
+
+    const published = parsed.published !== false;
+    const fallbackReason = published ? 'sidecar_publish_ok' : 'upstream_rejected';
     return {
-      published: parsed.published !== false,
-      reason:
-        typeof parsed.reason === 'string' && parsed.reason
-          ? parsed.reason
-          : 'sidecar_publish_ok',
+      published,
+      reason: sanitizeSidecarReason(
+        parsed.reason,
+        fallbackReason,
+        SAFE_SIDECAR_OK_REASONS,
+      ),
       published_at:
         typeof parsed.published_at === 'string' && parsed.published_at
           ? parsed.published_at
@@ -229,15 +402,18 @@ export function createSidecarServer<
   });
 
   const expectedToken = env[tokenEnvKey];
-  const isProduction = env.NODE_ENV === 'production';
+  const isProduction = env.NODE_ENV?.trim().toLowerCase() === 'production';
 
-  app.get('/health', async () => ({
+  const buildHealthPayload = () => ({
     ok: true,
     service: serviceName,
     mode,
     upstream_configured: hasText(env[upstreamUrlEnvKey]),
     ...extraHealthFields,
-  }));
+  });
+
+  app.get('/health', async () => buildHealthPayload());
+  app.get('/healthz', async () => buildHealthPayload());
 
   app.post('/publish', async (request, reply) => {
     const headerTraceId = request.headers['x-trace-id'];
@@ -265,6 +441,12 @@ export function createSidecarServer<
     reply.header('x-trace-id', request.body.trace_id);
 
     if (mode === 'mock') {
+      if (isProduction) {
+        request.log.error(`${platform}_sidecar_mock_mode_forbidden_in_production`);
+        return reply
+          .code(503)
+          .send({ published: false, reason: 'mock_mode_forbidden_in_production' });
+      }
       return reply.send({
         published: true,
         reason: 'sidecar_publish_ok',
@@ -292,7 +474,9 @@ export function createSidecarServer<
       ? 200
       : result.reason === 'auth'
         ? 401
-        : 502;
+        : result.reason === 'invalid_payload'
+          ? 400
+          : 502;
     return reply.code(statusCode).send(result);
   });
 

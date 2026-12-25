@@ -13,6 +13,7 @@ import { resetPlatformControlState, setPlatformControlState } from '../src/platf
 import { __resetObservabilityBufferForTest } from '../src/services/observability.js';
 import { __resetCircuitBreakersForTest } from '../src/services/publisher-breaker.js';
 import { __resetBackoffMapForTest } from '../src/services/backoff-decision.js';
+import { __resetRuntimeProfilesForTest } from '../src/services/runtime-profiles.js';
 
 const {
   buildDefaultServerDependenciesMock,
@@ -32,13 +33,17 @@ const {
     connect: vi.fn(),
     ping: vi.fn(),
     disconnect: vi.fn(),
+    on: vi.fn(),
   };
   const RedisMock = vi.fn(function Redis(config: any) {
     redisConfigs.push(config);
     return redisClientMock;
   });
-  const prismaMock = {
+  const prismaMock: any = {
     $queryRawUnsafe: vi.fn(),
+    $transaction: vi.fn(async (cb: unknown) =>
+      typeof cb === 'function' ? (cb as (tx: any) => unknown)(prismaMock) : Promise.all(cb as Promise<unknown>[]),
+    ),
     bilibiliCredential: {
       findFirst: vi.fn(),
       count: vi.fn(),
@@ -90,6 +95,7 @@ const {
     },
     roleCard: {
       findMany: vi.fn(),
+      findUnique: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn(),
@@ -363,7 +369,12 @@ function resetMocks(): void {
   redisClientMock.connect.mockReset();
   redisClientMock.ping.mockReset();
   redisClientMock.disconnect.mockReset();
+  redisClientMock.on.mockReset();
   prismaMock.$queryRawUnsafe.mockReset();
+  prismaMock.$transaction.mockReset();
+  prismaMock.$transaction.mockImplementation(async (cb: unknown) =>
+    typeof cb === 'function' ? (cb as (tx: any) => unknown)(prismaMock) : Promise.all(cb as Promise<unknown>[]),
+  );
   prismaMock.bilibiliCredential.findFirst.mockReset();
   prismaMock.bilibiliCredential.count.mockReset();
   prismaMock.bilibiliCredential.create.mockReset();
@@ -400,11 +411,13 @@ function resetMocks(): void {
   // event 进 buffer; reset 防跨测试 dropCount 累积污染 getObservabilitySummary 断言.
   __resetObservabilityBufferForTest();
   prismaMock.roleCard.findMany.mockReset();
+  prismaMock.roleCard.findUnique.mockReset();
   prismaMock.roleCard.create.mockReset();
   prismaMock.roleCard.update.mockReset();
   prismaMock.roleCard.updateMany.mockReset();
   vi.restoreAllMocks();
   resetPlatformControlState();
+  __resetRuntimeProfilesForTest();
   resetEnv();
 }
 
@@ -499,6 +512,9 @@ describe('main default dependency coverage', () => {
       password: 'secret',
       lazyConnect: true,
       connectTimeout: 1000,
+      maxRetriesPerRequest: 1,
+      enableOfflineQueue: false,
+      commandTimeout: 1500,
     });
     expect(redisClientMock.disconnect).toHaveBeenCalledTimes(4);
 
@@ -693,12 +709,15 @@ describe('main default dependency coverage', () => {
       createTraceId: () => 'trace-webhook',
     });
     const webhookResponse = await webhookApp.inject({ method: 'POST', url: '/gateway/publish', payload });
-    expect(webhookResponse.json()).toMatchObject({ ok: true, published: true, reason: 'remote_ok' });
+    expect(webhookResponse.json()).toMatchObject({ ok: true, published: true, reason: 'webhook_published' });
     expect(fetchMock).toHaveBeenCalledWith(
       'https://publisher.example/reply',
       expect.objectContaining({
         method: 'POST',
-        headers: expect.objectContaining({ Authorization: 'Bearer publisher-token' }),
+        headers: expect.objectContaining({
+          Authorization: 'Bearer publisher-token',
+          'X-Trace-Id': 'trace-webhook',
+        }),
       }),
     );
     expect(webhookFinalized[0]).toMatchObject({ status: 'published', source: 'admin' });
@@ -949,6 +968,7 @@ describe('main default dependency coverage', () => {
       ok: true,
       style_profile: 'meme',
     });
+    expect(defaults.getStyleProfile()).toMatchObject({ style_profile: 'meme' });
     delete process.env.ROLE_PROFILE_DEFAULT;
     expect(defaults.getRoleProfile()).toMatchObject({ role_profile: 'auto' });
     process.env.ROLE_PROFILE_DEFAULT = 'comfort';
@@ -957,6 +977,7 @@ describe('main default dependency coverage', () => {
       ok: true,
       role_profile: 'playful',
     });
+    expect(defaults.getRoleProfile()).toMatchObject({ role_profile: 'playful' });
     prismaMock.observabilityEvent.groupBy.mockResolvedValueOnce([
       { error_subclass: 'behavior_anomaly', _count: { _all: 3 } },
       { error_subclass: 'rate_limit', _count: { _all: 5 } },
@@ -1821,12 +1842,17 @@ describe('main default dependency coverage', () => {
       item: { key: 'disabled', enabled: false, is_active: false, updated_at: now.toISOString() },
     });
 
+    prismaMock.roleCard.findUnique.mockResolvedValueOnce({ ...roleCard, key: 'active' });
     prismaMock.roleCard.updateMany.mockResolvedValueOnce({ count: 1 });
     prismaMock.roleCard.update.mockResolvedValueOnce({ ...roleCard, key: 'active' });
     await expect(defaults.activateRoleCard({ cardKey: 'active' })).resolves.toEqual({
       ok: true,
       active_role_card_key: 'active',
     });
+
+    prismaMock.roleCard.findUnique.mockResolvedValueOnce(null);
+    await expect(defaults.activateRoleCard({ cardKey: 'missing' })).resolves.toBeNull();
+    expect(prismaMock.roleCard.updateMany).toHaveBeenCalledTimes(1);
   });
 
   it('serves default bilibili admin helpers from prisma', async () => {
@@ -2926,16 +2952,19 @@ describe('main default dependency coverage', () => {
     await expect(
       t.defaultPublishGatewayReply(buildSettings({ publisherMode: 'webhook' }), payload),
     ).resolves.toMatchObject({
-      published: true,
-      reason: 'webhook_published',
-      status: 'published',
+      published: false,
+      reason: 'upstream_invalid_response',
+      status: 'failed',
     });
-    expect(fetchMock.mock.calls[0][1].headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(fetchMock.mock.calls[0][1].headers).toEqual({
+      'Content-Type': 'application/json',
+      'X-Trace-Id': 'trace-direct',
+    });
     await expect(
       t.defaultPublishGatewayReply(buildSettings({ publisherMode: 'webhook' }), payload),
     ).resolves.toMatchObject({
       published: false,
-      reason: 'remote_rejected',
+      reason: 'webhook_rejected',
       status: 'failed',
       publishedAt: new Date('2026-06-09T11:00:00.000Z'),
     });
@@ -2946,6 +2975,8 @@ describe('main default dependency coverage', () => {
       reason: 'webhook_failed',
       status: 'failed',
     });
+    // 3 次失败后熔断器打开，重置熔断器以验证第 4 次 Error 异常分支
+    __resetCircuitBreakersForTest();
     await expect(
       t.defaultPublishGatewayReply(buildSettings({ publisherMode: 'webhook' }), payload),
     ).resolves.toMatchObject({
@@ -3121,5 +3152,69 @@ describe('main default create P2002 catch-as-conflict (ISS-002)', () => {
     expect(isPrismaP2002({ code: 'P2003' })).toBe(false);
     // 正确 P2002
     expect(isPrismaP2002({ code: 'P2002' })).toBe(true);
+  });
+
+  it('preserves all 53 __mainTesting symbols after W2-02 barrel decomposition', () => {
+    const expectedSymbols = [
+      'addBlocker',
+      'buildAdminJobStatusWhere',
+      'buildCompanionInteraction',
+      'buildDefaultReadinessSummary',
+      'buildDefaultSettings',
+      'buildDegradedCompanionState',
+      'buildDeliveryCapabilityMatrix',
+      'buildReplyHash',
+      'checkApiKey',
+      'checkCommentIngressAuth',
+      'createDeliveryCapability',
+      'csvEscape',
+      'defaultBilibiliDiagnostics',
+      'defaultCreateTraceId',
+      'defaultNormalizePublishFailureReason',
+      'defaultPublishGatewayReply',
+      'defaultPublishPlatformReply',
+      'defaultVerifyPayloadSignature',
+      'extractRiskFlagLabels',
+      'gatewaySignaturePayload',
+      'getAuditLogDetail',
+      'getGroupCount',
+      'getHeaderValue',
+      'hasText',
+      'isMissingReservationKeyColumnError',
+      'isNonEmptyString',
+      'isProductionRuntime',
+      'normalizeAdminAuditSummaryPayload',
+      'normalizeAdminJobListItem',
+      'normalizeAdminJobStatus',
+      'normalizeAdminOverviewPayload',
+      'normalizeBilibiliStatusPayload',
+      'normalizeBilibiliVideoRecord',
+      'normalizeCompanionInteractionKind',
+      'normalizeIsoTimestamp',
+      'normalizeNullableIsoTimestamp',
+      'normalizeRoleCardInputValue',
+      'normalizeRoleCardRecord',
+      'normalizeRoleProfilePayload',
+      'normalizeStyleProfilePayload',
+      'parseAdminBoolean',
+      'parseAdminLimit',
+      'parseAdminOffset',
+      'parseAdminString',
+      'parseBoolean',
+      'parseInteger',
+      'parseJsonRecord',
+      'parsePublishPayload',
+      'parseRoleCardValue',
+      'serializeRoleCardValue',
+      'stableStringify',
+      'startCase',
+      'writeAuditLog',
+    ];
+    const actualSymbols = Object.keys(__mainTesting).sort();
+    expect(actualSymbols).toHaveLength(53);
+    expect(actualSymbols).toEqual(expectedSymbols.sort());
+    for (const key of expectedSymbols) {
+      expect((__mainTesting as Record<string, unknown>)[key]).toBeDefined();
+    }
   });
 });

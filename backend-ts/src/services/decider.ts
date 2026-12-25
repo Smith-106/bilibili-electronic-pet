@@ -17,6 +17,7 @@ import { recordObservabilityEvent, ensureTraceId } from './observability.js';
 import {
   TRIGGER_KEYWORDS,
   analyzeContent,
+  calculateEffectivePoissonLambda,
   calculateReplyProbability,
   getCurrentReplyState,
   isInQuietHours,
@@ -153,7 +154,7 @@ export const shouldReplyForInteraction: ShouldReplyForInteractionService = async
   let shouldReplyFlag: boolean;
   if (isTimingEngineEnabled()) {
     replyState = getCurrentReplyState(rules);
-    poissonLambda = rules.poissonStates[replyState].lambda;
+    poissonLambda = calculateEffectivePoissonLambda(replyState, probability, rules);
     shouldReplyFlag = shouldReplyPoisson(poissonLambda);
   } else {
     shouldReplyFlag = Math.random() < probability;
@@ -196,6 +197,7 @@ export const __deciderTesting = {
   loadReplyRules,
   samplePoisson,
   shouldReplyPoisson,
+  calculateEffectivePoissonLambda,
   getCurrentReplyState,
   isTimingEngineEnabled,
 };

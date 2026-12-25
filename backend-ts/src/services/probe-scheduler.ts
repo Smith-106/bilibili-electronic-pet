@@ -23,13 +23,16 @@
  */
 
 import { probeBilibiliAuth } from './bilibili-client.js';
-import { parseEnvInt } from '../lib/env-parse.js';
+import { parseEnvBoolean, parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
-import { getSharedJson, setSharedJson } from '../lib/shared-runtime-state.js';
+import { getSharedJson, incrSharedCounter, setSharedJson } from '../lib/shared-runtime-state.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
+import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
+import { isCompliancePassive } from './compliance-mode.js';
 
 const log = createLogger('probe-scheduler');
 const PROBE_AUTH_STATE_KEY = 'probe:auth';
+const PROBE_AUTH_LEASE_KEY = 'probe:auth:lease';
 
 type PersistedAuthProbeState = {
   unhealthy: boolean;
@@ -38,8 +41,6 @@ type PersistedAuthProbeState = {
   firstHealthyProbeAt: string | null;
   updatedAt: string;
 };
-import { recordAntiriskSignal, recordObservabilityEvent, ensureTraceId } from './observability.js';
-import { isCompliancePassive } from './compliance-mode.js';
 
 // 14 天观察期上限 (L6)：固定作上限 + 信号作提前退出条件。阈值 DD-03 待 SME+运营。
 // SEC-003 fix: 下界校验 fail-closed — 非法值 (<1) 退回保守默认 14, 不允许 0/负值使窗口失效.
@@ -76,7 +77,7 @@ function setAuthProbeUnhealthy(value: boolean): void {
 
 function persistAuthProbeState(): void {
   const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
-  const ttlMs = Math.max(probeIntervalSeconds * 3, 86_400) * 1000;
+  const ttlMs = Math.max(probeIntervalSeconds * 3, WARMUP_WINDOW_DAYS * 86_400, 86_400) * 1000;
   const snapshot: PersistedAuthProbeState = {
     unhealthy: authProbeUnhealthy,
     consecutiveHealthyProbes,
@@ -87,6 +88,51 @@ function persistAuthProbeState(): void {
   void setSharedJson(PROBE_AUTH_STATE_KEY, snapshot, ttlMs);
 }
 
+function applyRemoteAuthProbeState(remote: PersistedAuthProbeState, preserveEarliestWarmup: boolean): void {
+  authProbeUnhealthy = remote.unhealthy;
+  if (typeof remote.consecutiveHealthyProbes === 'number' && Number.isFinite(remote.consecutiveHealthyProbes)) {
+    consecutiveHealthyProbes = preserveEarliestWarmup && !remote.unhealthy
+      ? Math.max(consecutiveHealthyProbes, remote.consecutiveHealthyProbes)
+      : remote.consecutiveHealthyProbes;
+  }
+  if (remote.lastHealthyProbeAt) {
+    const parsed = new Date(remote.lastHealthyProbeAt);
+    if (!Number.isNaN(parsed.getTime())) {
+      if (!preserveEarliestWarmup || !lastHealthyProbeAt || parsed > lastHealthyProbeAt) {
+        lastHealthyProbeAt = parsed;
+      }
+    }
+  }
+  if (remote.firstHealthyProbeAt && !remote.unhealthy) {
+    const parsed = new Date(remote.firstHealthyProbeAt);
+    if (!Number.isNaN(parsed.getTime())) {
+      if (!preserveEarliestWarmup || !firstHealthyProbeAt || parsed < firstHealthyProbeAt) {
+        firstHealthyProbeAt = parsed;
+      }
+    }
+  } else if (remote.unhealthy) {
+    firstHealthyProbeAt = null;
+  }
+}
+
+async function hydrateAuthProbeStateFromSharedStore(): Promise<void> {
+  const remote = await getSharedJson<PersistedAuthProbeState>(PROBE_AUTH_STATE_KEY);
+  if (remote && typeof remote.unhealthy === 'boolean') {
+    applyRemoteAuthProbeState(remote, true);
+  }
+}
+
+async function acquireProbeCycleLease(): Promise<boolean> {
+  const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
+  const leaseTtlMs = Math.min(Math.max(Math.floor(probeIntervalSeconds * 500), 5_000), 60_000);
+  const count = await incrSharedCounter(PROBE_AUTH_LEASE_KEY, 1, leaseTtlMs);
+  // Fail-open when shared runtime store / Redis is unconfigured (count === null).
+  if (count === null) {
+    return true;
+  }
+  return count === 1;
+}
+
 /**
  * Cross-process auth probe health check (ISS-002): reads Redis shared state
  * written by either Worker or API probe schedulers, falling back to local state.
@@ -94,20 +140,7 @@ function persistAuthProbeState(): void {
 export async function isAuthProbeHealthyShared(): Promise<boolean> {
   const remote = await getSharedJson<PersistedAuthProbeState>(PROBE_AUTH_STATE_KEY);
   if (remote && typeof remote.unhealthy === 'boolean') {
-    authProbeUnhealthy = remote.unhealthy;
-    if (typeof remote.consecutiveHealthyProbes === 'number') {
-      consecutiveHealthyProbes = remote.consecutiveHealthyProbes;
-    }
-    if (remote.lastHealthyProbeAt) {
-      const parsed = new Date(remote.lastHealthyProbeAt);
-      if (!Number.isNaN(parsed.getTime())) lastHealthyProbeAt = parsed;
-    }
-    if (remote.firstHealthyProbeAt) {
-      const parsed = new Date(remote.firstHealthyProbeAt);
-      if (!Number.isNaN(parsed.getTime())) firstHealthyProbeAt = parsed;
-    } else if (remote.unhealthy) {
-      firstHealthyProbeAt = null;
-    }
+    applyRemoteAuthProbeState(remote, false);
     return !remote.unhealthy;
   }
   return !authProbeUnhealthy;
@@ -155,11 +188,21 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
   // 主动探活 (周期性访问 Bilibili API 验证账号) 是主动行为, 被动模式下不实现. 复用同一
   // skip 分支语义 (setAuthProbeUnhealthy(false) 保持 healthy, readiness 不红), webhook
   // 被动响应不依赖账号存活探活.
-  if (process.env.BILIBILI_ENABLED !== 'true' || isCompliancePassive()) {
+  if (!parseEnvBoolean(process.env.BILIBILI_ENABLED, false) || isCompliancePassive()) {
     setAuthProbeUnhealthy(false);
     persistAuthProbeState();
     return;
   }
+
+  // Hydrate persisted warmup clock (firstHealthyProbeAt / consecutiveHealthyProbes) so container
+  // restarts do not wipe the 14-day survival window, then coordinate multi-process runs via lease.
+  await hydrateAuthProbeStateFromSharedStore();
+  const leaseAcquired = await acquireProbeCycleLease();
+  if (!leaseAcquired) {
+    await isAuthProbeHealthyShared();
+    return;
+  }
+
   const config = await loadBilibiliRuntimeConfig();
   if (!config) {
     setAuthProbeUnhealthy(true);
@@ -220,6 +263,7 @@ export async function probeBilibiliAuthScheduler(): Promise<void> {
 
   // 其他失败分支：标红但不写 antirisk signal (非账号存活类信号)。
   setAuthProbeUnhealthy(true);
+  consecutiveHealthyProbes = 0;
   // CORR-001: 连续性中断重置 14 天窗口基准.
   firstHealthyProbeAt = null;
   persistAuthProbeState();

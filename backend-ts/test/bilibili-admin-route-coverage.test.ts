@@ -4,30 +4,43 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DuplicateKeyError } from '../src/lib/duplicate-key-error.js';
 import { registerBilibiliAdminRoutes, type BilibiliAdminRouteDependencies } from '../src/routes/bilibili-admin.js';
 import type { RuntimeSettings } from '../src/server/contracts.js';
+import { defaultBilibiliDiagnostics } from '../src/server/defaults/publish-diagnostics-capability.js';
+import { normalizeBilibiliVideoRecord } from '../src/server/normalizers.js';
+import { encrypt } from '../src/services/credential-crypto.js';
 
 // Fail-closed credential encryption requires a key for any encrypt() call
 // exercised by the admin credential create route.
-process.env.CREDENTIAL_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const TEST_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+process.env.CREDENTIAL_ENCRYPTION_KEY = TEST_ENCRYPTION_KEY;
 
-const prisma = vi.hoisted(() => ({
-  bilibiliVideo: {
-    findUnique: vi.fn(),
-    update: vi.fn(),
-    delete: vi.fn(),
-  },
-  bilibiliCredential: {
-    findMany: vi.fn(),
-    count: vi.fn(),
-    create: vi.fn(),
-    findUnique: vi.fn(),
-    updateMany: vi.fn(),
-    update: vi.fn(),
-    delete: vi.fn(),
-  },
-  comment: {
-    count: vi.fn(),
-  },
-}));
+const trackedEnvKeys = ['COMPLIANCE_MODE'] as const;
+
+const prisma = vi.hoisted(() => {
+  const client = {
+    $transaction: vi.fn(async (cb: unknown) =>
+      typeof cb === 'function' ? (cb as (tx: typeof client) => unknown)(client) : Promise.all(cb as Promise<unknown>[]),
+    ),
+    bilibiliVideo: {
+      findUnique: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    },
+    bilibiliCredential: {
+      findFirst: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      updateMany: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    },
+    comment: {
+      count: vi.fn(),
+    },
+  };
+  return client;
+});
 
 const pollAllVideos = vi.hoisted(() => vi.fn());
 const pollVideoById = vi.hoisted(() => vi.fn());
@@ -137,6 +150,11 @@ function createApp(overrides: Partial<BilibiliAdminRouteDependencies> = {}) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const key of trackedEnvKeys) {
+    delete process.env[key];
+  }
+  process.env.CREDENTIAL_ENCRYPTION_KEY = TEST_ENCRYPTION_KEY;
+  prisma.$transaction.mockClear();
   for (const model of [prisma.bilibiliVideo, prisma.bilibiliCredential, prisma.comment]) {
     for (const fn of Object.values(model)) {
       fn.mockReset();
@@ -689,5 +707,175 @@ describe('bilibili admin route coverage', () => {
     expect(addBilibiliVideo).toHaveBeenCalledTimes(1);
 
     await app.close();
+  });
+
+  it('rejects manual poll and video sync with HTTP 409 when COMPLIANCE_MODE=passive (W0-03)', async () => {
+    process.env.COMPLIANCE_MODE = 'passive';
+    const { app } = createApp();
+
+    const pollRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/poll',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    const syncRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/videos/8/sync',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(pollRes.statusCode).toBe(409);
+    expect(pollRes.json()).toEqual({ detail: 'compliance_mode_passive' });
+    expect(syncRes.statusCode).toBe(409);
+    expect(syncRes.json()).toEqual({ detail: 'compliance_mode_passive' });
+    expect(pollAllVideos).not.toHaveBeenCalled();
+    expect(pollVideoById).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+
+  it('skips active /x/web-interface/nav probe in defaultBilibiliDiagnostics when COMPLIANCE_MODE=passive (W0-03)', async () => {
+    process.env.COMPLIANCE_MODE = 'passive';
+    const probeBilibiliAuth = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const diagnostics = await defaultBilibiliDiagnostics(
+      buildSettings({
+        bilibiliEnabled: true,
+        bilibiliPublishEnabled: true,
+        bilibiliPollEnabled: true,
+        publisherMode: 'real_publish',
+      }),
+      probeBilibiliAuth,
+    );
+
+    expect(probeBilibiliAuth).not.toHaveBeenCalled();
+    expect(diagnostics.effective_publish_mode).toBe('webhook');
+    expect(diagnostics.signals).toMatchObject({
+      compliance_mode: 'passive',
+      auth_probe_reason: 'compliance_mode_passive',
+      polling_worker_enabled: false,
+      native_publish_enabled: false,
+    });
+  });
+
+  it('handles empty POST bodies cleanly without TypeError 500 via asBodyRecord (W0-05)', async () => {
+    prisma.bilibiliVideo.findUnique.mockResolvedValueOnce({ id: 7, bvid: 'BV1234567890', poll_enabled: false });
+    prisma.bilibiliVideo.update.mockResolvedValueOnce({});
+    const { app } = createApp();
+
+    const emptyVideo = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/videos',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    const emptyToggle = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/videos/7/toggle-poll',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    const emptyCred = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/credentials',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(emptyVideo.statusCode).toBe(400);
+    expect(emptyVideo.json()).toEqual({ detail: 'bvid_required' });
+    expect(emptyToggle.statusCode).toBe(200);
+    expect(emptyToggle.json()).toEqual({ ok: true, item: { id: 7, bvid: 'BV1234567890', poll_enabled: true } });
+    expect(emptyCred.statusCode).toBe(400);
+    expect(emptyCred.json()).toEqual({ detail: 'name_required' });
+
+    await app.close();
+  });
+
+  it('wraps activateBilibiliCredential in $transaction and never deactivates existing credentials when target is missing (W0-05)', async () => {
+    prisma.bilibiliCredential.findUnique.mockResolvedValueOnce(null);
+    const { app } = createApp();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/admin/bilibili/credentials/999/activate',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ detail: 'credential_not_found' });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.bilibiliCredential.updateMany).not.toHaveBeenCalled();
+    expect(prisma.bilibiliCredential.update).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+
+  it('decrypts encrypted buvid3 before masking and safely hides un-decryptable ciphertext (W0-06)', async () => {
+    const encryptedValid = encrypt('XY9876543210-ABCD-infoc');
+    // Corrupt last bytes of a valid ciphertext so decryption fails with auth-tag mismatch
+    const encryptedCorrupt = encrypt('SECRET-BUVID3-VALUE').slice(0, -4) + 'AAAA';
+    prisma.bilibiliCredential.findMany.mockResolvedValue([
+      {
+        id: 11,
+        name: 'enc-valid',
+        is_active: true,
+        sessdata: 'enc-s',
+        bili_jct: 'enc-j',
+        buvid3: encryptedValid,
+        expires_at: null,
+        last_used_at: null,
+        created_at: null,
+        updated_at: null,
+      },
+      {
+        id: 12,
+        name: 'enc-corrupt',
+        is_active: false,
+        sessdata: 'enc-s',
+        bili_jct: 'enc-j',
+        buvid3: encryptedCorrupt,
+        expires_at: null,
+        last_used_at: null,
+        created_at: null,
+        updated_at: null,
+      },
+    ]);
+    const { app } = createApp();
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/admin/bilibili/credentials',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const items = response.json().items;
+    expect(items[0].buvid3).toBe('XY987654...');
+    expect(items[0].buvid3).not.toBe(`${encryptedValid.slice(0, 8)}...`);
+    expect(items[1].buvid3).toBe('[encrypted]');
+    expect(items[1].buvid3).not.toContain(encryptedCorrupt.slice(0, 8));
+
+    await app.close();
+  });
+
+  it('serializes BigInt aid/owner_mid/last_rpid safely without JSON crash or >2^53-1 precision loss (W0-02)', () => {
+    const normalized = normalizeBilibiliVideoRecord(
+      {
+        id: 1,
+        bvid: 'BV1234567890',
+        aid: 1001n,
+        owner_mid: 9007199254740993n,
+        poll_enabled: true,
+        last_rpid: 9007199254740995n,
+      },
+      { commentCount: 4 },
+    );
+
+    expect(normalized.aid).toBe(1001);
+    expect(normalized.owner_mid).toBe('9007199254740993');
+    expect(normalized.last_rpid).toBe('9007199254740995');
+    expect(() => JSON.stringify(normalized)).not.toThrow();
+    expect(JSON.parse(JSON.stringify(normalized))).toMatchObject({
+      aid: 1001,
+      owner_mid: '9007199254740993',
+      last_rpid: '9007199254740995',
+    });
   });
 });

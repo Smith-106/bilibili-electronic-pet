@@ -6,7 +6,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  base: command === 'build' ? '/admin/' : '/',
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -20,10 +21,15 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined
-          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'vendor'
-          if (/[\\/]node_modules[\\/](react-router|react-router-dom|@remix-run)[\\/]/.test(id)) return 'router'
-          if (/[\\/]node_modules[\\/]@tanstack[\\/]react-query[\\/]/.test(id)) return 'query'
-          if (/[\\/]node_modules[\\/](radix-ui|@radix-ui)[\\/]/.test(id)) return 'radix'
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom|@remix-run)[\\/]/.test(id)) {
+            return 'react-vendor'
+          }
+          if (/[\\/]node_modules[\\/]@tanstack[\\/]react-query[\\/]/.test(id)) {
+            return 'query-vendor'
+          }
+          if (/[\\/]node_modules[\\/](radix-ui|@radix-ui|lucide-react|sonner|class-variance-authority|clsx|tailwind-merge)[\\/]/.test(id)) {
+            return 'ui-vendor'
+          }
           return undefined
         },
       },
@@ -32,6 +38,18 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
+        target: 'http://127.0.0.1:18000',
+        changeOrigin: true,
+      },
+      '/audit-logs': {
+        target: 'http://127.0.0.1:18000',
+        changeOrigin: true,
+      },
+      '/comments': {
+        target: 'http://127.0.0.1:18000',
+        changeOrigin: true,
+      },
+      '/metrics': {
         target: 'http://127.0.0.1:18000',
         changeOrigin: true,
       },
@@ -57,4 +75,4 @@ export default defineConfig({
       },
     },
   },
-})
+}))

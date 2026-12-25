@@ -30,6 +30,14 @@ COPY backend-ts/ ./
 RUN npx prisma generate
 RUN npm run build
 
+# Stage 1b: Prune devDependencies while keeping lockfile-pinned Prisma CLI
+# required by the shared migrate container (`npm run prisma:migrate:prod`).
+FROM builder AS prod-deps
+WORKDIR /app
+RUN node -e "const fs=require('node:fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); pkg.dependencies={...pkg.dependencies, prisma: pkg.devDependencies.prisma}; delete pkg.devDependencies.prisma; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));" \
+  && npm prune --omit=dev --offline --ignore-scripts --no-audit --no-fund \
+  && npm cache clean --force
+
 # Production stage
 FROM node:22-alpine AS runner
 WORKDIR /app
@@ -40,11 +48,13 @@ COPY backend-ts/package*.json ./
 COPY backend-ts/prisma ./prisma/
 COPY backend-ts/prisma.config.ts ./prisma.config.ts
 COPY backend-ts/scripts ./scripts
-COPY --from=builder /app/node_modules ./node_modules
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/dist ./dist
 COPY --from=frontend-builder /app/dist ./public/admin
 COPY --from=companion-builder /app/dist ./public/companion
-COPY backend-ts/config ./config
+COPY config ./config
+RUN mkdir -p /app/data /app/.runtime && chown -R nodejs:nodejs /app/data /app/.runtime
 ENV NODE_ENV=production
 ENV PORT=3000
 USER nodejs

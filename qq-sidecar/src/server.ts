@@ -3,10 +3,13 @@ import Fastify, {
   type FastifyInstance,
 } from 'fastify';
 import {
+  assertSafeSidecarUrl,
   createSidecarServer,
   hasText,
   publishViaWebhookProxy,
   resolveUpstreamTimeoutSeconds,
+  SAFE_SIDECAR_ERROR_REASONS,
+  sanitizeSidecarReason,
   type BasePublishPayload,
   type SidecarPublishResult,
 } from '@bili-pet/sidecar-kit';
@@ -73,13 +76,18 @@ function resolveOneBotAction(
         }>;
       };
     }
-  | null {
+  | { error: 'invalid_payload' | 'unsupported_target' } {
   const chatType = payload.routing_metadata?.chat_type?.trim().toLowerCase();
-  const groupId = payload.routing_metadata?.group_id || payload.container_id;
+  const groupId = hasText(payload.routing_metadata?.group_id)
+    ? payload.routing_metadata.group_id
+    : payload.container_id;
   const userId = payload.routing_metadata?.user_id;
   const message = buildOneBotMessage(payload);
 
-  if ((chatType === 'group' || !chatType) && hasText(groupId)) {
+  if (chatType === 'group') {
+    if (!hasText(groupId)) {
+      return { error: 'invalid_payload' };
+    }
     return {
       action: 'send_group_msg',
       params: {
@@ -89,7 +97,10 @@ function resolveOneBotAction(
     };
   }
 
-  if ((chatType === 'private' || !hasText(groupId)) && hasText(userId)) {
+  if (chatType === 'private') {
+    if (!hasText(userId)) {
+      return { error: 'unsupported_target' };
+    }
     return {
       action: 'send_private_msg',
       params: {
@@ -99,7 +110,27 @@ function resolveOneBotAction(
     };
   }
 
-  return null;
+  if (!chatType && hasText(groupId)) {
+    return {
+      action: 'send_group_msg',
+      params: {
+        group_id: groupId,
+        message,
+      },
+    };
+  }
+
+  if (!chatType && hasText(userId)) {
+    return {
+      action: 'send_private_msg',
+      params: {
+        user_id: userId,
+        message,
+      },
+    };
+  }
+
+  return { error: 'unsupported_target' };
 }
 
 async function publishViaOneBotHttp(
@@ -113,8 +144,8 @@ async function publishViaOneBotHttp(
   }
 
   const resolvedAction = resolveOneBotAction(payload);
-  if (!resolvedAction) {
-    return { published: false, reason: 'unsupported_target' };
+  if ('error' in resolvedAction) {
+    return { published: false, reason: resolvedAction.error };
   }
 
   const headers: Record<string, string> = {
@@ -126,23 +157,43 @@ async function publishViaOneBotHttp(
     headers.Authorization = `Bearer ${env.QQ_ONEBOT_TOKEN}`;
   }
 
+  let actionUrl: URL;
   try {
-    const response = await fetch(
+    actionUrl = assertSafeSidecarUrl(
       joinActionUrl(onebotUrl, resolvedAction.action),
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(resolvedAction.params),
-        signal: AbortSignal.timeout(
-          resolveUpstreamTimeoutSeconds(env, 'QQ_ONEBOT_TIMEOUT_SECONDS') *
-            1000,
-        ),
-      },
     );
-    const parsed = (await response.json().catch(() => ({}))) as Record<
-      string,
-      unknown
-    >;
+  } catch (error) {
+    log.error(
+      {
+        err: error,
+        trace_id: payload.trace_id,
+        comment_id: payload.comment_id,
+      },
+      'qq_onebot_unsafe_url',
+    );
+    return { published: false, reason: 'unsafe_upstream_url' };
+  }
+
+  try {
+    const response = await fetch(actionUrl.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(resolvedAction.params),
+      redirect: 'error',
+      signal: AbortSignal.timeout(
+        resolveUpstreamTimeoutSeconds(env, 'QQ_ONEBOT_TIMEOUT_SECONDS') * 1000,
+      ),
+    });
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const raw: unknown = await response.json();
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
 
     if (!response.ok) {
       return {
@@ -151,15 +202,31 @@ async function publishViaOneBotHttp(
       };
     }
 
-    const status = typeof parsed.status === 'string' ? parsed.status : '';
-    const retcode = typeof parsed.retcode === 'number' ? parsed.retcode : 0;
-    if (status === 'failed' || retcode > 1) {
+    if (!parsed) {
+      log.error(
+        {
+          status: response.status,
+          trace_id: payload.trace_id,
+          comment_id: payload.comment_id,
+        },
+        'qq_onebot_invalid_json_response',
+      );
       return {
         published: false,
-        reason:
-          typeof parsed.wording === 'string' && parsed.wording
-            ? parsed.wording
-            : `onebot_retcode_${retcode}`,
+        reason: 'upstream_invalid_response',
+      };
+    }
+
+    const status = typeof parsed.status === 'string' ? parsed.status : '';
+    const retcode = typeof parsed.retcode === 'number' ? parsed.retcode : 0;
+    if (status === 'failed' || (retcode !== 0 && retcode !== 1)) {
+      return {
+        published: false,
+        reason: sanitizeSidecarReason(
+          parsed.wording,
+          `onebot_retcode_${retcode}`,
+          SAFE_SIDECAR_ERROR_REASONS,
+        ),
       };
     }
 

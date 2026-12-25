@@ -14,6 +14,10 @@ const {
   healthListenMock,
   healthCloseMock,
   createServerMock,
+  backlogReplayerStopMock,
+  startCommentBacklogReplayerMock,
+  dataRetentionStopMock,
+  startDataRetentionSchedulerMock,
 } = vi.hoisted(() => ({
   buildWorkerServicesMock: vi.fn(),
   createCommentEventWorkerMock: vi.fn(),
@@ -26,6 +30,10 @@ const {
   healthListenMock: vi.fn(),
   healthCloseMock: vi.fn(async () => undefined),
   createServerMock: vi.fn(),
+  backlogReplayerStopMock: vi.fn(),
+  startCommentBacklogReplayerMock: vi.fn(),
+  dataRetentionStopMock: vi.fn(),
+  startDataRetentionSchedulerMock: vi.fn(),
 }));
 
 vi.mock('node:http', () => ({
@@ -56,6 +64,14 @@ vi.mock('../src/services/bilibili-poller.js', () => ({
   pollAllVideos: pollAllVideosMock,
 }));
 
+vi.mock('../src/services/backlog-replayer.js', () => ({
+  startCommentBacklogReplayer: (...args: unknown[]) => startCommentBacklogReplayerMock(...args),
+}));
+
+vi.mock('../src/services/data-retention.js', () => ({
+  startDataRetentionScheduler: (...args: unknown[]) => startDataRetentionSchedulerMock(...args),
+}));
+
 vi.mock('../src/lib/prisma.js', () => ({
   disconnectPrisma: disconnectPrismaMock,
 }));
@@ -68,6 +84,7 @@ describe('worker main runtime', () => {
   const originalEnv = {
     KILL_SWITCH: process.env.KILL_SWITCH,
     ROLE_PROFILE_DEFAULT: process.env.ROLE_PROFILE_DEFAULT,
+    SHUTDOWN_DRAIN_TIMEOUT_MS: process.env.SHUTDOWN_DRAIN_TIMEOUT_MS,
   };
   const originalArgv1 = process.argv[1];
   let callbacks: Record<string, EventCallback>;
@@ -105,6 +122,27 @@ describe('worker main runtime', () => {
     });
     resolvePlatformPollingRuntimeMock.mockReturnValue({ enabled: false, intervalSeconds: 60 });
     pollAllVideosMock.mockResolvedValue({ videos: 2, events_injected: 3 });
+    backlogReplayerStopMock.mockReset();
+    startCommentBacklogReplayerMock.mockReset();
+    startCommentBacklogReplayerMock.mockReturnValue({
+      stop: backlogReplayerStopMock,
+      runOnce: vi.fn(async () => ({ scanned: 0, requeued: 0, failed: 0, deadLettered: 0, gatedOut: 0 })),
+    });
+    dataRetentionStopMock.mockReset();
+    startDataRetentionSchedulerMock.mockReset();
+    startDataRetentionSchedulerMock.mockReturnValue({
+      stop: dataRetentionStopMock,
+      triggerNow: vi.fn(async () => ({
+        ok: true,
+        skipped: false,
+        dryRun: false,
+        startedAt: '',
+        finishedAt: '',
+        durationMs: 0,
+        totalDeleted: 0,
+        tables: [],
+      })),
+    });
     consoleLogSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     processOnSpy = vi.spyOn(process, 'on').mockImplementation((event, listener) => {
@@ -128,6 +166,11 @@ describe('worker main runtime', () => {
       delete process.env.ROLE_PROFILE_DEFAULT;
     } else {
       process.env.ROLE_PROFILE_DEFAULT = originalEnv.ROLE_PROFILE_DEFAULT;
+    }
+    if (originalEnv.SHUTDOWN_DRAIN_TIMEOUT_MS === undefined) {
+      delete process.env.SHUTDOWN_DRAIN_TIMEOUT_MS;
+    } else {
+      process.env.SHUTDOWN_DRAIN_TIMEOUT_MS = originalEnv.SHUTDOWN_DRAIN_TIMEOUT_MS;
     }
     process.argv[1] = originalArgv1;
     vi.useRealTimers();
@@ -163,6 +206,10 @@ describe('worker main runtime', () => {
     expect(processOnSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function));
 
     await expect(callbacks.SIGTERM?.()).rejects.toThrow('process.exit:0');
+    expect(startCommentBacklogReplayerMock).toHaveBeenCalledOnce();
+    expect(startDataRetentionSchedulerMock).toHaveBeenCalledWith({ runOnStart: false });
+    expect(backlogReplayerStopMock).toHaveBeenCalledOnce();
+    expect(dataRetentionStopMock).toHaveBeenCalledOnce();
     expect(workerCloseMock).toHaveBeenCalledOnce();
     expect(disconnectPrismaMock).toHaveBeenCalledOnce();
     expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('[worker] Prisma disconnected successfully'));
@@ -403,5 +450,42 @@ describe('worker main runtime', () => {
     expect(stuckRes.writeHead).toHaveBeenCalledWith(503, expect.any(Object));
     expect(JSON.parse(stuckRes.end.mock.calls[0][0] as string).ok).toBe(false);
     vi.useRealTimers();
+  });
+
+  it('parses KILL_SWITCH via unified parseEnvBoolean, clamps oversized poll intervals, and awaits in-flight poll on shutdown (W1-02)', async () => {
+    vi.useFakeTimers();
+    process.env.KILL_SWITCH = '1';
+    process.env.SHUTDOWN_DRAIN_TIMEOUT_MS = '200';
+    resolvePlatformPollingRuntimeMock.mockReturnValue({ enabled: true, intervalSeconds: 999_999_999 });
+
+    let resolvePoll: (value: { videos: number; events_injected: number }) => void = () => undefined;
+    pollAllVideosMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolvePoll = resolve;
+      }),
+    );
+
+    main();
+
+    expect(buildWorkerServicesMock).toHaveBeenCalledWith({
+      killSwitch: true,
+      roleProfileDefault: 'moe',
+    });
+    expect(parseInteger('999999999', 60)).toBe(2_147_483);
+
+    // Kick off in-flight poll
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pollAllVideosMock).toHaveBeenCalledOnce();
+
+    // Trigger SIGTERM while poll is still in-flight; worker.close should wait until poll settles
+    const shutdownPromise = callbacks.SIGTERM?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(workerCloseMock).not.toHaveBeenCalled();
+
+    resolvePoll({ videos: 1, events_injected: 1 });
+    await expect(shutdownPromise).rejects.toThrow('process.exit:0');
+    expect(workerCloseMock).toHaveBeenCalledOnce();
+    expect(disconnectPrismaMock).toHaveBeenCalledOnce();
   });
 });

@@ -45,16 +45,43 @@ vi.mock('../src/platforms/sidecar-webhook.js', () => ({
 }));
 
 import {
+  PUBLISH_RESERVATION_TTL_MS,
+  createDurablePublishLogStore,
   defaultNormalizePublishFailureReason,
   defaultPublishGatewayReply,
   defaultPublishPlatformReply,
 } from '../src/server/defaults/publish-execution.js';
-import { publishIntentWithResult } from '../src/services/publisher.js';
+import { getPrisma } from '../src/lib/prisma.js';
+import {
+  __resetStageReadyResolverForTest,
+  publishIntentWithResult,
+  setStageReadyResolver,
+} from '../src/services/publisher.js';
 import { normalizeFailureReason } from '../src/services/publisher-failure.js';
 import { __resetCircuitBreakersForTest } from '../src/services/publisher-breaker.js';
-import { __resetBackoffMapForTest, isPersonaInBackoff } from '../src/services/backoff-decision.js';
+import { __resetBackoffMapForTest, __getBackoffStateForTest, isPersonaInBackoff } from '../src/services/backoff-decision.js';
 import { __resetObservabilityBufferForTest } from '../src/services/observability.js';
+import { __resetBucketsForTest, checkPersonaRateLimit } from '../src/services/persona-token-bucket.js';
 import type { RuntimeSettings } from '../src/server/contracts.js';
+
+const trackedEnvKeys = [
+  'COMPLIANCE_MODE',
+  'PUBLISHER_MODE',
+  'PUBLISHER_WEBHOOK_URL',
+  'PUBLISHER_CIRCUIT_BREAKER_ENABLED',
+  'PUBLISHER_CIRCUIT_FAILURE_THRESHOLD',
+  'ANTIRISK_BACKOFF_ENABLED',
+  'STAGE_GATE_ENABLED',
+  'STAGE_REAL_PUBLISH_READY',
+  'STAGE_DAILY_QUOTA',
+  'ANTIRISK_C_RATE_LIMIT_ENABLED',
+] as const;
+
+function clearTrackedEnv(): void {
+  for (const key of trackedEnvKeys) {
+    delete process.env[key];
+  }
+}
 
 function buildSettings(overrides: Partial<RuntimeSettings> = {}): RuntimeSettings {
   return {
@@ -100,12 +127,9 @@ describe('ISS-001 unified publish engine (Gateway HTTP <-> Worker parity)', () =
     __resetCircuitBreakersForTest();
     __resetBackoffMapForTest();
     __resetObservabilityBufferForTest();
-    delete process.env.COMPLIANCE_MODE;
-    delete process.env.PUBLISHER_MODE;
-    delete process.env.PUBLISHER_WEBHOOK_URL;
-    delete process.env.PUBLISHER_CIRCUIT_BREAKER_ENABLED;
-    delete process.env.PUBLISHER_CIRCUIT_FAILURE_THRESHOLD;
-    delete process.env.ANTIRISK_BACKOFF_ENABLED;
+    __resetStageReadyResolverForTest();
+    __resetBucketsForTest();
+    clearTrackedEnv();
 
     prismaMock.publishLog.findFirst.mockResolvedValue(null);
     prismaMock.publishLog.create.mockResolvedValue({ id: 1 });
@@ -118,9 +142,12 @@ describe('ISS-001 unified publish engine (Gateway HTTP <-> Worker parity)', () =
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    clearTrackedEnv();
     __resetCircuitBreakersForTest();
     __resetBackoffMapForTest();
     __resetObservabilityBufferForTest();
+    __resetStageReadyResolverForTest();
+    __resetBucketsForTest();
   });
 
   it('normalizes failure reasons identically across Gateway HTTP and Worker', () => {
@@ -274,5 +301,226 @@ describe('ISS-001 unified publish engine (Gateway HTTP <-> Worker parity)', () =
     expect(gw.published).toBe(true);
     expect(gw.reason).toBe('dry_run_skipped');
     expect(postReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('enforces stage gate, daily quota, token bucket, -429/-412 rate_limit, and Avalon visibility probe on Gateway real_publish (W0-02)', async () => {
+    const settings = buildSettings({ publisherMode: 'real_publish' });
+
+    // 1. Stage gate fail-closed
+    process.env.STAGE_GATE_ENABLED = 'true';
+    const stageBlocked = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-stage',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-stage',
+    });
+    expect(stageBlocked.published).toBe(false);
+    expect(stageBlocked.reason).toBe('stage_gate_blocked');
+    expect(postReplyMock).not.toHaveBeenCalled();
+
+    // 2. Stage daily quota exceeded
+    setStageReadyResolver(() => true);
+    process.env.STAGE_DAILY_QUOTA = '3';
+    prismaMock.publishLog.count.mockResolvedValueOnce(3);
+    const quotaBlocked = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-quota',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-quota',
+    });
+    expect(quotaBlocked.published).toBe(false);
+    expect(quotaBlocked.reason).toBe('stage_quota_exceeded');
+    expect(postReplyMock).not.toHaveBeenCalled();
+
+    // 3. C-layer persona token bucket exhaustion
+    prismaMock.publishLog.count.mockResolvedValue(0);
+    for (let i = 0; i < 20; i += 1) {
+      checkPersonaRateLimit('persona-shared-1');
+    }
+    const bucketBlocked = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-bucket',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-bucket',
+    });
+    expect(bucketBlocked.published).toBe(false);
+    expect(bucketBlocked.reason).toBe('rate_limited');
+    expect(postReplyMock).not.toHaveBeenCalled();
+
+    // 4. -429 / -412 classify as rate_limit (60s backoff) rather than behavior_anomaly (600s)
+    __resetBucketsForTest();
+    postReplyMock.mockResolvedValueOnce({ success: false, rpid: '', error_code: -429 });
+    const rl429 = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-429',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-429',
+    });
+    expect(rl429.published).toBe(false);
+    expect(rl429.reason).toBe('rate_limited');
+    expect(__getBackoffStateForTest('persona-shared-1')?.subclass).toBe('rate_limit');
+
+    __resetBackoffMapForTest();
+    __resetCircuitBreakersForTest();
+    postReplyMock.mockResolvedValueOnce({ success: false, rpid: '', error_code: -412 });
+    const rl412 = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-412',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-412',
+    });
+    expect(rl412.published).toBe(false);
+    expect(rl412.reason).toBe('rate_limited');
+    expect(__getBackoffStateForTest('persona-shared-1')?.subclass).toBe('rate_limit');
+
+    // 5. Avalon visibility probe: shadowbanned -> fail-closed + 600s shadowban backoff
+    __resetBackoffMapForTest();
+    __resetCircuitBreakersForTest();
+    loadBilibiliRuntimeConfigMock.mockResolvedValueOnce({
+      sessdata: 's',
+      biliJct: 'j',
+      buvid: 'b',
+      buvid4: '',
+      dedeuserid: '',
+      baseUrl: 'https://api.bilibili.com',
+      userAgent: 'TestAgent/1.0',
+      timeout: 30000,
+      retries: 1,
+      source: 'database',
+      credentialId: 1,
+      credentialName: 'persona-shared-1',
+    });
+    postReplyMock.mockResolvedValueOnce({ success: true, rpid: 'rpid-gw-shadow' });
+    verifyReplyVisibleMock.mockResolvedValueOnce({
+      visible: false,
+      status: 'shadowbanned',
+      probe_method: 'seek_rpid',
+      reason: 'rpid_absent_dual_view',
+    });
+    const shadowRes = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-shadow',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 't-shadow',
+    });
+    expect(shadowRes.published).toBe(false);
+    expect(shadowRes.reason).toBe('shadowbanned');
+    expect(__getBackoffStateForTest('persona-shared-1')?.subclass).toBe('shadowban');
+  });
+
+  it('reclaims failed and stale pending PublishLog reservations while deduplicating active pending and published rows (W0-02)', async () => {
+    const store = createDurablePublishLogStore();
+    const prisma = getPrisma();
+    const uniqueSuffix = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+
+    // 1. Reserve -> finalize as failed -> second reserve MUST reclaim cleanly
+    const failedInput = {
+      platform: 'bilibili' as const,
+      canonicalCommentId: `bilibili:reclaim-failed-${uniqueSuffix}`,
+      commentId: `reclaim-failed-${uniqueSuffix}`,
+      replyHash: `hash-failed-${uniqueSuffix}`,
+      source: 'gateway',
+    };
+    const first = await store.reserve(failedInput);
+    expect(first.duplicate).toBe(false);
+    await store.finalize({
+      reservationKey: first.reservationKey,
+      status: 'failed',
+      source: 'gateway',
+      failureReason: 'network_error',
+    });
+    const reclaimedFailed = await store.reserve(failedInput);
+    expect(reclaimedFailed.duplicate).toBe(false);
+    expect(reclaimedFailed.reservationKey).not.toBe(first.reservationKey);
+
+    // 2. Active pending (< 5 min) MUST still deduplicate
+    const activePendingDup = await store.reserve(failedInput);
+    expect(activePendingDup.duplicate).toBe(true);
+
+    // 3. Stale pending (>= 5 min) MUST be reclaimed cleanly
+    await prisma.publishLog.updateMany({
+      where: { canonical_comment_id: failedInput.canonicalCommentId, reply_hash: failedInput.replyHash },
+      data: { created_at: new Date(Date.now() - PUBLISH_RESERVATION_TTL_MS - 10_000) },
+    });
+    const reclaimedStale = await store.reserve(failedInput);
+    expect(reclaimedStale.duplicate).toBe(false);
+    expect(reclaimedStale.reservationKey).not.toBe(reclaimedFailed.reservationKey);
+
+    // 4. Published row MUST remain permanently deduplicated
+    await store.finalize({
+      reservationKey: reclaimedStale.reservationKey,
+      status: 'published',
+      source: 'gateway',
+      publishedAt: new Date(),
+    });
+    const publishedDup = await store.reserve(failedInput);
+    expect(publishedDup.duplicate).toBe(true);
+  });
+
+  it('sends X-Trace-Id, fails closed on non-JSON HTTP 200, and sanitizes upstream webhook reasons (SPEC-003)', async () => {
+    process.env.PUBLISHER_WEBHOOK_URL = 'https://hook.example/reply';
+    const settings = buildSettings({ publisherMode: 'webhook' });
+
+    const fetchMock = vi
+      .fn()
+      // 1. HTTP 200 返回 HTML/非 JSON 响应 -> 必须 fail-closed 为 upstream_invalid_response
+      .mockResolvedValueOnce(
+        new Response('<html>502 Bad Gateway behind CDN</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      )
+      // 2. HTTP 200 返回非白名单敏感内部错误原因 -> 必须清洗为 webhook_rejected
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: false, reason: 'SQLITE_ERROR: token=secret_xyz at /app/src/db.ts:99' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      // 3. HTTP 200 成功但返回非白名单自由文本 reason -> 必须清洗为 webhook_published，并验证 X-Trace-Id 已透传
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, reason: 'internal_debug_host_10_0_0_8' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const htmlRes = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-html',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 'trace-html-200',
+    });
+    expect(htmlRes).toMatchObject({ published: false, reason: 'upstream_invalid_response' });
+
+    const leakyErrRes = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-leak',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 'trace-leak-err',
+    });
+    expect(leakyErrRes).toMatchObject({ published: false, reason: 'webhook_rejected' });
+
+    const okRes = await defaultPublishGatewayReply(settings, {
+      commentId: 'c-ok',
+      replyText: 'hi',
+      forcePublish: false,
+      source: 'gateway',
+      traceId: 'trace-ok-header',
+    });
+    expect(okRes).toMatchObject({ published: true, reason: 'webhook_published' });
+
+    const thirdCallInit = fetchMock.mock.calls[2]?.[1] as RequestInit | undefined;
+    const headers = new Headers(thirdCallInit?.headers);
+    expect(headers.get('x-trace-id')).toBe('trace-ok-header');
   });
 });

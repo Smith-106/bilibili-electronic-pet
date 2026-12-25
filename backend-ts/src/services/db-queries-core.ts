@@ -138,6 +138,27 @@ export async function searchKnowledge(query: string): Promise<Array<Partial<Know
   }));
 }
 
+function parseRecentPhrases(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value !== 'string') {
+    return {};
+  }
+  const normalized = value.trim();
+  if (!normalized) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(normalized);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function getUserState(userId: string): Promise<{
   id: number;
   user_id: string;
@@ -155,8 +176,7 @@ export async function getUserState(userId: string): Promise<{
   return {
     id: result.id,
     user_id: result.user_id,
-    recent_phrases:
-      typeof result.recent_phrases === 'string' ? JSON.parse(result.recent_phrases) : result.recent_phrases,
+    recent_phrases: parseRecentPhrases(result.recent_phrases),
     cooldown_enabled: result.cooldown_enabled,
     updated_at: result.updated_at,
   };
@@ -176,24 +196,36 @@ export async function updateUserState(
   updated_at: Date;
 }> {
   const prisma = getPrisma();
+  const now = new Date();
+  const updateData: {
+    recent_phrases?: string;
+    cooldown_enabled?: boolean;
+    updated_at: Date;
+  } = {
+    updated_at: now,
+  };
+  if (updates.recent_phrases !== undefined) {
+    updateData.recent_phrases = JSON.stringify(updates.recent_phrases);
+  }
+  if (updates.cooldown_enabled !== undefined) {
+    updateData.cooldown_enabled = updates.cooldown_enabled;
+  }
+
   const result = await prisma.userState.upsert({
     where: { user_id: userId },
-    update: {
-      recent_phrases: JSON.stringify(updates.recent_phrases || {}),
-      cooldown_enabled: updates.cooldown_enabled ?? false,
-    },
+    update: updateData,
     create: {
       user_id: userId,
-      recent_phrases: JSON.stringify(updates.recent_phrases || {}),
+      recent_phrases: JSON.stringify(updates.recent_phrases ?? {}),
       cooldown_enabled: updates.cooldown_enabled ?? false,
+      updated_at: now,
     },
   });
 
   return {
     id: result.id,
     user_id: result.user_id,
-    recent_phrases:
-      typeof result.recent_phrases === 'string' ? JSON.parse(result.recent_phrases) : result.recent_phrases,
+    recent_phrases: parseRecentPhrases(result.recent_phrases),
     cooldown_enabled: result.cooldown_enabled,
     updated_at: result.updated_at,
   };

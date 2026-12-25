@@ -34,7 +34,9 @@ export interface SharedRuntimeStore {
 }
 
 let testStoreOverride: SharedRuntimeStore | null = null;
+let redisClientFactoryOverride: (() => Redis) | null = null;
 let redisClient: Redis | null = null;
+let connectInFlight: Promise<Redis | null> | null = null;
 let lastRedisFailureAt = 0;
 
 function isTestRuntime(): boolean {
@@ -51,33 +53,49 @@ function isSharedRedisEnabled(): boolean {
   return true;
 }
 
-function getOrCreateRedisClient(): Redis | null {
-  if (!isSharedRedisEnabled()) {
-    return null;
+function clearRedisClientReference(client: Redis): void {
+  if (redisClient === client) {
+    redisClient = null;
+    connectInFlight = null;
   }
-  if (lastRedisFailureAt > 0 && Date.now() - lastRedisFailureAt < ERROR_COOLDOWN_MS) {
-    return null;
-  }
-  if (!redisClient) {
-    const client = new Redis({
-      ...buildRedisConnectionConfig(),
-      lazyConnect: true,
-      maxRetriesPerRequest: 1,
-      connectTimeout: 500,
-      enableOfflineQueue: false,
-      retryStrategy: () => null,
-    });
-    client.on('error', (error: Error) => {
-      markRedisFailure('connection_error', error);
-    });
-    redisClient = client;
-  }
-  return redisClient;
 }
 
-function dropFailedRedisClient(): void {
-  const client = redisClient;
-  redisClient = null;
+function createRedisClient(): Redis {
+  const client = redisClientFactoryOverride
+    ? redisClientFactoryOverride()
+    : new Redis({
+        ...buildRedisConnectionConfig(),
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+        connectTimeout: 500,
+        commandTimeout: 1000,
+        disableClientInfo: true,
+        enableOfflineQueue: false,
+        retryStrategy: () => null,
+      });
+  client.on('error', (error: Error) => {
+    markRedisFailure('connection_error', error, client);
+  });
+  // Clean Redis restarts or idle TCP closes emit 'close'/'end' without 'error'.
+  // Clear the cached reference so the next call creates a fresh client instead of zombifying.
+  client.on('close', () => {
+    clearRedisClientReference(client);
+  });
+  client.on('end', () => {
+    clearRedisClientReference(client);
+  });
+  return client;
+}
+
+function dropFailedRedisClient(target?: Redis): void {
+  const client = target ?? redisClient;
+  if (client && redisClient === client) {
+    redisClient = null;
+    connectInFlight = null;
+  } else if (!target) {
+    redisClient = null;
+    connectInFlight = null;
+  }
   if (client) {
     try {
       client.disconnect();
@@ -87,11 +105,11 @@ function dropFailedRedisClient(): void {
   }
 }
 
-function markRedisFailure(op: string, error: unknown): void {
+function markRedisFailure(op: string, error: unknown, target?: Redis): void {
   const now = Date.now();
   const shouldLog = now - lastRedisFailureAt >= ERROR_COOLDOWN_MS;
   lastRedisFailureAt = now;
-  dropFailedRedisClient();
+  dropFailedRedisClient(target);
   if (shouldLog) {
     log.warn('shared_runtime_state_redis_unavailable', {
       op,
@@ -100,39 +118,92 @@ function markRedisFailure(op: string, error: unknown): void {
   }
 }
 
-async function ensureConnected(client: Redis): Promise<boolean> {
-  if (client.status === 'ready') {
-    return true;
+/**
+ * Coalesces concurrent cold-start initialization into a single in-flight promise so
+ * parallel boot callers share one Redis client and never send commands before 'ready'.
+ */
+async function getConnectedRedisClient(): Promise<Redis | null> {
+  if (!isSharedRedisEnabled()) {
+    return null;
   }
-  if (client.status === 'wait') {
-    await client.connect();
-    return true;
+  if (lastRedisFailureAt > 0 && Date.now() - lastRedisFailureAt < ERROR_COOLDOWN_MS) {
+    return null;
   }
-  return client.status === 'connect' || client.status === 'connecting';
+  if (redisClient && (redisClient.status === 'end' || redisClient.status === 'close')) {
+    clearRedisClientReference(redisClient);
+  }
+  if (redisClient && redisClient.status === 'ready') {
+    return redisClient;
+  }
+  if (connectInFlight) {
+    return connectInFlight;
+  }
+
+  const client = redisClient ?? createRedisClient();
+  redisClient = client;
+
+  let connecting: Promise<Redis | null> | null = null;
+  connecting = (async (): Promise<Redis | null> => {
+    try {
+      if (client.status === 'wait') {
+        await client.connect();
+      }
+      if (redisClient !== client || client.status !== 'ready') {
+        return null;
+      }
+      return client;
+    } catch (error) {
+      if (redisClient === client) {
+        markRedisFailure('connect', error, client);
+      }
+      return null;
+    } finally {
+      if (connectInFlight === connecting) {
+        connectInFlight = null;
+      }
+    }
+  })();
+
+  connectInFlight = connecting;
+  return connecting;
 }
 
 function namespacedKey(key: string): string {
   return key.startsWith(SHARED_STATE_PREFIX) ? key : `${SHARED_STATE_PREFIX}${key}`;
 }
 
-export async function getSharedValue(key: string): Promise<string | null> {
+export interface SharedValueLookupResult {
+  available: boolean;
+  value: string | null;
+}
+
+/**
+ * Read a shared value along with store availability so callers can distinguish
+ * a responsive store returning key-absent (`available: true, value: null`) from
+ * an unconfigured/degraded fallback (`available: false, value: null`).
+ */
+export async function getSharedValueStatus(key: string): Promise<SharedValueLookupResult> {
   const fullKey = namespacedKey(key);
   if (testStoreOverride) {
     try {
-      return await testStoreOverride.get(fullKey);
+      return { available: true, value: await testStoreOverride.get(fullKey) };
     } catch {
-      return null;
+      return { available: false, value: null };
     }
   }
-  const client = getOrCreateRedisClient();
-  if (!client) return null;
+  const client = await getConnectedRedisClient();
+  if (!client) return { available: false, value: null };
   try {
-    if (!(await ensureConnected(client))) return null;
-    return await client.get(fullKey);
+    return { available: true, value: await client.get(fullKey) };
   } catch (error) {
-    markRedisFailure('get', error);
-    return null;
+    markRedisFailure('get', error, client);
+    return { available: false, value: null };
   }
+}
+
+export async function getSharedValue(key: string): Promise<string | null> {
+  const result = await getSharedValueStatus(key);
+  return result.value;
 }
 
 export async function getSharedJson<T>(key: string): Promise<T | null> {
@@ -155,17 +226,16 @@ export async function setSharedValue(key: string, value: string, ttlMs?: number)
     }
     return;
   }
-  const client = getOrCreateRedisClient();
+  const client = await getConnectedRedisClient();
   if (!client) return;
   try {
-    if (!(await ensureConnected(client))) return;
     if (ttlMs !== undefined && Number.isFinite(ttlMs) && ttlMs > 0) {
       await client.set(fullKey, value, 'PX', Math.ceil(ttlMs));
     } else {
       await client.set(fullKey, value);
     }
   } catch (error) {
-    markRedisFailure('set', error);
+    markRedisFailure('set', error, client);
   }
 }
 
@@ -183,13 +253,12 @@ export async function deleteSharedValue(key: string): Promise<void> {
     }
     return;
   }
-  const client = getOrCreateRedisClient();
+  const client = await getConnectedRedisClient();
   if (!client) return;
   try {
-    if (!(await ensureConnected(client))) return;
     await client.del(fullKey);
   } catch (error) {
-    markRedisFailure('del', error);
+    markRedisFailure('del', error, client);
   }
 }
 
@@ -202,17 +271,16 @@ export async function incrSharedCounter(key: string, delta = 1, ttlMs?: number):
       return null;
     }
   }
-  const client = getOrCreateRedisClient();
+  const client = await getConnectedRedisClient();
   if (!client) return null;
   try {
-    if (!(await ensureConnected(client))) return null;
     const next = await client.incrby(fullKey, delta);
     if (ttlMs !== undefined && Number.isFinite(ttlMs) && ttlMs > 0) {
       await client.pexpire(fullKey, Math.ceil(ttlMs));
     }
     return next;
   } catch (error) {
-    markRedisFailure('incrby', error);
+    markRedisFailure('incrby', error, client);
     return null;
   }
 }
@@ -223,6 +291,7 @@ export async function closeSharedRuntimeState(): Promise<void> {
   }
   const client = redisClient;
   redisClient = null;
+  connectInFlight = null;
   lastRedisFailureAt = 0;
   if (!client) return;
   try {
@@ -236,7 +305,13 @@ export function setSharedRuntimeStoreForTest(store: SharedRuntimeStore | null): 
   testStoreOverride = store;
 }
 
+export function __setRedisClientFactoryForTest(factory: (() => Redis) | null): void {
+  redisClientFactoryOverride = factory;
+}
+
 export function __resetSharedRuntimeStoreForTest(): void {
   testStoreOverride = null;
+  redisClientFactoryOverride = null;
+  dropFailedRedisClient();
   lastRedisFailureAt = 0;
 }

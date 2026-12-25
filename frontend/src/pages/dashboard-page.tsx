@@ -17,16 +17,27 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, RefreshCw } from 'lucide-react'
 
 const api = createAdminApi()
+const GATEWAY_LOGS_PAGE_LIMIT = 20
+const DASHBOARD_QUERY_KEYS = new Set([
+  'overview',
+  'jobs',
+  'auditSummary',
+  'observabilitySummary',
+  'readinessStatus',
+  'gatewayLogs',
+])
 
 type SignalFormat = 'configured' | 'enabled' | 'ready' | 'count'
 
 interface SignalSpec {
+  id: string
   label: string
   path: readonly string[]
   format?: SignalFormat
 }
 
 interface SignalEntry {
+  id: string
   label: string
   value: string
 }
@@ -39,23 +50,23 @@ interface ReadinessSignalSource extends Record<string, unknown> {
 
 // 单一命名真源: 全部读取 /readiness 实际返回的 snake_case 嵌套路径
 const RUNTIME_SIGNAL_SPECS: readonly SignalSpec[] = [
-  { label: 'LLM 提供方', path: ['config', 'llm_provider'] },
-  { label: '搜索提供方', path: ['config', 'search_provider'] },
-  { label: '发布模式', path: ['publish', 'mode'] },
-  { label: 'LLM Key', path: ['config', 'llm_api_key_configured'], format: 'configured' },
-  { label: '搜索 Key', path: ['config', 'search_api_key_configured'], format: 'configured' },
-  { label: 'Webhook', path: ['publish', 'webhook_url_configured'], format: 'configured' },
-  { label: 'B 站采集', path: ['publish', 'bilibili_enabled'], format: 'enabled' },
-  { label: 'B 站发布', path: ['publish', 'bilibili_publish_enabled'], format: 'enabled' },
-  { label: 'Kill Switch', path: ['kill_switch'], format: 'enabled' },
+  { id: 'runtime:llm_provider', label: 'LLM 提供方', path: ['config', 'llm_provider'] },
+  { id: 'runtime:search_provider', label: '搜索提供方', path: ['config', 'search_provider'] },
+  { id: 'runtime:publish_mode', label: '配置发布模式', path: ['publish', 'mode'] },
+  { id: 'runtime:llm_key', label: 'LLM Key', path: ['config', 'llm_api_key_configured'], format: 'configured' },
+  { id: 'runtime:search_key', label: '搜索 Key', path: ['config', 'search_api_key_configured'], format: 'configured' },
+  { id: 'runtime:webhook', label: 'Webhook', path: ['publish', 'webhook_url_configured'], format: 'configured' },
+  { id: 'runtime:bili_enabled', label: 'B 站采集', path: ['publish', 'bilibili_enabled'], format: 'enabled' },
+  { id: 'runtime:bili_publish', label: 'B 站发布', path: ['publish', 'bilibili_publish_enabled'], format: 'enabled' },
+  { id: 'runtime:kill_switch', label: 'Kill Switch', path: ['kill_switch'], format: 'enabled' },
 ]
 
 const READINESS_SIGNAL_SPECS: readonly SignalSpec[] = [
-  { label: '基础就绪', path: ['foundation_ready'], format: 'ready' },
-  { label: '交付就绪', path: ['delivery_ready'], format: 'ready' },
-  { label: '基础阻塞', path: ['foundation_blockers'], format: 'count' },
-  { label: '交付阻塞', path: ['delivery_blockers'], format: 'count' },
-  { label: '能力阻塞', path: ['delivery_capability_blockers'], format: 'count' },
+  { id: 'readiness:foundation_ready', label: '基础就绪', path: ['foundation_ready'], format: 'ready' },
+  { id: 'readiness:delivery_ready', label: '交付就绪', path: ['delivery_ready'], format: 'ready' },
+  { id: 'readiness:foundation_blockers', label: '基础阻塞', path: ['foundation_blockers'], format: 'count' },
+  { id: 'readiness:delivery_blockers', label: '交付阻塞', path: ['delivery_blockers'], format: 'count' },
+  { id: 'readiness:capability_blockers', label: '能力阻塞', path: ['delivery_capability_blockers'], format: 'count' },
 ]
 
 function getPathValue(record: unknown, path: readonly string[]): unknown {
@@ -81,7 +92,7 @@ function buildSignals(record: unknown, specs: readonly SignalSpec[]): SignalEntr
   for (const spec of specs) {
     const value = getPathValue(record, spec.path)
     if (value === undefined) continue
-    result.push({ label: spec.label, value: formatSignalValue(value, spec.format) })
+    result.push({ id: spec.id, label: spec.label, value: formatSignalValue(value, spec.format) })
   }
   return result
 }
@@ -99,7 +110,7 @@ function buildReadinessSignals(readiness: unknown): SignalEntry[] {
   const entries = buildSignals(readinessObj, READINESS_SIGNAL_SPECS)
   const effectivePublishMode = resolveEffectivePublishMode(readinessObj)
   if (effectivePublishMode) {
-    entries.unshift({ label: '发布模式', value: effectivePublishMode })
+    entries.unshift({ id: 'readiness:effective_publish_mode', label: '生效发布模式', value: effectivePublishMode })
   }
   return entries
 }
@@ -123,10 +134,10 @@ function flattenObservabilityEntries(value: unknown, prefix = ''): SignalEntry[]
       continue
     }
     if (Array.isArray(raw)) {
-      if (raw.length > 0) entries.push({ label: humanizeKey(nextKey), value: `${raw.length} 项` })
+      if (raw.length > 0) entries.push({ id: `obs:${nextKey}`, label: humanizeKey(nextKey), value: `${raw.length} 项` })
       continue
     }
-    entries.push({ label: humanizeKey(nextKey), value: String(raw) })
+    entries.push({ id: `obs:${nextKey}`, label: humanizeKey(nextKey), value: String(raw) })
   }
   return entries
 }
@@ -161,15 +172,29 @@ export function DashboardPage() {
   })
 
   const { data: gatewayLogs, isLoading: loadingGatewayLogs, isError: errorGatewayLogs } = useQuery({
-    queryKey: ['gatewayLogs', { limit: 20 }],
-    queryFn: () => api.getGatewayLogs({ limit: 20 }),
+    queryKey: ['gatewayLogs', { limit: GATEWAY_LOGS_PAGE_LIMIT }],
+    queryFn: () => api.getGatewayLogs({ limit: GATEWAY_LOGS_PAGE_LIMIT }),
   })
 
   const hasQueryError =
     errorOverview || errorJobs || errorAudit || errorObs || errorReady || errorGatewayLogs
 
+  const gwRecord = (gatewayLogs && typeof gatewayLogs === 'object' ? gatewayLogs : {}) as Record<string, unknown>
   const gwItems = Array.isArray(gatewayLogs?.items) ? gatewayLogs.items : []
-  const gwCount = typeof gatewayLogs?.total === 'number' ? gatewayLogs.total : gwItems.length
+  const explicitGwTotal =
+    typeof gwRecord.total === 'number' && Number.isFinite(gwRecord.total)
+      ? gwRecord.total
+      : typeof gwRecord.count === 'number' && Number.isFinite(gwRecord.count)
+        ? gwRecord.count
+        : null
+  const gwTruncated = explicitGwTotal === null && gwItems.length >= GATEWAY_LOGS_PAGE_LIMIT
+  const gwDisplayValue: number | string =
+    explicitGwTotal !== null
+      ? safeCount(explicitGwTotal)
+      : gwTruncated
+        ? `${safeCount(gwItems.length)}+`
+        : safeCount(gwItems.length)
+  const gwHint = gwTruncated ? `已达单页上限 ${GATEWAY_LOGS_PAGE_LIMIT}` : undefined
 
   const runtimeSignals = (() => {
     const readiness = readinessStatus || {}
@@ -184,7 +209,9 @@ export function DashboardPage() {
   async function handleRefresh() {
     setRefreshing(true)
     try {
-      await queryClient.invalidateQueries()
+      await queryClient.invalidateQueries({
+        predicate: (query) => DASHBOARD_QUERY_KEYS.has(String(query.queryKey[0])),
+      })
     } finally {
       setRefreshing(false)
     }
@@ -252,7 +279,7 @@ export function DashboardPage() {
           hint={totalFailed > 0 ? '点击排查重试' : undefined}
           to="/jobs?status=failed"
         />
-        <StatCard label="网关事件" value={safeCount(gwCount)} to="/gateway" />
+        <StatCard label="网关事件" value={gwDisplayValue} hint={gwHint} to="/gateway" />
       </div>
 
       <Tabs defaultValue="jobs">
@@ -360,7 +387,7 @@ export function DashboardPage() {
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {runtimeSignals.map((signal) => (
-                    <div key={signal.label} className="rounded-lg bg-muted/50 p-4">
+                    <div key={signal.id} className="rounded-lg bg-muted/50 p-4">
                       <div className="text-sm text-muted-foreground">{signal.label}</div>
                       <div className="mt-1 text-base font-medium">{signal.value}</div>
                     </div>
@@ -378,8 +405,8 @@ export function DashboardPage() {
                 <div className="text-sm text-muted-foreground">{observabilityEmptyText}</div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {observabilitySignals.map((signal, idx) => (
-                    <div key={`${signal.label}-${idx}`} className="rounded-lg bg-muted/50 p-4">
+                  {observabilitySignals.map((signal) => (
+                    <div key={signal.id} className="rounded-lg bg-muted/50 p-4">
                       <div className="text-sm text-muted-foreground">{signal.label}</div>
                       <div className="mt-1 text-base font-medium tabular-nums">{signal.value}</div>
                     </div>

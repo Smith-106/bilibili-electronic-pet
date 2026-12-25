@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { isAdminRequestAuthenticated } from '../server/auth-prehandler.js';
+import { isAdminRequestAuthenticatedAsync } from '../server/auth-prehandler.js';
 import {
   evaluateFullReadiness,
   type ReadinessRouteDependencies,
@@ -26,7 +26,10 @@ export function registerReadinessRoute(app: FastifyInstance, deps: ReadinessRout
 
     // ISS-003: 双视图脱敏 — 未认证请求仅返回最小健康摘要，绝不暴露内部安全配置/阻断器，
     // 亦不触发外部 Bilibili 探针或 DB 观测事件写入（根治未认证放大风险）。
-    const isAuthenticated = (deps.isReadinessAuthenticated ?? isAdminRequestAuthenticated)(request, deps.settings);
+    const isAuthenticated = await (deps.isReadinessAuthenticated ?? isAdminRequestAuthenticatedAsync)(
+      request,
+      deps.settings,
+    );
     if (!isAuthenticated) {
       return {
         status: foundationReady ? 'ready' : 'degraded',

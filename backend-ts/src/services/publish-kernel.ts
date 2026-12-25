@@ -18,6 +18,7 @@ import type { PublishTargetKind, PublishTargetRoute } from '../domain/publish/ty
 import type { PlatformName } from '../domain/contracts/platform.js';
 import type { PublishExecutionResult } from '../domain/contracts/publish.js';
 import { parseEnvInt } from '../lib/env-parse.js';
+import { httpRequest } from '../lib/http-client.js';
 import { createLogger } from '../lib/logger.js';
 import { publishViaSidecarWebhook } from '../platforms/sidecar-webhook.js';
 import { postReply } from './bilibili-client.js';
@@ -35,10 +36,54 @@ import { resolveActivePersonaId } from './publisher-store.js';
 
 const log = createLogger('publish-kernel');
 
-const GUARD_SHORT_CIRCUIT_REASONS = new Set([
+const SAFE_WEBHOOK_REASONS = new Set([
+  'webhook_published',
+  'published',
+  'webhook_rejected',
+  'sidecar_webhook_ok',
+  'sidecar_publish_ok',
+  'upstream_publish_ok',
+  'onebot_http_ok',
+  'qq_sidecar_publish_ok',
+  'douyin_sidecar_publish_ok',
+  'auth',
+  'sidecar_auth_unconfigured',
+  'not_configured',
+  'invalid_payload',
+  'unsupported_target',
+  'upstream_error',
+  'onebot_http_error',
+  'rate_limited',
+  'upstream_busy',
+  'upstream_rejected',
+  'upstream_invalid_response',
+  'manual_review',
+  'duplicate_reply',
+  'dry_run',
+  'accepted',
+  'queued',
+  'skipped',
+  'blocked_by_policy',
+  'sidecar_rejected',
+]);
+
+export const GUARD_SHORT_CIRCUIT_REASONS = new Set([
   'backoff_active',
   'circuit_breaker_open',
   'stage_gate_blocked',
+  'stage_quota_misconfigured',
+  'stage_quota_exceeded',
+  'not_configured',
+  'bilibili_not_configured',
+  'bilibili_reference_adapter_only',
+  'sidecar_webhook_not_configured',
+  'runtime_credentials_required',
+  'platform_disabled',
+  'dry_run_skipped',
+  'manual_queue_only',
+  'manual_queued',
+  'compliance_mode_passive',
+  'simulated_mock_failed',
 ]);
 
 export function resolveGatewayEffectivePublishMode(normalizedMode: string): string {
@@ -214,11 +259,14 @@ export async function dispatchWebhookPublish(input: WebhookDispatchInput): Promi
       bodyPayload.trace_id = normalizedTraceId;
     }
 
-    const response = await fetch(webhookUrl, {
+    const response = await httpRequest<Record<string, unknown>>(webhookUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(bodyPayload),
-      signal: AbortSignal.timeout(timeoutSeconds * 1000),
+      timeoutMs: timeoutSeconds * 1000,
+      urlGuard: { allowPrivate: true, allowHttp: true },
+      responseType: 'auto',
+      readErrorBody: false,
     });
 
     if (!response.ok) {
@@ -232,12 +280,42 @@ export async function dispatchWebhookPublish(input: WebhookDispatchInput): Promi
       };
     }
 
-    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    const resolvedPublishedAt =
-      typeof payload.published_at === 'string' && payload.published_at ? new Date(payload.published_at) : now;
-    const published = payload.published !== false;
-    const reason =
-      typeof payload.reason === 'string' && payload.reason ? payload.reason : 'webhook_published';
+    if (
+      response.jsonError !== undefined ||
+      !response.data ||
+      typeof response.data !== 'object' ||
+      Array.isArray(response.data)
+    ) {
+      log.warn('webhook_invalid_json_response', {
+        comment_id: input.commentId,
+        trace_id: normalizedTraceId,
+        status: response.status,
+      });
+      return {
+        published: false,
+        reason: 'upstream_invalid_response',
+        publishedAt: now,
+        status: 'failed',
+      };
+    }
+
+    const payload = response.data;
+    let resolvedPublishedAt = now;
+    if (typeof payload.published_at === 'string' && payload.published_at.trim()) {
+      const parsedDate = new Date(payload.published_at.trim());
+      if (!Number.isNaN(parsedDate.getTime())) {
+        resolvedPublishedAt = parsedDate;
+      }
+    }
+    const published = payload.published !== false && payload.ok !== false;
+    const rawReason =
+      typeof payload.reason === 'string' && payload.reason.trim()
+        ? payload.reason.trim()
+        : typeof payload.wording === 'string' && payload.wording.trim()
+          ? payload.wording.trim()
+          : undefined;
+    const fallbackReason = published ? 'webhook_published' : 'webhook_rejected';
+    const reason = rawReason && SAFE_WEBHOOK_REASONS.has(rawReason) ? rawReason : fallbackReason;
 
     return {
       published,

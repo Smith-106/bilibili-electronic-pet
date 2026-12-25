@@ -9,6 +9,13 @@ const { postReplyMock, verifyReplyVisibleMock, loadBilibiliRuntimeConfigMock, pr
       findFirst: vi.fn(),
       create: vi.fn(),
       count: vi.fn(),
+      updateMany: vi.fn(),
+    },
+    comment: {
+      findUnique: vi.fn(),
+    },
+    bilibiliVideo: {
+      findUnique: vi.fn(),
     },
     observabilityEvent: {
       create: vi.fn(),
@@ -94,6 +101,9 @@ beforeEach(() => {
   prismaMock.publishLog.findFirst.mockReset();
   prismaMock.publishLog.create.mockReset();
   prismaMock.publishLog.count.mockReset();
+  prismaMock.publishLog.updateMany.mockReset();
+  prismaMock.comment.findUnique.mockReset();
+  prismaMock.bilibiliVideo.findUnique.mockReset();
   prismaMock.observabilityEvent.create.mockReset();
   postReplyMock.mockReset();
   verifyReplyVisibleMock.mockReset();
@@ -123,6 +133,9 @@ beforeEach(() => {
   prismaMock.publishLog.findFirst.mockResolvedValue(null);
   prismaMock.publishLog.create.mockResolvedValue({ id: 1 });
   prismaMock.publishLog.count.mockResolvedValue(0);
+  prismaMock.publishLog.updateMany.mockResolvedValue({ count: 0 });
+  prismaMock.comment.findUnique.mockResolvedValue(null);
+  prismaMock.bilibiliVideo.findUnique.mockResolvedValue(null);
   prismaMock.observabilityEvent.create.mockResolvedValue({ id: 1 });
   prismaMock.observabilityEvent.createMany.mockResolvedValue({ count: 0 });
   getActivePersonaNameMock.mockResolvedValue(null);
@@ -262,6 +275,17 @@ describe('publisher mode coverage', () => {
     expect(result[0]).toBe(true);
     expect(result[1]).toBe('webhook_published');
     expect(result[3]).toEqual({ webhook_response: { queued: true } });
+    // W0-02: publishWebhook MUST persist PublishLog on success (while never persisting on failure)
+    expect(prismaMock.publishLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          platform: 'bilibili',
+          comment_id: 'comment-1',
+          status: 'published',
+          failure_reason: null,
+        }),
+      }),
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       'https://publisher.example/hook',
       expect.objectContaining({
@@ -997,5 +1021,85 @@ describe('publisher mode coverage', () => {
       }),
     );
     expect(blocked.slice(0, 2)).toEqual([false, 'circuit_breaker_open']);
+  });
+
+  it('counts production sources in STAGE_DAILY_QUOTA (not source="real_publish") and rejects malformed quota values (W0-02)', async () => {
+    process.env.PUBLISHER_MODE = 'real_publish';
+    process.env.STAGE_DAILY_QUOTA = '5';
+    prismaMock.publishLog.count.mockResolvedValueOnce(5);
+
+    const exceeded = await publishIntentWithResult(buildIntent());
+    expect(exceeded.slice(0, 2)).toEqual([false, 'stage_quota_exceeded']);
+    expect(prismaMock.publishLog.count).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          platform: 'bilibili',
+          status: { in: ['published', 'shadowbanned'] },
+          source: { notIn: ['dry_run', 'simulated'] },
+          published_at: { gte: expect.any(Date) },
+        }),
+      }),
+    );
+
+    // Dual-bound strict integer validation [0, 10000]
+    for (const badQuota of ['', '10abc', '-1', '10001']) {
+      process.env.STAGE_DAILY_QUOTA = badQuota;
+      const badRes = await publishIntentWithResult(buildIntent());
+      expect(badRes.slice(0, 2)).toEqual([false, 'stage_quota_misconfigured']);
+    }
+    expect(postReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('routes -429 and -412 postReply failures to rate_limit (60s backoff), distinct from -352 behavior_anomaly (600s) (W0-02)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.env.PUBLISHER_MODE = 'real_publish';
+
+    for (const [code, persona] of [
+      [-429, 'persona-429'],
+      [-412, 'persona-412'],
+    ] as const) {
+      getActivePersonaNameMock.mockResolvedValue(persona);
+      postReplyMock.mockResolvedValueOnce({
+        success: false,
+        rpid: '',
+        error_code: code,
+      });
+
+      const res = await publishIntentWithResult(buildIntent());
+      expect(res.slice(0, 2)).toEqual([false, 'rate_limited']);
+      expect(prismaMock.observabilityEvent.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            event_type: 'backoff_applied',
+            error_subclass: 'rate_limit',
+            persona_id: persona,
+            event_metadata: JSON.stringify({ cap_seconds: 60 }),
+          }),
+        }),
+      );
+      prismaMock.observabilityEvent.create.mockClear();
+    }
+  });
+
+  it('resolves video aid (oid) + root/parent via Comment -> BilibiliVideo and passes to postReply & verifyReplyVisible (W0-01/W0-02)', async () => {
+    process.env.PUBLISHER_MODE = 'real_publish';
+    prismaMock.comment.findUnique.mockResolvedValueOnce({
+      video_id: 'BV1xx411c7mD',
+      parent_id: '998877',
+    });
+    prismaMock.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      aid: BigInt(12345678),
+    });
+    postReplyMock.mockResolvedValueOnce({ success: true, rpid: 'rpid-oid-1' });
+
+    const res = await publishIntentWithResult(buildIntent());
+
+    expect(res.slice(0, 2)).toEqual([true, 'published']);
+    expect(postReplyMock).toHaveBeenCalledWith('comment-1', 'reply text', undefined, {
+      oid: '12345678',
+      root: '998877',
+      parent: 'comment-1',
+    });
+    expect(verifyReplyVisibleMock).toHaveBeenCalledWith('rpid-oid-1', '12345678', expect.any(Object));
   });
 });

@@ -2,11 +2,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   buildDefaultWorkerConfigMock,
-  buildRedisConnectionConfigMock,
+  buildDefaultWorkerRetryConfigMock,
+  buildProducerRedisConnectionConfigMock,
+  buildWorkerRedisConnectionConfigMock,
   queueConstructorMock,
+  queueInstances,
   workerConstructorMock,
   workerInstances,
 } = vi.hoisted(() => {
+  const qInstances: Array<{
+    queueName: string;
+    options: Record<string, unknown>;
+    handlers: Record<string, (...args: unknown[]) => void>;
+    on: ReturnType<typeof vi.fn>;
+  }> = [];
+
   const instances: Array<{
     queueName: string;
     processor: (job: { data: { trace_id?: string } }) => Promise<Record<string, unknown>>;
@@ -16,12 +26,18 @@ const {
   }> = [];
 
   const queueMock = vi.fn(function (
-    this: { queueName: string; options: Record<string, unknown> },
+    this: (typeof qInstances)[number],
     queueName: string,
     options: Record<string, unknown>,
   ) {
     this.queueName = queueName;
     this.options = options;
+    this.handlers = {};
+    this.on = vi.fn((event: string, handler: (...args: unknown[]) => void) => {
+      this.handlers[event] = handler;
+      return this;
+    });
+    qInstances.push(this);
   });
 
   const workerMock = vi.fn(function (
@@ -48,31 +64,57 @@ const {
       retryBackoff: 2,
       retryJitter: true,
     })),
-    buildRedisConnectionConfigMock: vi.fn(() => ({
+    buildDefaultWorkerRetryConfigMock: vi.fn(() => ({
+      maxRetries: 3,
+      retryBackoff: 2,
+      retryJitter: true,
+    })),
+    buildProducerRedisConnectionConfigMock: vi.fn(() => ({
+      host: '127.0.0.1',
+      port: 6379,
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: false,
+      enableOfflineQueue: false,
+      connectTimeout: 2000,
+      commandTimeout: 3000,
+    })),
+    buildWorkerRedisConnectionConfigMock: vi.fn(() => ({
       host: '127.0.0.1',
       port: 6379,
       maxRetriesPerRequest: null,
+      enableReadyCheck: false,
     })),
     queueConstructorMock: queueMock,
+    queueInstances: qInstances,
     workerConstructorMock: workerMock,
     workerInstances: instances,
   };
 });
 
-vi.mock('bullmq', () => ({
-  Job: vi.fn(),
-  Queue: queueConstructorMock,
-  Worker: workerConstructorMock,
-}));
+vi.mock('bullmq', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('bullmq')>();
+  return {
+    ...actual,
+    Job: vi.fn(),
+    Queue: queueConstructorMock,
+    Worker: workerConstructorMock,
+  };
+});
 
-vi.mock('../src/workers/config.js', () => ({
-  buildRedisConnectionConfig: buildRedisConnectionConfigMock,
+vi.mock('../src/lib/redis-config.js', () => ({
+  buildProducerRedisConnectionConfig: buildProducerRedisConnectionConfigMock,
+  buildWorkerRedisConnectionConfig: buildWorkerRedisConnectionConfigMock,
+  buildRedisConnectionConfig: buildProducerRedisConnectionConfigMock,
 }));
 
 vi.mock('../src/workers/worker-config.js', () => ({
   buildDefaultWorkerConfig: buildDefaultWorkerConfigMock,
+  buildDefaultWorkerRetryConfig: buildDefaultWorkerRetryConfigMock,
+  secondsToMs: (seconds: number) => seconds * 1000,
 }));
 
+import { UnrecoverableError } from 'bullmq';
+import { buildCommentEventJobId } from '../src/services/comment-ingest-pipeline.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from '../src/workers/errors.js';
 import {
   createTaskQueue,
@@ -89,6 +131,7 @@ describe('task queue infrastructure', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    queueInstances.splice(0);
     workerInstances.splice(0);
     consoleLogSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -101,31 +144,59 @@ describe('task queue infrastructure', () => {
     consoleErrorSpy.mockRestore();
   });
 
-  it('creates queues with default retry and retention options', () => {
+  it('creates queues with fast-fail producer config, error listener, and retention options', () => {
     const queue = createTaskQueue('comment-event');
 
     expect(queue).toBeInstanceOf(queueConstructorMock);
-    expect(buildRedisConnectionConfigMock).toHaveBeenCalledOnce();
+    expect(buildProducerRedisConnectionConfigMock).toHaveBeenCalledOnce();
+    expect(buildWorkerRedisConnectionConfigMock).not.toHaveBeenCalled();
     expect(queueConstructorMock).toHaveBeenCalledWith(
       'comment-event',
       expect.objectContaining({
-        connection: expect.objectContaining({ host: '127.0.0.1' }),
+        connection: expect.objectContaining({
+          host: '127.0.0.1',
+          maxRetriesPerRequest: 1,
+          enableOfflineQueue: false,
+        }),
         defaultJobOptions: expect.objectContaining({
           attempts: 3,
-          backoff: { type: 'exponential', delay: 2000 },
+          backoff: { type: 'exponential', delay: 2000, jitter: 0.5 },
           removeOnComplete: { count: 100, age: 24 * 3600 },
           removeOnFail: { count: 500, age: 7 * 24 * 3600 },
+        }),
+      }),
+    );
+    expect(queueInstances[0]?.on).toHaveBeenCalledWith('error', expect.any(Function));
+    queueInstances[0]?.handlers.error(new Error('redis down'));
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('task_queue_error'));
+  });
+
+  it('propagates custom worker retry config (attempts, backoff delay, jitter toggle) into createTaskQueue defaults (W1-01)', () => {
+    buildDefaultWorkerRetryConfigMock.mockReturnValueOnce({
+      maxRetries: 5,
+      retryBackoff: 7,
+      retryJitter: false,
+    });
+
+    createTaskQueue('custom-retry-queue');
+
+    expect(queueConstructorMock).toHaveBeenCalledWith(
+      'custom-retry-queue',
+      expect.objectContaining({
+        defaultJobOptions: expect.objectContaining({
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 7000 },
         }),
       }),
     );
   });
 
   it('uses an explicit queue connection when provided', () => {
-    const connection = { host: 'redis.local', port: 6380, maxRetriesPerRequest: null };
+    const connection = { host: 'redis.local', port: 6380, maxRetriesPerRequest: 1 };
 
     createTaskQueue('custom-queue', connection);
 
-    expect(buildRedisConnectionConfigMock).not.toHaveBeenCalled();
+    expect(buildProducerRedisConnectionConfigMock).not.toHaveBeenCalled();
     expect(queueConstructorMock).toHaveBeenCalledWith('custom-queue', expect.objectContaining({ connection }));
   });
 
@@ -138,11 +209,12 @@ describe('task queue infrastructure', () => {
 
     expect(worker).toBeInstanceOf(workerConstructorMock);
     expect(buildDefaultWorkerConfigMock).toHaveBeenCalledOnce();
+    expect(buildWorkerRedisConnectionConfigMock).toHaveBeenCalledOnce();
     expect(workerConstructorMock).toHaveBeenCalledWith(
       'comment-event',
       expect.any(Function),
       expect.objectContaining({
-        connection: expect.objectContaining({ host: '127.0.0.1' }),
+        connection: expect.objectContaining({ host: '127.0.0.1', maxRetriesPerRequest: null }),
         limiter: { max: 100, duration: 60000 },
       }),
     );
@@ -153,13 +225,14 @@ describe('task queue infrastructure', () => {
     expect(instance.on).toHaveBeenCalledWith('error', expect.any(Function));
   });
 
-  it('throws NonRetryableWorkerError when kill switch is enabled', async () => {
+  it('throws NonRetryableWorkerError (extending BullMQ UnrecoverableError) when kill switch is enabled', async () => {
     const processor = vi.fn(async () => ({ ok: true }));
 
     createTaskWorker('comment-event', processor, { killSwitch: true });
-    await expect(workerInstances[0].processor({ data: { trace_id: 'trace-kill' } })).rejects.toThrow(
-      'kill_switch_enabled',
-    );
+    const rejected = workerInstances[0].processor({ data: { trace_id: 'trace-kill' } });
+    await expect(rejected).rejects.toThrow(NonRetryableWorkerError);
+    await expect(rejected).rejects.toThrow(UnrecoverableError);
+    await expect(rejected).rejects.toThrow('kill_switch_enabled');
     expect(processor).not.toHaveBeenCalled();
   });
 
@@ -258,6 +331,52 @@ describe('task queue infrastructure', () => {
     expect(add).toHaveBeenNthCalledWith(2, 'process', { trace_id: 'trace-2' }, {});
   });
 
+  it('fails fast with queue_timeout when queue.add hangs past timeoutMs', async () => {
+    const hangingAdd = vi.fn(() => new Promise<never>(() => undefined));
+    const queue = { add: hangingAdd };
+
+    await expect(tryEnqueueTask(queue as never, { trace_id: 'trace-hang' }, 'job-hang', undefined, 25)).resolves.toEqual(
+      {
+        queued: false,
+        error: 'queue_timeout',
+      },
+    );
+  });
+
+  it('builds unique BullMQ jobIds for retry source while keeping normal ingest idempotent', () => {
+    expect(
+      buildCommentEventJobId({
+        platform: 'bilibili',
+        comment_id: 'c-100',
+        source: 'api',
+        trace_id: 'trace-1',
+      }),
+    ).toBe('comment-event:bilibili:c-100');
+
+    const retryA = buildCommentEventJobId({
+      platform: 'bilibili',
+      comment_id: 'c-100',
+      source: 'retry',
+      trace_id: 'trace-retry-1',
+    });
+    const retryB = buildCommentEventJobId({
+      platform: 'bilibili',
+      comment_id: 'c-100',
+      source: 'retry',
+      trace_id: 'trace-retry-2',
+    });
+    expect(retryA).toBe('comment-event:bilibili:c-100:retry:trace-retry-1');
+    expect(retryB).toBe('comment-event:bilibili:c-100:retry:trace-retry-2');
+    expect(retryA).not.toBe(retryB);
+
+    const retryNoTrace = buildCommentEventJobId({
+      platform: 'bilibili',
+      comment_id: 'c-100',
+      source: 'retry',
+    });
+    expect(retryNoTrace).toMatch(/^comment-event:bilibili:c-100:retry:.+$/);
+  });
+
   it('builds real worker and redis configs from environment fallbacks and overrides', async () => {
     const previousEnv = {
       WORKER_MAX_RETRIES: process.env.WORKER_MAX_RETRIES,
@@ -272,7 +391,7 @@ describe('task queue infrastructure', () => {
     const workerConfig = await vi.importActual<typeof import('../src/workers/worker-config.js')>(
       '../src/workers/worker-config.js',
     );
-    const redisConfig = await vi.importActual<typeof import('../src/workers/config.js')>('../src/workers/config.js');
+    const redisConfig = await vi.importActual<typeof import('../src/lib/redis-config.js')>('../src/lib/redis-config.js');
 
     try {
       delete process.env.WORKER_MAX_RETRIES;
@@ -297,7 +416,7 @@ describe('task queue infrastructure', () => {
         killSwitch: false,
       });
       expect(workerConfig.secondsToMs(2.5)).toBe(2500);
-      expect(redisConfig.buildRedisConnectionConfig()).toEqual({
+      expect(redisConfig.buildWorkerRedisConnectionConfig()).toEqual({
         host: 'localhost',
         port: 6379,
         password: undefined,
@@ -305,6 +424,28 @@ describe('task queue infrastructure', () => {
         maxRetriesPerRequest: null,
         enableReadyCheck: false,
       });
+      expect(redisConfig.buildProducerRedisConnectionConfig()).toEqual({
+        host: 'localhost',
+        port: 6379,
+        password: undefined,
+        db: 0,
+        maxRetriesPerRequest: 1,
+        enableReadyCheck: false,
+        enableOfflineQueue: false,
+        connectTimeout: 2000,
+        commandTimeout: 3000,
+      });
+      expect(redisConfig.buildRedisConnectionConfig()).toEqual(redisConfig.buildProducerRedisConnectionConfig());
+      const probeConfig = redisConfig.buildRedisProbeConnectionConfig();
+      expect(probeConfig).toMatchObject({
+        host: 'localhost',
+        port: 6379,
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+        connectTimeout: 1000,
+        commandTimeout: 1500,
+      });
+      expect(probeConfig.retryStrategy?.(1)).toBeNull();
 
       process.env.WORKER_MAX_RETRIES = '5';
       process.env.WORKER_RETRY_BACKOFF = '9';
@@ -321,7 +462,7 @@ describe('task queue infrastructure', () => {
         retryJitter: false,
         killSwitch: true,
       });
-      expect(redisConfig.buildRedisConnectionConfig()).toEqual({
+      expect(redisConfig.buildWorkerRedisConnectionConfig()).toEqual({
         host: 'redis.local',
         port: 6380,
         password: 'secret',
@@ -329,10 +470,21 @@ describe('task queue infrastructure', () => {
         maxRetriesPerRequest: null,
         enableReadyCheck: false,
       });
+      expect(redisConfig.buildProducerRedisConnectionConfig()).toEqual({
+        host: 'redis.local',
+        port: 6380,
+        password: 'secret',
+        db: 2,
+        maxRetriesPerRequest: 1,
+        enableReadyCheck: false,
+        enableOfflineQueue: false,
+        connectTimeout: 2000,
+        commandTimeout: 3000,
+      });
 
       process.env.REDIS_PORT = 'not-a-port';
       process.env.REDIS_DB = 'not-a-db';
-      expect(redisConfig.buildRedisConnectionConfig()).toMatchObject({
+      expect(redisConfig.buildWorkerRedisConnectionConfig()).toMatchObject({
         port: 6379,
         db: 0,
       });

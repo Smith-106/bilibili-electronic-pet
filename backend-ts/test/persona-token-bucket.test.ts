@@ -12,6 +12,7 @@ vi.mock('../src/services/bilibili-runtime-config.js', () => ({
 
 import {
   checkPersonaRateLimit,
+  peekPersonaRateLimit,
   resolvePersonaIdForRateLimit,
   __resetBucketsForTest,
   __getBucketForTest,
@@ -112,5 +113,39 @@ describe('persona-token-bucket (TASK-006, F2)', () => {
     getActivePersonaNameMock.mockResolvedValue(null);
     const resolved = await resolvePersonaIdForRateLimit(undefined);
     expect(resolved).toBeNull();
+  });
+
+  it('peekPersonaRateLimit inspects capacity without consuming tokens or allocating unseen buckets (W1-01)', () => {
+    const persona = 'persona-peek';
+
+    // Unseen persona starts full and peek does not allocate or deduct tokens.
+    for (let i = 0; i < 30; i += 1) {
+      expect(peekPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+    }
+    expect(__getBucketForTest(persona)).toBeUndefined();
+
+    // All CAPACITY tokens remain available for real consumption.
+    for (let i = 0; i < 20; i += 1) {
+      expect(peekPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+      expect(checkPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+    }
+
+    // Exhausted bucket reports rate_limited on peek without modifying tokens.
+    expect(peekPersonaRateLimit(persona)).toEqual({ allowed: false, reason: 'rate_limited' });
+
+    // After 3s refill (1 token accrued), peek reports ok without consuming that token.
+    const bucket = __getBucketForTest(persona)!;
+    bucket.lastRefill = Date.now() - 3000;
+    bucket.tokens = 0;
+    expect(peekPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+    expect(peekPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+    expect(checkPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
+    expect(peekPersonaRateLimit(persona)).toEqual({ allowed: false, reason: 'rate_limited' });
+
+    // Fail-open on null/empty and when ANTIRISK_C_RATE_LIMIT_ENABLED=false.
+    expect(peekPersonaRateLimit(null)).toEqual({ allowed: true, reason: 'ok' });
+    expect(peekPersonaRateLimit('')).toEqual({ allowed: true, reason: 'ok' });
+    process.env.ANTIRISK_C_RATE_LIMIT_ENABLED = 'false';
+    expect(peekPersonaRateLimit(persona)).toEqual({ allowed: true, reason: 'ok' });
   });
 });

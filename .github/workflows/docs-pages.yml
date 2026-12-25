@@ -34,6 +34,12 @@ jobs:
       - name: Install dependencies
         run: npm --prefix docs-site ci
 
+      - name: Lint docs site
+        run: npm --prefix docs-site run lint
+
+      - name: Test docs site
+        run: npm --prefix docs-site test
+
       - name: Build docs site
         run: npm --prefix docs-site run build
 

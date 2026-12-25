@@ -18,6 +18,25 @@ import {
   normalizeInteractionFilter,
 } from './interaction.js';
 
+const MAX_NOTE_LENGTH = 160;
+
+function syncComposerButtonsDisabled(refs, isBusy) {
+  const disabled = Boolean(isBusy);
+  const containers = [refs.composerTemplates, refs.composerTemplateActions, refs.composerGuide];
+  for (const container of containers) {
+    if (!container) {
+      continue;
+    }
+    container
+      .querySelectorAll(
+        '[data-role="composer-template"], [data-role="template-merge-action"], [data-role="composer-shortcut"]',
+      )
+      .forEach((button) => {
+        button.disabled = disabled;
+      });
+  }
+}
+
 /**
  * Sync the composer DOM against the current filter + pending template state.
  * `ctx` is supplied by app.js and carries the wired element refs plus the
@@ -80,8 +99,11 @@ export function syncComposerContextDom(ctx) {
   // The template/merge/guide DOM block only changes when the filter or pending
   // template changes; the caller gates it so typing does not rebuild it.
   if (!shouldRebuild) {
+    syncComposerButtonsDisabled(refs, isBusy);
     return;
   }
+
+  const disabledAttr = isBusy ? ' disabled' : '';
 
   if (composerTemplates) {
     if (!composerTemplateState) {
@@ -99,7 +121,7 @@ export function syncComposerContextDom(ctx) {
                     class="composer-template"
                     type="button"
                     data-role="composer-template"
-                    data-template-value="${escapeHtml(template)}"
+                    data-template-value="${escapeHtml(template)}"${disabledAttr}
                   >${escapeHtml(template)}</button>
                 `,
               )
@@ -109,9 +131,10 @@ export function syncComposerContextDom(ctx) {
 
       const templateButtons = [...composerTemplates.querySelectorAll('[data-role="composer-template"]')];
       templateButtons.forEach((button) => {
+        button.disabled = Boolean(isBusy);
         button.addEventListener('click', () => {
           if (actionNote) {
-            const nextTemplateValue = button.getAttribute('data-template-value') ?? '';
+            const nextTemplateValue = (button.getAttribute('data-template-value') ?? '').slice(0, MAX_NOTE_LENGTH);
             const existingValue = actionNote.value.trim();
 
             if (existingValue && existingValue !== nextTemplateValue) {
@@ -146,13 +169,13 @@ export function syncComposerContextDom(ctx) {
           </p>
           <p class="composer-template-actions-hint">Press Esc to cancel this merge.</p>
           <div class="composer-template-action-row">
-            <button class="composer-template-action" type="button" data-role="template-merge-action" data-merge-mode="replace">
+            <button class="composer-template-action" type="button" data-role="template-merge-action" data-merge-mode="replace"${disabledAttr}>
               Replace
             </button>
-            <button class="composer-template-action" type="button" data-role="template-merge-action" data-merge-mode="append">
+            <button class="composer-template-action" type="button" data-role="template-merge-action" data-merge-mode="append"${disabledAttr}>
               Append
             </button>
-            <button class="composer-template-action is-ghost" type="button" data-role="template-merge-action" data-merge-mode="cancel">
+            <button class="composer-template-action is-ghost" type="button" data-role="template-merge-action" data-merge-mode="cancel"${disabledAttr}>
               Cancel
             </button>
           </div>
@@ -160,6 +183,7 @@ export function syncComposerContextDom(ctx) {
 
       const mergeButtons = [...composerTemplateActions.querySelectorAll('[data-role="template-merge-action"]')];
       mergeButtons.forEach((button) => {
+        button.disabled = Boolean(isBusy);
         button.addEventListener('click', () => {
           const mergeMode = button.getAttribute('data-merge-mode');
           if (mergeMode === 'replace' || mergeMode === 'append') {
@@ -190,7 +214,7 @@ export function syncComposerContextDom(ctx) {
                     class="composer-shortcut"
                     type="button"
                     data-role="composer-shortcut"
-                    data-shortcut-kind="${escapeHtml(kind)}"
+                    data-shortcut-kind="${escapeHtml(kind)}"${disabledAttr}
                   >${escapeHtml(getInteractionKindLabel(kind))}</button>
                 `,
               )
@@ -200,6 +224,7 @@ export function syncComposerContextDom(ctx) {
 
       const shortcutButtons = [...composerGuide.querySelectorAll('[data-role="composer-shortcut"]')];
       shortcutButtons.forEach((button) => {
+        button.disabled = Boolean(isBusy);
         button.addEventListener('click', () => {
           const nextFilter = normalizeInteractionFilter(button.getAttribute('data-shortcut-kind'));
           setTimelineFilter(nextFilter, {

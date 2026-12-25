@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RuntimeSettings } from '../src/server/contracts.js';
-import { issueAdminSession, resolveAdminSessionSecret, verifyAdminSessionToken } from '../src/server/admin-auth.js';
+import {
+  deriveAdminSessionSecretFromApiKey,
+  issueAdminSession,
+  resolveAdminSessionSecret,
+  verifyAdminSessionToken,
+} from '../src/server/admin-auth.js';
 
 function buildSettings(overrides: Partial<RuntimeSettings> = {}): RuntimeSettings {
   return {
@@ -55,7 +60,9 @@ describe('admin auth coverage gaps', () => {
       adminSessionTtlSeconds: undefined,
     });
 
-    expect(resolveAdminSessionSecret(lowTtl)).toBe('api-key-secret');
+    const derivedSecret = resolveAdminSessionSecret(lowTtl);
+    expect(derivedSecret).toBe(deriveAdminSessionSecretFromApiKey('api-key-secret'));
+    expect(derivedSecret).not.toBe('api-key-secret');
     expect(resolveAdminSessionSecret(undefinedSecrets)).toBeNull();
 
     const lowSession = issueAdminSession(lowTtl, 1_000);

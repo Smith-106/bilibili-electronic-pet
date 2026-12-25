@@ -5,7 +5,7 @@ x-ghcr-image: &ghcr_image ${GHCR_IMAGE_REF:-ghcr.io/smith-106/bilibili-electroni
 services:
   migrate:
     image: *ghcr_image
-    command: ["npx", "prisma", "migrate", "deploy"]
+    command: ["npm", "run", "prisma:migrate:prod"]
 
   api:
     image: *ghcr_image

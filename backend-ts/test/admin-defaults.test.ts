@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RuntimeSettings } from '../src/server/contracts.js';
 import type { ServerDependencies } from '../src/server/dependencies.js';
+import { __resetRevokedAdminSessionsForTest } from '../src/server/admin-auth.js';
 
 // Credential crypto is unit-tested elsewhere; here we mock it as identity so
 // diagnostics/create flows can focus on orchestration logic without real
@@ -18,6 +19,9 @@ const { mockCommentQueueAdd, mockCommentQueueClose } = vi.hoisted(() => ({
 }));
 
 const mockPrisma = {
+  $transaction: vi.fn(async (cb: unknown) =>
+    typeof cb === 'function' ? (cb as (tx: typeof mockPrisma) => unknown)(mockPrisma) : Promise.all(cb as Promise<unknown>[]),
+  ),
   bilibiliCredential: {
     findFirst: vi.fn(),
     findMany: vi.fn(),
@@ -55,6 +59,7 @@ const mockPrisma = {
   },
   roleCard: {
     findMany: vi.fn(),
+    findUnique: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
     updateMany: vi.fn(),
@@ -76,6 +81,11 @@ const mockPrisma = {
     create: vi.fn(),
     count: vi.fn(),
     findMany: vi.fn(),
+  },
+  userState: {
+    findUnique: vi.fn(),
+    upsert: vi.fn(),
+    update: vi.fn(),
   },
 };
 
@@ -100,6 +110,7 @@ vi.mock('../src/workers/tasks/comment-event.task.js', () => ({
 }));
 
 const { createServer } = await import('../src/main.js');
+const { updateUserState } = await import('../src/services/db-queries-core.js');
 
 function buildSettings(overrides: Partial<RuntimeSettings> = {}): RuntimeSettings {
   return {
@@ -164,7 +175,14 @@ function buildDeps(overrides: Partial<ServerDependencies> = {}): Partial<ServerD
 }
 
 function resetMockPrisma(): void {
+  mockPrisma.$transaction.mockReset();
+  mockPrisma.$transaction.mockImplementation(async (cb: unknown) =>
+    typeof cb === 'function' ? (cb as (tx: typeof mockPrisma) => unknown)(mockPrisma) : Promise.all(cb as Promise<unknown>[]),
+  );
   for (const model of Object.values(mockPrisma)) {
+    if (typeof model === 'function') {
+      continue;
+    }
     for (const fn of Object.values(model)) {
       fn.mockReset();
     }
@@ -173,6 +191,7 @@ function resetMockPrisma(): void {
 
 beforeEach(() => {
   resetMockPrisma();
+  __resetRevokedAdminSessionsForTest();
   mockPollAllVideos.mockReset();
   mockPollVideoById.mockReset();
   mockCommentQueueAdd.mockReset();
@@ -483,13 +502,13 @@ describe('default admin data providers', () => {
     expect(mockPrisma.comment.findMany).toHaveBeenCalledWith({
       where: { created_at: { gte: expect.any(Date) } },
       select: { created_at: true },
-      orderBy: { created_at: 'asc' },
+      orderBy: { created_at: 'desc' },
       take: expect.any(Number),
     });
     expect(mockPrisma.replyJob.findMany).toHaveBeenCalledWith({
       where: { created_at: { gte: expect.any(Date) } },
       select: { created_at: true, status: true },
-      orderBy: { created_at: 'asc' },
+      orderBy: { created_at: 'desc' },
       take: expect.any(Number),
     });
     expect(response.json()).toEqual({
@@ -2251,7 +2270,20 @@ describe('default role card providers', () => {
     await app.close();
   });
 
-  it('disables and activates role cards through prisma by default', async () => {
+  it('disables and activates role cards atomically through prisma transaction by default', async () => {
+    mockPrisma.roleCard.findUnique.mockResolvedValueOnce({
+      id: 53,
+      key: 'new-card',
+      name: '更新后角色卡',
+      description: '更新描述',
+      system_prompt: 'Stay warmer',
+      tone: 'serious',
+      constraints: '{}',
+      enabled: false,
+      is_active: false,
+      created_at: new Date('2026-04-04T15:20:00.000Z'),
+      updated_at: new Date('2026-04-04T15:40:00.000Z'),
+    });
     mockPrisma.roleCard.update
       .mockResolvedValueOnce({
         id: 53,
@@ -2301,7 +2333,12 @@ describe('default role card providers', () => {
         updated_at: '2026-04-04T15:40:00.000Z',
       },
     });
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.roleCard.findUnique).toHaveBeenCalledWith({
+      where: { key: 'new-card' },
+    });
     expect(mockPrisma.roleCard.updateMany).toHaveBeenCalledWith({
+      where: { key: { not: 'new-card' } },
       data: {
         is_active: false,
       },
@@ -2313,5 +2350,323 @@ describe('default role card providers', () => {
     });
 
     await app.close();
+  });
+
+  it('returns 404 when activating a missing role card without deactivating existing active cards', async () => {
+    mockPrisma.roleCard.findUnique.mockResolvedValueOnce(null);
+
+    const app = createServer(buildDeps());
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/admin/role-cards/missing-card/activate',
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ detail: 'role_card_not_found' });
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.roleCard.updateMany).not.toHaveBeenCalled();
+    expect(mockPrisma.roleCard.update).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+
+  it('handles empty-body POST requests without throwing 500 across admin and job routes', async () => {
+    const approveJob = vi.fn(async () => ({
+      ok: true,
+      job_id: 1,
+      status: 'published',
+      trace_id: 'trace-empty-body',
+    }));
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-key' }),
+        approveJob,
+      }),
+    );
+
+    const approveResponse = await app.inject({
+      method: 'POST',
+      url: '/api/jobs/1/approve',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    expect(approveResponse.statusCode).toBe(200);
+    expect(approveJob).toHaveBeenCalledWith({
+      jobId: 1,
+      styleProfile: undefined,
+      roleProfile: undefined,
+      roleCardKey: undefined,
+    });
+
+    const loginEmptyResponse = await app.inject({
+      method: 'POST',
+      url: '/api/admin/session/login',
+    });
+    expect(loginEmptyResponse.statusCode).toBe(401);
+
+    const roleCardEmptyResponse = await app.inject({
+      method: 'POST',
+      url: '/api/admin/role-cards',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    expect(roleCardEmptyResponse.statusCode).toBe(400);
+    expect(roleCardEmptyResponse.json()).toEqual({ detail: 'role_card_key_required' });
+
+    await app.close();
+  });
+
+  it('sets HttpOnly cookie on login, enforces cookie CSRF, and revokes sessions on logout', async () => {
+    const previousTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = 'true';
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-secret-key', adminSessionTtlSeconds: 1800 }),
+        getAdminOverview: async () => ({ jobs: { total: 1 } }),
+        recordCompanionAction: async ({ action }) => ({ ok: true, action, item_key: `action:${action}-latest` }),
+      }),
+    );
+
+    try {
+      const loginResponse = await app.inject({
+        method: 'POST',
+        url: '/api/admin/session/login',
+        headers: { 'x-forwarded-proto': 'https' },
+        payload: { api_key: 'admin-secret-key' },
+      });
+      expect(loginResponse.statusCode).toBe(200);
+      const loginBody = loginResponse.json() as { ok: boolean; session_token: string };
+      expect(loginBody.ok).toBe(true);
+      const setCookie = String(loginResponse.headers['set-cookie'] ?? '');
+      expect(setCookie).toContain(`bili_pet_admin_session=${loginBody.session_token}`);
+      expect(setCookie).toContain('HttpOnly');
+      expect(setCookie).toContain('SameSite=Lax');
+      expect(setCookie).toContain('Path=/');
+      expect(setCookie).toContain('Max-Age=1800');
+      expect(setCookie).toContain('Secure');
+
+      const cookieHeader = `bili_pet_admin_session=${loginBody.session_token}`;
+
+      // Cookie GET 无需额外 CSRF 头即可访问管理接口
+      const overviewResponse = await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { cookie: cookieHeader },
+      });
+      expect(overviewResponse.statusCode).toBe(200);
+
+      // Cookie POST 跨站 Origin 必须返回 403 csrf_rejected
+      const csrfBlocked = await app.inject({
+        method: 'POST',
+        url: '/api/admin/pet/actions',
+        headers: {
+          cookie: cookieHeader,
+          origin: 'https://evil.example',
+          host: 'localhost:8000',
+        },
+        payload: { action: 'pat' },
+      });
+      expect(csrfBlocked.statusCode).toBe(403);
+      expect(csrfBlocked.json()).toEqual({ detail: 'csrf_rejected' });
+
+      // Cookie POST 同源 Origin 通过
+      const csrfAllowed = await app.inject({
+        method: 'POST',
+        url: '/api/admin/pet/actions',
+        headers: {
+          cookie: cookieHeader,
+          origin: 'http://localhost:8000',
+          host: 'localhost:8000',
+        },
+        payload: { action: 'pat' },
+      });
+      expect(csrfAllowed.statusCode).toBe(200);
+
+      // Logout 吊销 nonce 并清除 cookie
+      const logoutResponse = await app.inject({
+        method: 'POST',
+        url: '/api/admin/session/logout',
+        headers: {
+          cookie: cookieHeader,
+          'sec-fetch-site': 'same-origin',
+        },
+      });
+      expect(logoutResponse.statusCode).toBe(200);
+      expect(logoutResponse.json()).toEqual({ ok: true, revoked: true });
+      expect(String(logoutResponse.headers['set-cookie'] ?? '')).toContain('Max-Age=0');
+
+      // 吊销后无论走 Header 还是 Cookie 均返回 401
+      const afterLogoutHeader = await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { 'x-admin-session': loginBody.session_token },
+      });
+      expect(afterLogoutHeader.statusCode).toBe(401);
+
+      const afterLogoutCookie = await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { cookie: cookieHeader },
+      });
+      expect(afterLogoutCookie.statusCode).toBe(401);
+    } finally {
+      if (previousTrustProxy === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = previousTrustProxy;
+      }
+      await app.close();
+    }
+  });
+
+  it('ignores spoofed x-forwarded-proto and x-forwarded-host when TRUST_PROXY is disabled (STD-006)', async () => {
+    const previousTrustProxy = process.env.TRUST_PROXY;
+    delete process.env.TRUST_PROXY;
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-secret-key', adminSessionTtlSeconds: 1800 }),
+        recordCompanionAction: async ({ action }) => ({ ok: true, action, item_key: `action:${action}-latest` }),
+      }),
+    );
+
+    try {
+      const loginResponse = await app.inject({
+        method: 'POST',
+        url: '/api/admin/session/login',
+        headers: { 'x-forwarded-proto': 'https' },
+        payload: { api_key: 'admin-secret-key' },
+      });
+      expect(loginResponse.statusCode).toBe(200);
+      const loginBody = loginResponse.json() as { ok: boolean; session_token: string };
+      const setCookie = String(loginResponse.headers['set-cookie'] ?? '');
+      expect(setCookie).not.toContain('; Secure');
+
+      // 伪造 x-forwarded-host 与 origin 匹配但实际 host 不匹配时，在 TRUST_PROXY 关闭时必须拒绝 CSRF
+      const spoofedCsrf = await app.inject({
+        method: 'POST',
+        url: '/api/admin/pet/actions',
+        headers: {
+          cookie: `bili_pet_admin_session=${loginBody.session_token}`,
+          origin: 'https://evil.example',
+          host: 'localhost:8000',
+          'x-forwarded-host': 'evil.example',
+          'x-forwarded-proto': 'https',
+        },
+        payload: { action: 'pat' },
+      });
+      expect(spoofedCsrf.statusCode).toBe(403);
+      expect(spoofedCsrf.json()).toEqual({ detail: 'csrf_rejected' });
+    } finally {
+      if (previousTrustProxy === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = previousTrustProxy;
+      }
+      await app.close();
+    }
+  });
+
+  it('redacts raw PetAction notes on unauthenticated companion endpoints while preserving admin pet overview', async () => {
+    const rawCompanionState = {
+      petName: 'Mochi',
+      statusLine: 'Mochi is carrying forward the starter loop after the latest pat action.',
+      loopMode: 'Pet core companion',
+      lastCheckIn: '2026-04-12T00:10:00.000Z',
+      adapterLabel: 'Pet core endpoint',
+      loopHint: 'Backed by pet-core.',
+      mood: {
+        label: 'Comforted',
+        note: 'Pat recorded with note: customer phone 13900139000',
+      },
+      memoryTitle: 'Starter loop summary',
+      memorySummary: 'Settling loop.',
+      vitals: [{ label: 'Bond', value: '42%' }],
+      recentSignals: ['Bond prompt'],
+      recentInteractions: [
+        {
+          kind: 'pat' as const,
+          title: 'Pat interaction',
+          detail: 'Pat interaction recorded. customer phone 13900139000',
+          timestamp: '2026-04-12T00:10:00.000Z',
+          source: 'Pet Core',
+        },
+      ],
+    };
+    const rawCompanionStateV2 = {
+      version: 'v2' as const,
+      snapshot: {
+        profile: { petName: 'Mochi' },
+        relationship: { level: 'Settling', note: 'Pat recorded with note: customer phone 13900139000' },
+        progress: { stage: 'starter', progressLabel: 'Starter loop', nextMilestone: 'Stable care rhythm' },
+        needs: [{ key: 'bond', label: 'Bond', value: '42%' }],
+        proactiveSignals: [{ key: 'bond-prompt', label: 'Bond prompt', detail: 'Short reassurance.', dueAt: null }],
+      },
+      companion: rawCompanionState,
+    };
+
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-key' }),
+        getCompanionState: async () => rawCompanionState,
+        getCompanionStateV2: async () => rawCompanionStateV2,
+      }),
+    );
+
+    const publicV1 = await app.inject({ method: 'GET', url: '/companion/state' });
+    const publicV2 = await app.inject({ method: 'GET', url: '/companion/state-v2' });
+    const adminOverview = await app.inject({
+      method: 'GET',
+      url: '/api/admin/pet/overview',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(publicV1.statusCode).toBe(200);
+    expect(publicV1.body).not.toContain('13900139000');
+    expect(publicV1.body).not.toContain('customer phone');
+
+    expect(publicV2.statusCode).toBe(200);
+    expect(publicV2.body).not.toContain('13900139000');
+    expect(publicV2.body).not.toContain('customer phone');
+
+    expect(adminOverview.statusCode).toBe(200);
+    expect(adminOverview.body).toContain('13900139000');
+
+    await app.close();
+  });
+
+  it('preserves cooldown_enabled in updateUserState when only updating recent_phrases and always stamps updated_at', async () => {
+    const updatedAt = new Date('2026-04-12T00:00:00.000Z');
+    mockPrisma.userState.upsert.mockResolvedValueOnce({
+      id: 7,
+      user_id: 'user-42',
+      recent_phrases: JSON.stringify({ items: [{ text: 'hello', ts: 1 }] }),
+      cooldown_enabled: true,
+      updated_at: updatedAt,
+    });
+
+    const result = await updateUserState('user-42', {
+      recent_phrases: { items: [{ text: 'hello', ts: 1 }] },
+    });
+
+    expect(result).toEqual({
+      id: 7,
+      user_id: 'user-42',
+      recent_phrases: { items: [{ text: 'hello', ts: 1 }] },
+      cooldown_enabled: true,
+      updated_at: updatedAt,
+    });
+    const upsertArg = mockPrisma.userState.upsert.mock.calls[0]?.[0] as {
+      update: Record<string, unknown>;
+      create: Record<string, unknown>;
+    };
+    expect(upsertArg.update).toEqual({
+      recent_phrases: JSON.stringify({ items: [{ text: 'hello', ts: 1 }] }),
+      updated_at: expect.any(Date),
+    });
+    expect(Object.prototype.hasOwnProperty.call(upsertArg.update, 'cooldown_enabled')).toBe(false);
+    expect(upsertArg.create).toMatchObject({
+      user_id: 'user-42',
+      recent_phrases: JSON.stringify({ items: [{ text: 'hello', ts: 1 }] }),
+      cooldown_enabled: false,
+      updated_at: expect.any(Date),
+    });
   });
 });

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { authorizeAdminRequestWithCookieFallback } from '../server/admin-auth.js';
 import type { RuntimeSettings } from '../server/contracts.js';
 import {
   getDefaultAdminReportingRouteServiceDeps,
@@ -44,7 +45,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     ...(deps.listJobDatesStatusSince ? { listJobDatesStatusSince: deps.listJobDatesStatusSince } : {}),
   });
   app.get('/api/admin/audit/summary', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.summarizeAdminAuditLogs({
@@ -56,7 +57,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   app.get('/api/admin/audit-logs/summary', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.summarizeAdminAuditLogs({
@@ -68,7 +69,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   app.get('/api/admin/observability/summary', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const windowMinutes = deps.parseAdminLimit(query.window_minutes, 60, 1, 1440);
@@ -77,7 +78,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   const handleListAuditLogsRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
 
@@ -143,7 +144,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   app.get('/api/audit-log', handleListAuditLogsRoute);
 
   app.get('/export/audit-logs.csv', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
 
@@ -186,7 +187,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   app.get('/audit-logs/summary', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const days = deps.parseAdminLimit(query.days, 7, 1, 90);
@@ -198,10 +199,12 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
     if (action) where.action = action;
     if (okFilter !== undefined) where.ok = okFilter;
 
-    // PERF-003 sibling: audit-log summary 聚合遍历完整结果集, 加 take 上界防 OOM (spec coding-conventions-012).
-    // 完整 GROUP BY 重构见 issue. 同 handleDailyMetricsRoute metricsLimit env 守护.
+    const svc = resolveServices();
     const auditSummaryLimit = parseEnvInt(process.env.DAILY_METRICS_LIMIT, 50000, 1, 200000);
-    const items = await resolveServices().listAuditLogs(where, { take: auditSummaryLimit, orderBy: false });
+    const [rawExactCount, items] = await Promise.all([
+      svc.countAuditLogs(where),
+      svc.listAuditLogs(where, { take: auditSummaryLimit }),
+    ]);
 
     const byAction: Record<string, number> = {};
     const byStatus: Record<string, number> = {};
@@ -216,10 +219,13 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
       else byResult.failed++;
     }
 
+    const totalCount =
+      typeof rawExactCount === 'number' && Number.isFinite(rawExactCount) ? rawExactCount : items.length;
+
     return reply.send({
       ok: true,
       days,
-      totals: { audit_logs: items.length },
+      totals: { audit_logs: totalCount },
       by_action: Object.fromEntries(Object.entries(byAction).sort()),
       by_status: Object.fromEntries(Object.entries(byStatus).sort()),
       by_result: byResult,
@@ -227,7 +233,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   const handleDailyMetricsRoute = async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const days = deps.parseAdminLimit(query.days, 7, 1, 60);
@@ -300,7 +306,7 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   app.get('/api/metrics/daily', handleDailyMetricsRoute);
 
   app.get('/api/metrics/overview', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     // TASK-007: antirisk subclass aggregation (parallel to by_status). Mirrors the
     // Phase 1 main.ts eval groupBy precedent.
@@ -322,12 +328,22 @@ export function registerAdminReportingRoutes(app: FastifyInstance, deps: AdminRe
   });
 
   app.get('/api/audit-logs/summary', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const days = deps.parseAdminLimit(query.days, 7, 1, 90);
+    const action = deps.parseAdminString(query.action);
+    const okFilter = deps.parseAdminBoolean(query.ok);
     const since = new Date(Date.now() - days * 86400000);
-    const total = await resolveServices().countAuditLogsSince(since);
+    const svc = resolveServices();
+    const total =
+      action !== undefined || okFilter !== undefined
+        ? await svc.countAuditLogs({
+            created_at: { gte: since },
+            ...(action !== undefined ? { action } : {}),
+            ...(okFilter !== undefined ? { ok: okFilter } : {}),
+          })
+        : await svc.countAuditLogsSince(since);
     return reply.send({ ok: true, days, total });
   });
 }

@@ -107,13 +107,14 @@ describe('replay harness: jitterSeed deterministic replay', () => {
     }
   });
 
-  it('runReplayNSampling N=100: three-state ratio stddev < 0.05 (determinism cross-check)', () => {
+  it('runReplayNSampling N=100: exercises real slot-shifted variance with 0 < stddev < 0.05 (W2-01)', () => {
     const stats = runReplayNSampling({ durationMinutes: 1440, stepMinutes: 30 }, 100);
     expect(stats.runs).toBe(100);
 
-    // Under the deterministic jitterSeed replay the ratios are invariant across
-    // seeds (the 24h window always covers 8h quiet-hours and slot parity is
-    // stable), so stddev must be ~0 — well under the 0.05 determinism gate.
+    // W2-01: shifting each trial by a full slot exercises genuine stochastic spread
+    // across active/drowsy transitions (non-zero stddev) while staying well under the 0.05 gate.
+    expect(stats.stddev.active).toBeGreaterThan(0);
+    expect(stats.stddev.drowsy).toBeGreaterThan(0);
     expect(stats.stddev.active).toBeLessThan(0.05);
     expect(stats.stddev.drowsy).toBeLessThan(0.05);
     expect(stats.stddev.quiet).toBeLessThan(0.05);

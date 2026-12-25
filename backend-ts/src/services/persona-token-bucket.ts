@@ -74,6 +74,36 @@ function refill(bucket: TokenBucket, now: number): void {
 // ── Public API ────────────────────────────────────────────────
 
 /**
+ * Non-consuming check of the per-persona token bucket rate limit (W1-01).
+ *
+ * Used before expensive retrieval & LLM generation in live publish modes so
+ * rate-limited retries fail fast without wasting LLM quota. Does NOT decrement
+ * tokens or allocate a bucket entry for unseen personas (fresh personas start full).
+ */
+export function peekPersonaRateLimit(
+  persona_id: string | null | undefined,
+): { allowed: boolean; reason: 'ok' | 'rate_limited' } {
+  if (!isCRateLimitEnabled()) {
+    return { allowed: true, reason: 'ok' };
+  }
+  if (!persona_id) {
+    return { allowed: true, reason: 'ok' };
+  }
+
+  const bucket = buckets.get(persona_id);
+  if (!bucket) {
+    return { allowed: true, reason: 'ok' };
+  }
+  const now = Date.now();
+  refill(bucket, now);
+
+  if (bucket.tokens >= 1) {
+    return { allowed: true, reason: 'ok' };
+  }
+  return { allowed: false, reason: 'rate_limited' };
+}
+
+/**
  * Check the per-persona token bucket rate limit before publishing (F2).
  *
  * Returns:

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { renderPetCompanion } from '../src/app.js';
+import { __testHooks, renderPetCompanion } from '../src/app.js';
 import { createBackendPetAdapter } from '../src/api/backend-adapter.js';
 import { createPageContainer, flushPromises } from './utils/dom.js';
 
@@ -1045,5 +1045,314 @@ describe('pet companion surface', () => {
 
     expect(adapter.performAction).toHaveBeenCalledWith('pat', undefined);
     expect(container.querySelector('[data-role="pet-reaction"]')?.textContent).toBe('Happy purr!');
+  });
+
+  it('W1-04: enforces fetch timeout, credentials same-origin, and restricts legacy fallback to 404/405/501', async () => {
+    // 1. Never falls back to legacy endpoint on 401, 403, 429, 500, 503
+    for (const status of [401, 403, 429, 500, 503]) {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: false, status });
+      const adapter = createBackendPetAdapter({ fetchImpl: fetchMock });
+
+      const state = await adapter.getCompanionState();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/companion/state-v2',
+        expect.objectContaining({ credentials: 'same-origin' }),
+      );
+      expect(state.degraded).toBe(true);
+      expect(state.backendStatus.reason).toBe(`companion_state_${status}`);
+      expect(state.backendStatus.legacyEndpoint).toBeNull();
+    }
+
+    // 2. Falls back to legacy endpoint on 405 and 501 (as well as 404)
+    for (const status of [405, 501]) {
+      const legacyState = createState({ petName: `Legacy ${status}` });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status })
+        .mockResolvedValueOnce({ ok: true, json: async () => legacyState });
+      const adapter = createBackendPetAdapter({ fetchImpl: fetchMock });
+
+      await expect(adapter.getCompanionState()).resolves.toBe(legacyState);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }
+
+    // 3. Aborts hanging requests after timeoutMs and passes credentials same-origin on actions
+    const hangingFetch = vi.fn(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    );
+    const timeoutAdapter = createBackendPetAdapter({
+      fetchImpl: hangingFetch,
+      timeoutMs: 25,
+    });
+
+    const degraded = await timeoutAdapter.getCompanionState();
+    expect(degraded.degraded).toBe(true);
+    expect(degraded.backendStatus.reason).toBe('companion_request_timeout');
+
+    await expect(timeoutAdapter.performAction('pat', 'hi')).rejects.toThrow('companion_request_timeout');
+    expect(hangingFetch).toHaveBeenLastCalledWith(
+      '/companion/actions',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    );
+  });
+
+  it('W1-04: never displays Live link when degraded or backendStatus is not live', async () => {
+    const cases = [
+      createState({ degraded: true, backendStatus: 'degraded' }),
+      createState({ backendStatus: 'offline' }),
+      createState({ backendStatus: { status: 'degraded' } }),
+      createState({ loopMode: 'Backend companion degraded', adapterLabel: 'Backend degraded runtime' }),
+    ];
+
+    for (const raw of cases) {
+      const container = createPageContainer();
+      await renderPetCompanion(container, {
+        adapter: { getCompanionState: vi.fn().mockResolvedValue(raw) },
+      });
+      expect(container.textContent).not.toContain('Live link');
+      expect(container.textContent).toMatch(/Degraded|Offline/);
+    }
+  });
+
+  it('W1-04: renders Retry button and /admin login link in error and 401 action error panels', async () => {
+    const container = createPageContainer();
+    const adapter = {
+      getCompanionState: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('companion_state_401'))
+        .mockResolvedValueOnce(createState()),
+      performAction: vi.fn().mockRejectedValue(new Error('companion_action_401')),
+    };
+
+    await renderPetCompanion(container, { adapter });
+
+    const retryBtn = container.querySelector('[data-role="state-error-retry"]');
+    const adminLink = container.querySelector('[data-role="state-error-admin-link"]');
+    expect(retryBtn).toBeTruthy();
+    expect(adminLink?.getAttribute('href')).toBe('/admin');
+
+    // Clicking Retry recovers state
+    retryBtn.click();
+    await flushPromises();
+    expect(adapter.getCompanionState).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Mochi');
+
+    // 401 action error banner also includes /admin login link
+    container.querySelector('[data-action="pat"]').click();
+    await flushPromises();
+    const actionAdminLink = container.querySelector('[data-role="action-error-admin-link"]');
+    expect(actionAdminLink?.getAttribute('href')).toBe('/admin');
+  });
+
+  it('W1-04: guards concurrency (isBusy, loadGeneration, isDestroyed), clamps append notes to 160 chars, syncs composer disabled state, and guards Alt+1..6 in editable targets', async () => {
+    // 1. Concurrency: stale loadState discarded & destroy() suppresses late updates
+    let resolveFirst;
+    let resolveSecond;
+    const staleAdapter = {
+      getCompanionState: vi
+        .fn()
+        .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
+        .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r; })),
+    };
+
+    const containerA = createPageContainer();
+    const renderPromise = renderPetCompanion(containerA, { adapter: staleAdapter });
+    await flushPromises();
+    // Trigger second reload while first is still pending
+    containerA.querySelector('[data-action="refresh"]').disabled = false;
+    containerA.querySelector('[data-action="refresh"]').click();
+    await flushPromises();
+
+    // Resolve second (newer) first, then resolve first (stale) later
+    resolveSecond(createState({ petName: 'Fresh Mochi' }));
+    await flushPromises();
+    resolveFirst(createState({ petName: 'Stale Mochi' }));
+    const handleA = await renderPromise;
+    await flushPromises();
+    expect(containerA.textContent).toContain('Fresh Mochi');
+    expect(containerA.textContent).not.toContain('Stale Mochi');
+    handleA.destroy();
+
+    // Destroy mid-flight prevents late DOM mutation
+    let resolveAfterDestroy;
+    const destroyAdapter = {
+      getCompanionState: vi.fn().mockImplementation(
+        () => new Promise((r) => { resolveAfterDestroy = r; }),
+      ),
+    };
+    const containerB = createPageContainer();
+    const pendingRender = renderPetCompanion(containerB, { adapter: destroyAdapter });
+    await flushPromises();
+    // Re-mounting same container calls previous cleanup/destroy before starting new render;
+    // test direct destroy via second resolved handle instead
+    resolveAfterDestroy(createState({ petName: 'Before Destroy' }));
+    const handleB = await pendingRender;
+    let resolveLateReload;
+    destroyAdapter.getCompanionState.mockImplementationOnce(
+      () => new Promise((r) => { resolveLateReload = r; }),
+    );
+    const lateReload = handleB.reload();
+    handleB.destroy();
+    resolveLateReload(createState({ petName: 'Ghost After Destroy' }));
+    await lateReload;
+    expect(containerB.textContent).not.toContain('Ghost After Destroy');
+
+    // 2. isBusy blocks duplicate Ctrl+Enter action & composer rebuild preserves disabled during busy
+    let resolveAction;
+    const busyAdapter = {
+      getCompanionState: vi.fn().mockResolvedValue(createState()),
+      performAction: vi.fn().mockImplementation(
+        () => new Promise((r) => { resolveAction = r; }),
+      ),
+    };
+    const containerC = createPageContainer();
+    const handleC = await renderPetCompanion(containerC, { adapter: busyAdapter });
+
+    // Switch filter to pat via Alt+2 on non-editable element
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '2', altKey: true, bubbles: true }));
+    expect(containerC.querySelector('.timeline-filter.is-active')?.getAttribute('data-filter-kind')).toBe('pat');
+
+    // Alt+3 while focused inside textarea MUST NOT switch filter
+    const noteInput = containerC.querySelector('[data-role="action-note"]');
+    noteInput.dispatchEvent(new KeyboardEvent('keydown', { key: '3', altKey: true, bubbles: true }));
+    expect(containerC.querySelector('.timeline-filter.is-active')?.getAttribute('data-filter-kind')).toBe('pat');
+
+    // Alt+3 inside contenteditable element MUST NOT switch filter
+    const editableDiv = document.createElement('div');
+    editableDiv.setAttribute('contenteditable', 'true');
+    containerC.appendChild(editableDiv);
+    editableDiv.dispatchEvent(new KeyboardEvent('keydown', { key: '3', altKey: true, bubbles: true }));
+    expect(containerC.querySelector('.timeline-filter.is-active')?.getAttribute('data-filter-kind')).toBe('pat');
+
+    // Clamp append note to 160 chars
+    noteInput.value = 'a'.repeat(150);
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    containerC.querySelector('[data-role="composer-template"]').click();
+    containerC.querySelector('[data-merge-mode="append"]').click();
+    expect(noteInput.value.length).toBeLessThanOrEqual(160);
+
+    // Double Ctrl+Enter while performAction is in-flight only calls performAction once
+    noteInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    noteInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    await flushPromises();
+    expect(busyAdapter.performAction).toHaveBeenCalledTimes(1);
+
+    // Rebuilding composer via Alt+3 while isBusy keeps newly built buttons disabled
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '3', altKey: true, bubbles: true }));
+    const rebuiltTemplates = [...containerC.querySelectorAll('[data-role="composer-template"]')];
+    expect(rebuiltTemplates.length).toBeGreaterThan(0);
+    expect(rebuiltTemplates.every((btn) => btn.disabled)).toBe(true);
+
+    resolveAction({ ok: true });
+    await flushPromises();
+    handleC.destroy();
+  });
+
+  it('maps Comforted to calm and Alert/Attentive to alert mood slugs in avatar markup', async () => {
+    expect(__testHooks.resolveMoodSlug('Comforted')).toBe('calm');
+    expect(__testHooks.resolveMoodSlug('Alert')).toBe('alert');
+    expect(__testHooks.resolveMoodSlug('Attentive')).toBe('alert');
+
+    const comfortedContainer = createPageContainer();
+    const comfortedHandle = await renderPetCompanion(comfortedContainer, {
+      adapter: {
+        getCompanionState: vi.fn().mockResolvedValue(
+          createState({ mood: { label: 'Comforted', note: 'Feeling warm and settled.' } }),
+        ),
+      },
+    });
+    expect(comfortedContainer.querySelector('[data-role="avatar-pat"]')?.getAttribute('data-mood')).toBe('calm');
+    comfortedHandle.destroy();
+
+    const alertContainer = createPageContainer();
+    const alertHandle = await renderPetCompanion(alertContainer, {
+      adapter: {
+        getCompanionState: vi.fn().mockResolvedValue(
+          createState({ mood: { label: 'Alert', note: 'Ears perked and attentive.' } }),
+        ),
+      },
+    });
+    expect(alertContainer.querySelector('[data-role="avatar-pat"]')?.getAttribute('data-mood')).toBe('alert');
+    alertHandle.destroy();
+
+    const attentiveContainer = createPageContainer();
+    const attentiveHandle = await renderPetCompanion(attentiveContainer, {
+      adapter: {
+        getCompanionState: vi.fn().mockResolvedValue(
+          createState({ mood: { label: 'Attentive', note: 'Watching closely.' } }),
+        ),
+      },
+    });
+    expect(attentiveContainer.querySelector('[data-role="avatar-pat"]')?.getAttribute('data-mood')).toBe('alert');
+    attentiveHandle.destroy();
+  });
+
+  it('auto-refreshes companion state on document visibilitychange to visible and cleans up on destroy', async () => {
+    let visibilityState = 'hidden';
+    const originalDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    });
+
+    try {
+      const adapter = {
+        getCompanionState: vi
+          .fn()
+          .mockResolvedValueOnce(createState({ petName: 'Initial Mochi' }))
+          .mockResolvedValueOnce(createState({ petName: 'Refreshed Mochi' })),
+        performAction: vi.fn(),
+      };
+      const container = createPageContainer();
+      const handle = await renderPetCompanion(container, { adapter });
+
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('Initial Mochi');
+
+      // Hidden state must not refresh
+      visibilityState = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await flushPromises();
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(1);
+
+      // Transition to visible triggers refresh
+      visibilityState = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await flushPromises();
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('Refreshed Mochi');
+
+      // While busy (in-flight action), visibilitychange must not trigger overlapping loadState
+      let resolveAction;
+      adapter.performAction.mockImplementationOnce(
+        () => new Promise((r) => { resolveAction = r; }),
+      );
+      container.querySelector('[data-action="pat"]').click();
+      await flushPromises();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await flushPromises();
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(2);
+      resolveAction({ ok: true });
+      await flushPromises();
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(3);
+
+      // Destroy removes visibilitychange listener
+      handle.destroy();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await flushPromises();
+      expect(adapter.getCompanionState).toHaveBeenCalledTimes(3);
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(document, 'visibilityState', originalDescriptor);
+      } else {
+        delete document.visibilityState;
+      }
+    }
   });
 });

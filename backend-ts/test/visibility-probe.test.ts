@@ -13,7 +13,7 @@ const { checkPersonaRateLimit, __resetBucketsForTest, __getBucketForTest } = awa
   '../src/services/persona-token-bucket.js'
 );
 
-const trackedEnvKeys = ['ANTIRISK_C_RATE_LIMIT_ENABLED'] as const;
+const trackedEnvKeys = ['ANTIRISK_C_RATE_LIMIT_ENABLED', 'VISIBILITY_PROBE_MAX_PAGES'] as const;
 
 function clearEnv(): void {
   for (const key of trackedEnvKeys) {
@@ -30,7 +30,9 @@ const probeConfig = {
   timeout: 5000,
 };
 
-function replyListResponse(replies: Array<{ rpid: number; mid: number; message?: string; parent?: number; ctime?: number }>) {
+function replyListResponse(
+  replies: Array<{ rpid: number | string; rpid_str?: string; mid: number; message?: string; parent?: number; ctime?: number }>,
+) {
   return {
     ok: true,
     status: 200,
@@ -39,6 +41,7 @@ function replyListResponse(replies: Array<{ rpid: number; mid: number; message?:
       data: {
         replies: replies.map((r) => ({
           rpid: r.rpid,
+          ...(r.rpid_str !== undefined ? { rpid_str: r.rpid_str } : {}),
           mid: r.mid,
           content: { message: r.message ?? 'hi' },
           parent: r.parent ?? 0,
@@ -47,6 +50,15 @@ function replyListResponse(replies: Array<{ rpid: number; mid: number; message?:
       },
     }),
   };
+}
+
+function fullPageWithoutTarget(baseRpid: number) {
+  return replyListResponse(
+    Array.from({ length: 20 }, (_, i) => ({
+      rpid: baseRpid + i,
+      mid: 900 + i,
+    })),
+  );
 }
 
 function emptyReplyListResponse() {
@@ -72,8 +84,8 @@ afterEach(() => {
   __resetBucketsForTest();
 });
 
-describe('verifyReplyVisible (TASK-002/D1)', () => {
-  it('returns visible when the sender_cookie view lists the rpid (probe_method=sender_cookie)', async () => {
+describe('verifyReplyVisible (TASK-002/D1, W0-01 inverted Avalon dual-view)', () => {
+  it('probes anonymous public view FIRST with no Cookie header and sort=0, returning visible on hit', async () => {
     fetchMock.mockResolvedValueOnce(
       replyListResponse([
         { rpid: 1001, mid: 999 },
@@ -86,77 +98,91 @@ describe('verifyReplyVisible (TASK-002/D1)', () => {
     expect(result).toEqual({
       visible: true,
       status: 'visible',
-      probe_method: 'sender_cookie',
+      probe_method: 'seek_rpid',
     });
-    // Only the sender_cookie fetch fired — visible short-circuits before the seek_rpid fallback.
+    // Anonymous public view succeeded on page 1 — no sender_cookie call needed.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const url = String(fetchMock.mock.calls[0][0]);
-    expect(url).toContain('/x/v2/reply?type=1&oid=12345&pn=1&ps=20&sort=1');
+    expect(url).toContain('/x/v2/reply?type=1&oid=12345&pn=1&ps=20&sort=0');
+    const headers = (fetchMock.mock.calls[0][1] as { headers: Record<string, string> }).headers;
+    expect(headers.Cookie).toBeUndefined();
   });
 
-  it('returns shadowbanned when both sender_cookie AND seek_rpid views succeed but the rpid is absent (fail-closed, C-004)', async () => {
-    // sender_cookie view: rpid absent across all MAX_PROBE_PAGES pages (probe succeeded).
-    for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(
-        replyListResponse([{ rpid: 1000 + page, mid: 900 + page }]),
-      );
-    }
-    // seek_rpid anonymous fallback: rpid STILL absent across all pages → confirmed shadowban.
-    for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
-    }
+  it('catches Avalon self-visible shadowban (absent in anonymous view, present in sender view) as shadowbanned', async () => {
+    // View 1 (anonymous public view): rpid absent, <20 replies -> early-breaks after page 1!
+    fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1001, mid: 901 }]));
+    // View 2 (diagnostic sender_cookie view): rpid IS visible to sender -> self_visible_shadowban!
+    fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 9999, mid: 777 }]));
 
     const result = await verifyReplyVisible(9999, '12345', probeConfig);
 
-    expect(result.visible).toBe(false);
-    expect(result.status).toBe('shadowbanned');
-    expect(result.probe_method).toBe('seek_rpid');
-    expect(result.reason).toBe('rpid_absent_dual_view');
-    // Both views fired across all MAX_PROBE_PAGES pages (sender_cookie 5 + seek_rpid 5).
-    expect(fetchMock).toHaveBeenCalledTimes(10);
-    // seek_rpid fallback passes an empty auth cookie (anonymous view).
-    const seekCall = fetchMock.mock.calls[5];
-    const seekHeaders = (seekCall[1] as { headers: Record<string, string> }).headers;
-    expect(seekHeaders.Cookie).toBe('SESSDATA=; bili_jct=; BUVID3=;');
+    expect(result).toEqual({
+      visible: false,
+      status: 'shadowbanned',
+      probe_method: 'seek_rpid',
+      reason: 'self_visible_shadowban',
+    });
+    // Early-break: 1 anonymous page + 1 sender page = 2 calls (instead of 10).
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const anonHeaders = (fetchMock.mock.calls[0][1] as { headers: Record<string, string> }).headers;
+    const senderHeaders = (fetchMock.mock.calls[1][1] as { headers: Record<string, string> }).headers;
+    expect(anonHeaders.Cookie).toBeUndefined();
+    expect(senderHeaders.Cookie).toBe('SESSDATA=sess; bili_jct=jct; BUVID3=buv');
   });
 
-  it('falls back to seek_rpid and returns visible when the anonymous view surfaces the rpid (sender-self-filter, not a shadowban)', async () => {
-    // sender_cookie view: rpid absent across all MAX_PROBE_PAGES pages (Bilibili sometimes
-    // filters the author's own reply from their own authenticated view).
+  it('returns shadowbanned (rpid_absent_dual_view) when absent in both anonymous and sender views across full pages', async () => {
+    // View 1 (anonymous): 5 full pages (20 items each), none containing 9999.
     for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1000 + page, mid: 999 }]));
+      fetchMock.mockResolvedValueOnce(fullPageWithoutTarget(page * 100));
     }
-    // seek_rpid anonymous view page 1: rpid PRESENT → reply is publicly visible.
-    fetchMock.mockResolvedValueOnce(
-      replyListResponse([{ rpid: 5555, mid: 777 }]),
-    );
+    // View 2 (diagnostic sender): empty page -> early-breaks after 1 page.
+    fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
 
-    const result = await verifyReplyVisible(5555, '12345', probeConfig);
+    const result = await verifyReplyVisible(9999, '12345', probeConfig);
 
     expect(result).toEqual({
-      visible: true,
-      status: 'visible',
+      visible: false,
+      status: 'shadowbanned',
       probe_method: 'seek_rpid',
+      reason: 'rpid_absent_dual_view',
     });
-    // 5 sender_cookie pages + 1 seek_rpid page (short-circuits on the hit).
     expect(fetchMock).toHaveBeenCalledTimes(6);
+    const anonHeaders = (fetchMock.mock.calls[0][1] as { headers: Record<string, string> }).headers;
+    expect(anonHeaders.Cookie).toBeUndefined();
   });
 
-  it('returns probe_failed (fail-open) when the sender_cookie fetch rejects (C-004 network/5xx)', async () => {
+  it('keeps shadowbanned verdict when diagnostic sender view throws after anonymous absence', async () => {
+    // View 1 (anonymous): empty page -> confirmed not publicly visible.
+    fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
+    // View 2 (diagnostic sender): network error -> swallowed, verdict stays shadowbanned.
+    fetchMock.mockRejectedValueOnce(new Error('sender view timeout'));
+
+    const result = await verifyReplyVisible(9999, '12345', probeConfig);
+
+    expect(result).toEqual({
+      visible: false,
+      status: 'shadowbanned',
+      probe_method: 'seek_rpid',
+      reason: 'rpid_absent_dual_view',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns probe_failed (fail-open) when the anonymous primary fetch rejects (C-004 network/5xx)', async () => {
     fetchMock.mockRejectedValueOnce(new Error('network down'));
 
     const result = await verifyReplyVisible(2002, '12345', probeConfig);
 
-    expect(result.visible).toBe(false);
-    expect(result.status).toBe('probe_failed');
-    expect(result.probe_method).toBe('sender_cookie');
-    expect(result.reason).toBe('fetch_failed');
-    // Fail-open: seek_rpid fallback is NOT attempted when the primary fetch faults — a probe
-    // infrastructure failure is classified probe_failed, never shadowbanned.
+    expect(result).toEqual({
+      visible: false,
+      status: 'probe_failed',
+      probe_method: 'seek_rpid',
+      reason: 'seek_fetch_failed',
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns probe_failed (fail-open) when the sender_cookie fetch returns HTTP 5xx', async () => {
+  it('returns probe_failed (fail-open) when the anonymous primary fetch returns HTTP 5xx', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 503,
@@ -166,30 +192,33 @@ describe('verifyReplyVisible (TASK-002/D1)', () => {
     const result = await verifyReplyVisible(2002, '12345', probeConfig);
 
     expect(result.status).toBe('probe_failed');
-    expect(result.probe_method).toBe('sender_cookie');
-    expect(result.reason).toBe('fetch_failed');
-  });
-
-  it('returns probe_failed when seek_rpid fallback faults after sender_cookie rpid-absent (still fail-open, C-004)', async () => {
-    // sender_cookie view: rpid absent across all MAX_PROBE_PAGES pages (probe succeeded).
-    for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1000 + page, mid: 999 }]));
-    }
-    // seek_rpid fallback faults → probe_failed (NOT shadowbanned).
-    fetchMock.mockRejectedValueOnce(new Error('seek timeout'));
-
-    const result = await verifyReplyVisible(9999, '12345', probeConfig);
-
-    expect(result.status).toBe('probe_failed');
     expect(result.probe_method).toBe('seek_rpid');
     expect(result.reason).toBe('seek_fetch_failed');
-    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
-  it('returns visible when rpid is on sender_cookie page 2 (WARN-1 pagination fix)', async () => {
-    // page 1: rpid absent (other replies present, top-20-by-heat).
-    fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1001, mid: 999 }]));
-    // page 2: rpid PRESENT → visible (a fresh reply that has not bubbled to page 1).
+  it('returns probe_failed (fail-open) on non-zero Bilibili JSON error codes (-412/-352/-404), never shadowbanned', async () => {
+    for (const code of [-412, -352, -404]) {
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ code, message: 'risk blocked' }),
+      });
+
+      const result = await verifyReplyVisible(2002, '12345', probeConfig);
+
+      expect(result).toEqual({
+        visible: false,
+        status: 'probe_failed',
+        probe_method: 'seek_rpid',
+        reason: 'seek_fetch_failed',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('returns visible when rpid is on anonymous page 2 after a full 20-item page 1', async () => {
+    fetchMock.mockResolvedValueOnce(fullPageWithoutTarget(100));
     fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 2002, mid: 888 }]));
 
     const result = await verifyReplyVisible(2002, '12345', probeConfig);
@@ -197,68 +226,53 @@ describe('verifyReplyVisible (TASK-002/D1)', () => {
     expect(result).toEqual({
       visible: true,
       status: 'visible',
-      probe_method: 'sender_cookie',
+      probe_method: 'seek_rpid',
     });
-    // Short-circuits on the page-2 hit — seek_rpid fallback NOT attempted.
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const urlPage1 = String(fetchMock.mock.calls[0][0]);
     const urlPage2 = String(fetchMock.mock.calls[1][0]);
-    expect(urlPage1).toContain('pn=1&ps=20&sort=1');
-    expect(urlPage2).toContain('pn=2&ps=20&sort=1');
+    expect(urlPage1).toContain('pn=1&ps=20&sort=0');
+    expect(urlPage2).toContain('pn=2&ps=20&sort=0');
   });
 
-  it('returns visible when rpid is on seek_rpid page 3 (WARN-1: dual-view pagination)', async () => {
-    // sender_cookie view: rpid absent across all 5 pages.
-    for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1000 + page, mid: 999 }]));
-    }
-    // seek_rpid: page 1 + 2 absent, page 3 PRESENT → visible.
-    fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
-    fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
-    fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 3333, mid: 444 }]));
-
-    const result = await verifyReplyVisible(3333, '12345', probeConfig);
-
-    expect(result).toEqual({
-      visible: true,
-      status: 'visible',
-      probe_method: 'seek_rpid',
-    });
-    // 5 sender_cookie pages + 3 seek_rpid pages (short-circuit on page 3 hit).
-    expect(fetchMock).toHaveBeenCalledTimes(8);
-  });
-
-  it('returns probe_failed (fail-open) when a mid-scan sender_cookie page faults (WARN-1: pagination fault ≠ shadowbanned)', async () => {
-    // page 1: rpid absent (fetch succeeded).
-    fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1001, mid: 999 }]));
-    // page 2: network fault → probe_failed (NOT shadowbanned, even though page 1 succeeded).
+  it('returns probe_failed (fail-open) when a mid-scan anonymous page faults', async () => {
+    // Page 1 full (20 items) without target, page 2 network fault -> probe_failed (NOT shadowbanned).
+    fetchMock.mockResolvedValueOnce(fullPageWithoutTarget(100));
     fetchMock.mockRejectedValueOnce(new Error('page 2 network down'));
 
     const result = await verifyReplyVisible(9999, '12345', probeConfig);
 
-    expect(result.status).toBe('probe_failed');
-    expect(result.probe_method).toBe('sender_cookie');
-    expect(result.reason).toBe('fetch_failed');
-    // Did NOT proceed to view 2 — fail-open collapses immediately on the mid-scan fault.
+    expect(result).toEqual({
+      visible: false,
+      status: 'probe_failed',
+      probe_method: 'seek_rpid',
+      reason: 'seek_fetch_failed',
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('returns probe_failed (fail-open) when a mid-scan seek_rpid page faults (WARN-1: anon-view pagination fault ≠ shadowbanned)', async () => {
-    // sender_cookie view: rpid absent across all 5 pages.
-    for (let page = 1; page <= 5; page++) {
-      fetchMock.mockResolvedValueOnce(replyListResponse([{ rpid: 1000 + page, mid: 999 }]));
-    }
-    // seek_rpid page 1: absent (succeeded).
+  it('preserves 64-bit precision for rpids > 2^53-1 via rpid_str / bigint without false matches', async () => {
+    // 9007199254740995 and 9007199254740996 collide under IEEE-754 Number()
+    fetchMock.mockResolvedValueOnce(
+      replyListResponse([{ rpid: 9007199254740996, rpid_str: '9007199254740996', mid: 1 }]),
+    );
     fetchMock.mockResolvedValueOnce(emptyReplyListResponse());
-    // seek_rpid page 2: network fault → probe_failed (NOT shadowbanned).
-    fetchMock.mockRejectedValueOnce(new Error('seek page 2 timeout'));
 
-    const result = await verifyReplyVisible(9999, '12345', probeConfig);
+    const miss = await verifyReplyVisible('9007199254740995', 9007199254740993n, probeConfig);
+    expect(miss.status).toBe('shadowbanned');
 
-    expect(result.status).toBe('probe_failed');
-    expect(result.probe_method).toBe('seek_rpid');
-    expect(result.reason).toBe('seek_fetch_failed');
-    expect(fetchMock).toHaveBeenCalledTimes(7);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      replyListResponse([{ rpid: 9007199254740996, rpid_str: '9007199254740995', mid: 1 }]),
+    );
+
+    const hit = await verifyReplyVisible(9007199254740995n, '9007199254740993', probeConfig);
+    expect(hit).toEqual({
+      visible: true,
+      status: 'visible',
+      probe_method: 'seek_rpid',
+    });
+    expect(String(fetchMock.mock.calls[0][0])).toContain('oid=9007199254740993');
   });
 
   it('returns probe_failed for an invalid rpid (non-finite / non-positive) — fail-open, no fetch', async () => {

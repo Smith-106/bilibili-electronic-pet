@@ -4,12 +4,14 @@
 
 import type { FastifyInstance } from 'fastify';
 import { DuplicateKeyError } from '../../lib/duplicate-key-error.js';
+import { asBodyRecord } from '../../lib/http-body.js';
+import { authorizeAdminRequestWithCookieFallback } from '../../server/admin-auth.js';
 import type { RoleCardValue } from '../../server/contracts.js';
 import type { AdminManagementRouteDependencies } from './deps.js';
 
 export function registerRoleCardRoutes(app: FastifyInstance, deps: AdminManagementRouteDependencies): void {
   app.get('/api/admin/role-cards', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const query = request.query as Record<string, unknown>;
     const response = await deps.listRoleCards({
@@ -20,9 +22,9 @@ export function registerRoleCardRoutes(app: FastifyInstance, deps: AdminManageme
   });
 
   app.post('/api/admin/role-cards', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
     const key = String(body.key ?? '')
       .trim()
       .toLowerCase()
@@ -68,11 +70,11 @@ export function registerRoleCardRoutes(app: FastifyInstance, deps: AdminManageme
   });
 
   app.post('/api/admin/role-cards/:card_key', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const cardKey = String(params.card_key).trim().toLowerCase().slice(0, 64);
-    const body = request.body as Record<string, unknown>;
+    const body = asBodyRecord(request.body);
 
     const updateData: {
       cardKey: string;
@@ -117,7 +119,7 @@ export function registerRoleCardRoutes(app: FastifyInstance, deps: AdminManageme
   });
 
   app.post('/api/admin/role-cards/:card_key/disable', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const cardKey = String(params.card_key).trim().toLowerCase();
@@ -127,12 +129,15 @@ export function registerRoleCardRoutes(app: FastifyInstance, deps: AdminManageme
   });
 
   app.post('/api/admin/role-cards/:card_key/activate', async (request, reply) => {
-    if (!deps.checkApiKey(request, reply, deps.settings)) return;
+    if (!(await authorizeAdminRequestWithCookieFallback(request, reply, deps.settings, deps.checkApiKey))) return;
 
     const params = request.params as Record<string, unknown>;
     const cardKey = String(params.card_key).trim().toLowerCase();
 
     const response = await deps.activateRoleCard({ cardKey });
+    if (!response) {
+      return reply.code(404).send({ detail: 'role_card_not_found' });
+    }
     return reply.send(response);
   });
 }

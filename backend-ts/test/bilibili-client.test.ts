@@ -54,18 +54,76 @@ describe('bilibili-client runtime config integration', () => {
       'https://api.bilibili.com/x/v2/reply/add',
       expect.objectContaining({
         method: 'POST',
-        body: JSON.stringify({
-          type: 1,
+        body: new URLSearchParams({
+          type: '1',
           oid: '12345',
           message: '你好',
           csrf: 'db-jct',
-        }),
+        }).toString(),
         headers: expect.objectContaining({
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
           'User-Agent': 'TestAgent/1.0',
-          Cookie: 'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid;',
+          Origin: 'https://www.bilibili.com',
+          Referer: 'https://www.bilibili.com/',
+          Cookie: 'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid',
         }),
       }),
     );
+  });
+
+  it('sends target oid/root/parent form fields, buvid4 cookie, and lossless 64-bit rpid_str (W0-01)', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: { rpid: 9007199254740996, rpid_str: '9007199254740995' },
+      }),
+    });
+
+    const result = await postReply(
+      '9007199254740993',
+      'hello doro',
+      { ...runtimeConfig, buvid4: 'db-buvid4' },
+      { oid: 1700012345n, root: '9007199254740991', parent: 9007199254740993n },
+    );
+
+    expect(result).toEqual({ success: true, rpid: '9007199254740995' });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.bilibili.com/x/v2/reply/add');
+    const bodyParams = new URLSearchParams(String(init.body));
+    expect(bodyParams.get('type')).toBe('1');
+    expect(bodyParams.get('oid')).toBe('1700012345');
+    expect(bodyParams.get('root')).toBe('9007199254740991');
+    expect(bodyParams.get('parent')).toBe('9007199254740993');
+    expect(bodyParams.get('message')).toBe('hello doro');
+    expect(bodyParams.get('csrf')).toBe('db-jct');
+    expect((init.headers as Record<string, string>).Cookie).toBe(
+      'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid; buvid4=db-buvid4',
+    );
+  });
+
+  it('defaults root/parent to numeric commentId when target.oid is provided and omits non-numeric targets', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ code: 0, data: { rpid: 7001 } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ code: 0, data: { rpid: 7002 } }),
+      });
+
+    await postReply('556677', 'reply-numeric', runtimeConfig, { oid: '10001' });
+    const params1 = new URLSearchParams(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+    expect(params1.get('oid')).toBe('10001');
+    expect(params1.get('root')).toBe('556677');
+    expect(params1.get('parent')).toBe('556677');
+
+    await postReply('non-numeric-id', 'reply-non-numeric', runtimeConfig, { oid: '10002' });
+    const params2 = new URLSearchParams(String((fetchMock.mock.calls[1][1] as RequestInit).body));
+    expect(params2.get('oid')).toBe('10002');
+    expect(params2.get('root')).toBeNull();
+    expect(params2.get('parent')).toBeNull();
   });
 
   it('throws NotConfiguredError when no runtime credential is available', async () => {

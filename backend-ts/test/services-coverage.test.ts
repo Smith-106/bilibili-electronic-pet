@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { InteractionEvent } from '../src/domain/interaction/types.js';
 import { __safetyTesting, safetyCheck } from '../src/services/safety.js';
-import { __llmClientTesting, generateWithLLM } from '../src/services/llm-client.js';
+import { __llmClientTesting, generateWithLLM, invokeLLM } from '../src/services/llm-client.js';
 import {
   collectCommentEvent,
   collectInteractionEvent,
@@ -435,10 +435,9 @@ describe('observability coverage branches', () => {
       trace_id: 'trace-obs-fail',
     });
 
-    // Allow the triggered microtask flush (which rejects) to settle
-    await vi.waitFor(() => {
-      expect(getObservabilityDropCount()).toBe(1);
-    });
+    await flushObservabilityBuffer();
+
+    expect(getObservabilityDropCount()).toBe(1);
 
     // No bare console.error catch remains — failures surface via drop_count
     expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('observability_flush_failed'));
@@ -515,7 +514,7 @@ describe('safetyCheck coverage branches', () => {
     expect(flags.decision).toBe('blocked');
     expect(flags.reason).toBe('contains_pii');
     expect(flags.triggered_rules).toEqual(['pii_detection']);
-    expect(flags.pii_matches).toEqual([{ type: 'email', value: 'test@example.com' }]);
+    expect(flags.pii_matches).toEqual([{ type: 'email', value: 't***@example.com' }]);
   });
 
   it('queues PII for manual review by default', async () => {
@@ -528,7 +527,7 @@ describe('safetyCheck coverage branches', () => {
       decision: 'manual_queue',
       reason: 'contains_pii',
       triggered_rules: ['pii_detection'],
-      pii_matches: [{ type: 'email', value: 'manual@example.com' }],
+      pii_matches: [{ type: 'email', value: 'm***@example.com' }],
     });
   });
 
@@ -622,7 +621,7 @@ describe('generateWithLLM coverage branches', () => {
     expect(__llmClientTesting.loadLLMConfig()).toMatchObject({
       provider: 'ollama',
       model: 'llama3.1/latest',
-      baseUrl: 'http://localhost:11434',
+      baseUrl: 'http://localhost:11434/v1',
     });
 
     await expect(
@@ -703,7 +702,7 @@ describe('generateWithLLM coverage branches', () => {
     expect(body.messages.map((message: { content: string }) => message.content).join('\n')).toContain('role card');
   });
 
-  it('parses Claude text blocks and maps system prompts to user messages', async () => {
+  it('parses Claude text blocks, elevates system prompts, and merges adjacent user messages', async () => {
     process.env.LLM_PROVIDER = 'claude';
     process.env.LLM_API_KEY = 'claude-key';
     process.env.LLM_MODEL = 'claude-test';
@@ -724,7 +723,7 @@ describe('generateWithLLM coverage branches', () => {
     const result = await generateWithLLM({
       systemPrompt: 'system',
       userComment: 'comment',
-      knowledgeContext: '',
+      knowledgeContext: 'kb note',
       searchContext: '',
       roleProfile: 'doro',
       lengthMode: 'short',
@@ -742,7 +741,11 @@ describe('generateWithLLM coverage branches', () => {
       }),
     );
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
-    expect(body.messages[0]).toMatchObject({ role: 'user', content: 'system' });
+    expect(body.system).toContain('system');
+    expect(body.messages).toHaveLength(1);
+    expect(body.messages[0].role).toBe('user');
+    expect(body.messages[0].content).toContain('kb note');
+    expect(body.messages[0].content).toContain('comment');
   });
 
   it('parses Ollama message responses and falls back on provider failures', async () => {
@@ -788,10 +791,14 @@ describe('generateWithLLM coverage branches', () => {
     expect(consoleErrorSpy).toHaveBeenCalled();
   });
 
-  it('uses default OpenAI settings and parses raw provider payloads', async () => {
+  it('uses default OpenAI settings and strictly rejects malformed non-object payloads', async () => {
     process.env.LLM_RETRIES = '1';
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    const fetchMock = vi.fn(async () => jsonResponse('raw provider text'));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: 'valid openai reply' } }] }))
+      .mockResolvedValueOnce(jsonResponse('raw provider text'));
     vi.stubGlobal('fetch', fetchMock);
 
     const result = await generateWithLLM({
@@ -804,7 +811,7 @@ describe('generateWithLLM coverage branches', () => {
     });
 
     expect(result).toEqual({
-      reply_text: 'raw provider text',
+      reply_text: 'valid openai reply',
       provider: 'openai',
       used_fallback: false,
     });
@@ -822,45 +829,60 @@ describe('generateWithLLM coverage branches', () => {
       temperature: 0.7,
       max_tokens: 150,
     });
+
+    // Non-object JSON string payload must fail strict schema validation and fall back safely
+    const malformed = await generateWithLLM({
+      systemPrompt: '',
+      userComment: 'comment',
+      knowledgeContext: '',
+      searchContext: '',
+      roleProfile: 'doro',
+      lengthMode: 'medium',
+    });
+    expect(malformed).toMatchObject({
+      provider: 'fallback',
+      used_fallback: true,
+    });
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('LLM invalid response structure'));
   });
 
-  it('parses empty and object provider payload fallbacks', async () => {
+  it('rejects empty choice and unexpected object payloads instead of emitting [object Object]', async () => {
     process.env.LLM_RETRIES = '1';
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ choices: [{}] }))
       .mockResolvedValueOnce(jsonResponse({ unexpected: true }));
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(
-      generateWithLLM({
-        systemPrompt: '',
-        userComment: 'comment',
-        knowledgeContext: '',
-        searchContext: '',
-        roleProfile: 'doro',
-        lengthMode: 'medium',
-      }),
-    ).resolves.toEqual({
-      reply_text: '',
-      provider: 'openai',
-      used_fallback: false,
+    const emptyChoice = await generateWithLLM({
+      systemPrompt: '',
+      userComment: 'comment',
+      knowledgeContext: '',
+      searchContext: '',
+      roleProfile: 'doro',
+      lengthMode: 'medium',
     });
+    expect(emptyChoice).toMatchObject({
+      provider: 'fallback',
+      used_fallback: true,
+    });
+    expect(emptyChoice.reply_text).not.toBe('');
 
-    await expect(
-      generateWithLLM({
-        systemPrompt: '',
-        userComment: 'comment',
-        knowledgeContext: '',
-        searchContext: '',
-        roleProfile: 'doro',
-        lengthMode: 'medium',
-      }),
-    ).resolves.toEqual({
-      reply_text: '[object Object]',
-      provider: 'openai',
-      used_fallback: false,
+    const unexpectedObj = await generateWithLLM({
+      systemPrompt: '',
+      userComment: 'comment',
+      knowledgeContext: '',
+      searchContext: '',
+      roleProfile: 'doro',
+      lengthMode: 'medium',
     });
+    expect(unexpectedObj).toMatchObject({
+      provider: 'fallback',
+      used_fallback: true,
+    });
+    expect(unexpectedObj.reply_text).not.toContain('[object Object]');
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('LLM invalid response structure'));
   });
 
   it('falls back after API errors and retries transient provider failures', async () => {
@@ -988,6 +1010,56 @@ describe('generateWithLLM coverage branches', () => {
         lengthMode: 'medium',
       }),
     ).rejects.toThrow('Unsupported LLM_PROVIDER');
+  });
+
+  it('retries transient HTTP 429 and 408 errors with bounded backoff and exposes formal invokeLLM', async () => {
+    vi.useFakeTimers();
+    process.env.LLM_PROVIDER = 'openai';
+    process.env.LLM_API_KEY = 'openai-key';
+    process.env.LLM_TIMEOUT = '1000';
+    process.env.LLM_RETRIES = '3';
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'rate limit' }, false, 429, 'Too Many Requests'))
+      .mockResolvedValueOnce(jsonResponse({ error: 'request timeout' }, false, 408, 'Request Timeout'))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: 'recovered after 429 and 408' } }] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = invokeLLM([{ role: 'user', content: 'ping' }], undefined, { retry: true });
+    await vi.runAllTimersAsync();
+
+    await expect(pending).resolves.toMatchObject({
+      content: 'recovered after 429 and 408',
+      provider: 'openai',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('resolves Ollama /v1 OpenAI-compatible and native /api/chat endpoints cleanly', async () => {
+    process.env.LLM_PROVIDER = 'ollama';
+    process.env.LLM_MODEL = 'llama-test';
+    process.env.LLM_TIMEOUT = '1000';
+    process.env.LLM_RETRIES = '1';
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: 'v1 reply' } }] }))
+      .mockResolvedValueOnce(jsonResponse({ message: { content: 'native chat reply' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    process.env.LLM_BASE_URL = 'http://ollama.test/v1';
+    const v1Resp = await invokeLLM([{ role: 'user', content: 'hi' }]);
+    expect(v1Resp.content).toBe('v1 reply');
+    expect(fetchMock.mock.calls[0][0]).toBe('http://ollama.test/v1/chat/completions');
+
+    process.env.LLM_BASE_URL = 'http://ollama.test/api/chat';
+    const nativeResp = await invokeLLM([{ role: 'user', content: 'hi' }]);
+    expect(nativeResp.content).toBe('native chat reply');
+    expect(fetchMock.mock.calls[1][0]).toBe('http://ollama.test/api/chat');
+    const nativeBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(nativeBody.stream).toBe(false);
   });
 });
 

@@ -19,12 +19,13 @@ const LEVEL_WEIGHT: Record<LogLevel, number> = {
 };
 
 const SENSITIVE_KEY_PATTERN =
-  /^(sessdata|bili_jct|cookie|cookies|authorization|api_?key|password|passwd|secret|token|access_?token|refresh_?token|private_?key|encryption_?key|credential)$/i;
+  /^(sessdata|bili_jct|buvid3|buvid4|cookie|cookies|authorization|api_?key|x[_-]?api[_-]?key|x[_-]?admin[_-]?session|x[_-]?comment[_-]?ingress[_-]?token|password|passwd|secret|token|access_?token|refresh_?token|private_?key|encryption_?key|credential)$/i;
 
 const INLINE_SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/\b(SESSDATA|bili_jct)=([^;\s,"'&]+)/gi, '$1=[REDACTED]'],
+  [/\b(SESSDATA|bili_jct|BUVID3|buvid4)=([^;\s,"'&]+)/gi, '$1=[REDACTED]'],
   [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]'],
-  [/(api[_-]?key|token|password|secret)\s*[:=]\s*["']?([^\s,"';}]+)["']?/gi, '$1=[REDACTED]'],
+  [/([?&]key)=([^&\s"'#]+)/gi, '$1=[REDACTED]'],
+  [/(x[_-]?api[_-]?key|x[_-]?admin[_-]?session|x[_-]?comment[_-]?ingress[_-]?token|api[_-]?key|token|password|secret)\s*[:=]\s*["']?([^\s,"';}&]+)["']?/gi, '$1=[REDACTED]'],
 ];
 
 export function redactSensitiveString(input: string): string {

@@ -13,11 +13,13 @@ import {
   enqueueCommentEventJob,
   getPendingCommentQueueBacklog,
   isPassiveResponseEligible,
+  isPassiveResponseGateEnabled,
   resolveCommentQueueBacklog,
   upsertCommentQueueBacklog,
   type CommentQueueJobResult,
   type CommentQueueRecovery,
 } from '../services/comment-ingest-pipeline.js';
+import { recordObservabilityEvent } from '../services/observability.js';
 import type { CommentEvent, InteractionEvent } from './contracts.js';
 
 export { closeCommentEventQueue, isPassiveResponseEligible };
@@ -103,6 +105,47 @@ async function ingestInteractionEvent(
         source: input.source,
         trace_id: traceId,
       };
+
+      // W1-01: Duplicate/replayed comments MUST still pass the passive compliance gate
+      // so backlog replay cannot circumvent COMPLIANCE_MODE='passive' or PASSIVE_RESPONSE_GATE_ENABLED.
+      if (isPassiveResponseGateEnabled()) {
+        const replayContent =
+          commentEvent.content ||
+          (typeof backlogPayload.content === 'string' ? backlogPayload.content : '');
+        const replayPersonaId =
+          personaId ?? (typeof backlogPayload.persona_id === 'string' ? backlogPayload.persona_id : null);
+        const { eligible, reason } = isPassiveResponseEligible(replayContent, replayPersonaId);
+        void recordObservabilityEvent({
+          event_type: 'passive_response_gate',
+          trace_id: traceId,
+          comment_id: commentEvent.comment_id,
+          status: eligible ? 'passed' : 'gated_out',
+          metadata: { reason, source: input.source, replay: true },
+        }).catch(() => undefined);
+        if (!eligible) {
+          await deps.writeAuditLog(prisma, {
+            action: 'comment_ingest_recovery',
+            targetId: null,
+            ok: true,
+            traceId,
+            commentId: commentEvent.comment_id,
+            status: 'gated_out',
+            payload: {
+              backlog_id: pendingBacklog.id,
+              gate_reason: reason,
+              platform,
+            },
+          });
+          return {
+            ok: true,
+            queued: false,
+            message: 'not_passive_eligible',
+            comment_id: commentEvent.comment_id,
+            trace_id: traceId,
+          };
+        }
+      }
+
       const queueResult = await enqueueCommentEventJob(recoveredPayload);
 
       if (!queueResult.queued) {

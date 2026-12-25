@@ -10,17 +10,20 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 import { disconnectPrisma } from '../lib/prisma.js';
-import { parseEnvInt } from '../lib/env-parse.js';
+import { MAX_INTERVAL_SECONDS, parseEnvBoolean, parseEnvInt } from '../lib/env-parse.js';
 import { createLogger } from '../lib/logger.js';
 import { closeSharedRuntimeState } from '../lib/shared-runtime-state.js';
 import { hydratePlatformControlStateFromSharedStore } from '../platforms/control-state.js';
 import { resolvePlatformPollingRuntime } from '../platforms/registry.js';
 import { buildWorkerServices } from '../services/index.js';
+import { hydrateRuntimeProfilesFromSharedStore } from '../services/runtime-profiles.js';
 import { isEncryptionAvailable } from '../services/credential-crypto.js';
 import { rebuildBackoffFromDb } from '../services/backoff-decision.js';
 import { probeBilibiliAuthScheduler } from '../services/probe-scheduler.js';
 import { pollAllVideos } from '../services/bilibili-poller.js';
+import { startCommentBacklogReplayer } from '../services/backlog-replayer.js';
 import { closeCommentEventQueue } from '../services/comment-ingest-pipeline.js';
+import { startDataRetentionScheduler } from '../services/data-retention.js';
 import { drainObservabilityBuffer, recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
 import { setStageReadyResolver } from '../services/publisher.js';
 import { threeLayerFlagsAllOn } from '../services/three-layer-flags.js';
@@ -37,13 +40,39 @@ const HEALTH_HEARTBEAT_MS = 30_000;
 const HEALTH_PORT = 3100;
 
 export function parseBoolean(value: string | undefined, defaultValue: boolean): boolean {
-  if (value == null) return defaultValue;
-  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+  return parseEnvBoolean(value, defaultValue);
 }
 
 export function parseInteger(value: string | undefined, defaultValue: number): number {
-  const parsed = Number.parseInt(value ?? '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
+  return parseEnvInt(value, defaultValue, 1, MAX_INTERVAL_SECONDS, { overflow: 'clamp-max' });
+}
+
+function resolveShutdownDrainTimeoutMs(): number {
+  return parseEnvInt(process.env.SHUTDOWN_DRAIN_TIMEOUT_MS, 10_000, 100, 60_000);
+}
+
+async function runBoundedShutdownStep(
+  task: Promise<unknown>,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<void> {
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<'timeout'>((resolve) => {
+    timeoutId = setTimeout(() => {
+      onTimeout?.();
+      resolve('timeout');
+    }, timeoutMs);
+    if (typeof timeoutId.unref === 'function') {
+      timeoutId.unref();
+    }
+  });
+  try {
+    await Promise.race([task, timeoutPromise]);
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 export async function main(): Promise<void> {
@@ -67,6 +96,12 @@ export async function main(): Promise<void> {
 
   void hydratePlatformControlStateFromSharedStore().catch((error) => {
     log.warn('worker_control_state_hydrate_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+
+  void hydrateRuntimeProfilesFromSharedStore().catch((error) => {
+    log.warn('worker_runtime_profiles_hydrate_failed', {
       error: error instanceof Error ? error.message : String(error),
     });
   });
@@ -116,7 +151,7 @@ export async function main(): Promise<void> {
   }, probeIntervalSeconds * 1000);
   probeTimer.unref();
 
-  const killSwitch = process.env.KILL_SWITCH === 'true';
+  const killSwitch = parseEnvBoolean(process.env.KILL_SWITCH, false);
   const roleProfileDefault = process.env.ROLE_PROFILE_DEFAULT || 'doro';
 
   const services = buildWorkerServices({
@@ -136,6 +171,10 @@ export async function main(): Promise<void> {
   // Start the comment-event worker (Redis config handled internally)
   const worker = createCommentEventWorker(QUEUE_NAME, services);
   log.info(`[worker] Comment-event worker started (queue: ${QUEUE_NAME})`, { queue: QUEUE_NAME });
+
+  // W1-01 / W1-03: bounded unref'd periodic backlog replay and data-retention schedulers
+  const backlogReplayer = startCommentBacklogReplayer();
+  const dataRetentionScheduler = startDataRetentionScheduler({ runOnStart: false });
 
   // L6/F3: functional healthcheck. Replaces the previous pgrep-based docker healthcheck
   // (which only verified the process existed, not that it was actually processing jobs).
@@ -188,46 +227,73 @@ export async function main(): Promise<void> {
   log.info(`[worker] Health server listening on :${HEALTH_PORT}/healthz`, { port: HEALTH_PORT });
   healthServer.listen(HEALTH_PORT);
 
-  const closeHealthServer = async (): Promise<void> => {
-    await new Promise<void>((resolve) => {
+  const closeHealthServer = async (timeoutMs: number): Promise<void> => {
+    const serverWithConnections = healthServer as unknown as {
+      closeIdleConnections?: () => void;
+      closeAllConnections?: () => void;
+    };
+    serverWithConnections.closeIdleConnections?.();
+    const closePromise = new Promise<void>((resolve) => {
       healthServer.close(() => resolve());
+    });
+    await runBoundedShutdownStep(closePromise, timeoutMs, () => {
+      log.warn('[worker] Health server close timed out, forcing connections closed', {
+        timeout_ms: timeoutMs,
+      });
+      serverWithConnections.closeAllConnections?.();
     });
   };
 
   // ── Bilibili polling scheduler via platform adapter registry ──
   const bilibiliPollingRuntime = resolvePlatformPollingRuntime('bilibili', process.env);
   const pollEnabled = bilibiliPollingRuntime.enabled;
-  const pollIntervalSeconds = bilibiliPollingRuntime.intervalSeconds;
+  const pollIntervalSeconds = parseEnvInt(
+    String(bilibiliPollingRuntime.intervalSeconds),
+    300,
+    1,
+    MAX_INTERVAL_SECONDS,
+    { overflow: 'clamp-max' },
+  );
 
   let initialPollTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let inFlightPoll: Promise<void> | null = null;
+  let shuttingDown = false;
 
   if (pollEnabled) {
     let polling = false;
 
     const runPoll = async (): Promise<void> => {
+      if (shuttingDown) {
+        return;
+      }
       if (polling) {
         log.info('[worker] Bilibili poll already in progress, skipping');
         return;
       }
       polling = true;
-      try {
-        const result = await pollAllVideos();
-        log.info(
-          `[worker] Bilibili poll completed: ${result.videos} videos, ${result.events_injected} events injected`,
-          { videos: result.videos, events_injected: result.events_injected },
-        );
-      } catch (error) {
-        log.error('[worker] Bilibili poll failed', error);
-        void recordObservabilityEvent({
-          event_type: 'worker_poll_failed',
-          trace_id: ensureTraceId(),
-          status: 'failed',
-          metadata: { error_class: error instanceof Error ? error.constructor.name : typeof error },
-        }).catch(() => undefined);
-      } finally {
-        polling = false;
-      }
+      const pollPromise = (async () => {
+        try {
+          const result = await pollAllVideos();
+          log.info(
+            `[worker] Bilibili poll completed: ${result.videos} videos, ${result.events_injected} events injected`,
+            { videos: result.videos, events_injected: result.events_injected },
+          );
+        } catch (error) {
+          log.error('[worker] Bilibili poll failed', error);
+          void recordObservabilityEvent({
+            event_type: 'worker_poll_failed',
+            trace_id: ensureTraceId(),
+            status: 'failed',
+            metadata: { error_class: error instanceof Error ? error.constructor.name : typeof error },
+          }).catch(() => undefined);
+        } finally {
+          polling = false;
+          inFlightPoll = null;
+        }
+      })();
+      inFlightPoll = pollPromise;
+      await pollPromise;
     };
 
     // Initial delay of 10s to let worker warm up
@@ -249,11 +315,13 @@ export async function main(): Promise<void> {
     log.info('[worker] Bilibili polling disabled (BILIBILI_POLL_ENABLED not set)');
   }
 
-  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const drainTimeoutMs = resolveShutdownDrainTimeoutMs();
     clearInterval(probeTimer);
+    backlogReplayer.stop();
+    dataRetentionScheduler.stop();
     if (initialPollTimer) {
       clearTimeout(initialPollTimer);
       initialPollTimer = null;
@@ -262,37 +330,50 @@ export async function main(): Promise<void> {
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    log.info(`[worker] Received ${signal}, shutting down gracefully...`, { signal });
+    log.info(`[worker] Received ${signal}, shutting down gracefully...`, {
+      signal,
+      drain_timeout_ms: drainTimeoutMs,
+    });
 
-    await closeHealthServer();
+    await closeHealthServer(drainTimeoutMs);
+
+    if (inFlightPoll) {
+      await runBoundedShutdownStep(inFlightPoll, drainTimeoutMs, () => {
+        log.warn('[worker] In-flight Bilibili poll did not finish before shutdown timeout', {
+          timeout_ms: drainTimeoutMs,
+        });
+      });
+    }
 
     try {
-      await worker.close();
+      await runBoundedShutdownStep(worker.close(), drainTimeoutMs, () => {
+        log.warn('[worker] BullMQ worker close timed out', { timeout_ms: drainTimeoutMs });
+      });
       log.info('[worker] Worker closed successfully');
     } catch (error) {
       log.error('[worker] Error closing worker', error);
     }
 
     try {
-      await closeCommentEventQueue();
+      await runBoundedShutdownStep(closeCommentEventQueue(), drainTimeoutMs);
     } catch (error) {
       log.error('[worker] Error closing comment event queue', error);
     }
 
     try {
-      await drainObservabilityBuffer();
+      await runBoundedShutdownStep(drainObservabilityBuffer(), drainTimeoutMs);
     } catch (error) {
       log.error('[worker] Error flushing observability buffer', error);
     }
 
     try {
-      await closeSharedRuntimeState();
+      await runBoundedShutdownStep(closeSharedRuntimeState(), drainTimeoutMs);
     } catch (error) {
       log.error('[worker] Error closing shared runtime state', error);
     }
 
     try {
-      await disconnectPrisma();
+      await runBoundedShutdownStep(disconnectPrisma(), drainTimeoutMs);
       log.info('[worker] Prisma disconnected successfully');
     } catch (error) {
       log.error('[worker] Error disconnecting Prisma', error);

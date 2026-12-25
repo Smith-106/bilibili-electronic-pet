@@ -33,11 +33,51 @@ const STATUS_OPTIONS = [
   { value: 'failed', label: '失败' },
   { value: 'published', label: '已发布' },
   { value: 'queued', label: '排队中' },
-  { value: 'approved', label: '已审批' },
   { value: 'skipped', label: '已跳过' },
 ] as const
 
 const VALID_STATUS_SET = new Set<string>(STATUS_OPTIONS.map((o) => o.value).filter(Boolean))
+
+interface BatchActionItemResult {
+  job_id?: string | number
+  ok?: boolean
+  error?: string
+}
+
+interface BatchActionPayload {
+  ok?: boolean
+  summary?: {
+    total?: number
+    success?: number
+    failed?: number
+  }
+  results?: BatchActionItemResult[]
+}
+
+function summarizeBatchAction(result: unknown, requestedCount: number) {
+  const payload = (result && typeof result === 'object' ? result : {}) as BatchActionPayload
+  const items = Array.isArray(payload.results) ? payload.results : []
+  const failedItems = items.filter((entry) => entry && entry.ok === false)
+  const failed =
+    typeof payload.summary?.failed === 'number' && Number.isFinite(payload.summary.failed)
+      ? payload.summary.failed
+      : failedItems.length
+  const total =
+    typeof payload.summary?.total === 'number' && Number.isFinite(payload.summary.total)
+      ? payload.summary.total
+      : requestedCount
+  const success =
+    typeof payload.summary?.success === 'number' && Number.isFinite(payload.summary.success)
+      ? payload.summary.success
+      : items.length > 0
+        ? items.filter((entry) => entry && entry.ok !== false).length
+        : Math.max(0, total - failed)
+  const failedIds = failedItems
+    .map((entry) => (entry.job_id == null ? '' : String(entry.job_id)))
+    .filter(Boolean)
+
+  return { total, success, failed, failedIds }
+}
 
 function clampLimit(raw: string): number {
   const parsed = Number.parseInt(raw, 10)
@@ -117,9 +157,19 @@ export function JobsPage() {
 
   const batchApproveMutation = useMutation({
     mutationFn: (ids: string[]) => api.batchApprove(ids),
-    onSuccess: (_, ids) => {
-      toast.success(`批量审批 ${ids.length} 项成功`)
-      setSelectedIds(new Set())
+    onSuccess: (result, ids) => {
+      const { total, success, failed, failedIds } = summarizeBatchAction(result, ids.length)
+      if (failed > 0) {
+        if (success === 0) {
+          toast.error(`批量审批失败：共 ${total} 项全部失败，请刷新列表检查任务状态`)
+        } else {
+          toast.warning(`批量审批部分失败：成功 ${success} 项，失败 ${failed} 项，请检查失败任务状态`)
+        }
+        setSelectedIds(failedIds.length > 0 ? new Set(failedIds) : new Set())
+      } else {
+        toast.success(`批量审批 ${success || ids.length} 项成功`)
+        setSelectedIds(new Set())
+      }
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
       queryClient.invalidateQueries({ queryKey: ['overview'] })
     },
@@ -131,9 +181,19 @@ export function JobsPage() {
 
   const batchRetryMutation = useMutation({
     mutationFn: (ids: string[]) => api.batchRetry(ids),
-    onSuccess: (_, ids) => {
-      toast.success(`批量重试 ${ids.length} 项成功`)
-      setSelectedIds(new Set())
+    onSuccess: (result, ids) => {
+      const { total, success, failed, failedIds } = summarizeBatchAction(result, ids.length)
+      if (failed > 0) {
+        if (success === 0) {
+          toast.error(`批量重试失败：共 ${total} 项全部失败，请稍后排查上游状态`)
+        } else {
+          toast.warning(`批量重试部分失败：成功 ${success} 项，失败 ${failed} 项，请检查失败任务状态`)
+        }
+        setSelectedIds(failedIds.length > 0 ? new Set(failedIds) : new Set())
+      } else {
+        toast.success(`批量重试 ${success || ids.length} 项成功`)
+        setSelectedIds(new Set())
+      }
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },
     onError: (err: Error, ids: string[]) =>
@@ -243,7 +303,6 @@ export function JobsPage() {
               <SelectItem value="__all__">全部</SelectItem>
               <SelectItem value="queued">排队中</SelectItem>
               <SelectItem value="pending_review">待审核</SelectItem>
-              <SelectItem value="approved">已审批</SelectItem>
               <SelectItem value="published">已发布</SelectItem>
               <SelectItem value="failed">失败</SelectItem>
               <SelectItem value="skipped">已跳过</SelectItem>

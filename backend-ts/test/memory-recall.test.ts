@@ -8,7 +8,13 @@ import { __llmClientTesting } from '../src/services/llm-client.js';
 // MEMORY_RECALL_LIMIT + MEMORY_CONFIDENCE_THRESHOLD env (TASK-004 G4 / TASK-M3-004 G4): 与 llm-client.ts
 // loadLLMConfig 同 process.env 内联读取 pattern (TASK-003 发现 trackedEnvKeys 是各测试文件本地 const, 非中心列表
 // — 故本文件独立维护).
-const trackedEnvKeys = ['MEMORY_RECALL_LIMIT', 'MEMORY_CONFIDENCE_THRESHOLD'] as const;
+const trackedEnvKeys = [
+  'MEMORY_RECALL_LIMIT',
+  'MEMORY_CONFIDENCE_THRESHOLD',
+  'MEMORY_DECAY_HALF_LIFE_DAYS',
+  'MEMORY_RECALL_TTL_DAYS',
+  'MEMORY_LIST_LIMIT',
+] as const;
 
 const originalEnv = Object.fromEntries(trackedEnvKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof trackedEnvKeys)[number],
@@ -305,6 +311,120 @@ describe('D3 memory recall (TASK-004 G4, C-003/C-009)', () => {
 
       expect(result.items).toEqual([]);
       expect(result.limit).toBe(20);
+    });
+  });
+
+  describe('W2-01 TTL filtering, time-decay weighting & multi-page candidate sampling', () => {
+    it('filters expired memories by per-item expires_at, ttl_seconds, and global MEMORY_RECALL_TTL_DAYS', async () => {
+      const now = new Date('2026-06-10T00:00:00.000Z');
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+
+      try {
+        process.env.MEMORY_RECALL_TTL_DAYS = '30';
+        const items: MemoryItemRecord[] = [
+          buildItem({
+            id: 1,
+            content: 'expired-by-iso',
+            item_metadata: { confidence: 0.9, expires_at: '2026-06-01T00:00:00.000Z' },
+            updated_at: new Date('2026-06-09T00:00:00.000Z'),
+          }),
+          buildItem({
+            id: 2,
+            content: 'expired-by-ttl-seconds',
+            item_metadata: { confidence: 0.9, ttl_seconds: 60 },
+            updated_at: new Date('2026-06-09T00:00:00.000Z'),
+          }),
+          buildItem({
+            id: 3,
+            content: 'expired-by-global-ttl',
+            item_metadata: { confidence: 0.9 },
+            updated_at: new Date('2026-04-01T00:00:00.000Z'),
+          }),
+          buildItem({
+            id: 4,
+            content: 'valid-fresh',
+            item_metadata: { confidence: 0.8, expires_at: '2026-06-20T00:00:00.000Z' },
+            updated_at: new Date('2026-06-09T00:00:00.000Z'),
+          }),
+        ];
+        const repo = buildRepository({ 1: items });
+        const service = createMemoryService(repo);
+
+        const result = await service.recall(1);
+        expect(result.items.map((i) => i.id)).toEqual([4]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('applies exponential time-decay weighting so fresh memories outrank stale ones unless disabled', async () => {
+      const now = new Date('2026-06-10T00:00:00.000Z');
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+
+      try {
+        process.env.MEMORY_DECAY_HALF_LIFE_DAYS = '30';
+        const items: MemoryItemRecord[] = [
+          buildItem({
+            id: 1,
+            content: 'very-old-high-conf',
+            item_metadata: { confidence: 0.95 },
+            updated_at: new Date('2025-06-10T00:00:00.000Z'), // 365 days old
+          }),
+          buildItem({
+            id: 2,
+            content: 'fresh-mid-conf',
+            item_metadata: { confidence: 0.6 },
+            updated_at: new Date('2026-06-09T00:00:00.000Z'), // 1 day old
+          }),
+        ];
+        const repo = buildRepository({ 1: items });
+        const service = createMemoryService(repo);
+
+        const decayed = await service.recall(1);
+        expect(decayed.items.map((i) => i.id)).toEqual([2, 1]);
+
+        // Disabling decay (0) restores raw confidence ordering
+        process.env.MEMORY_DECAY_HALF_LIFE_DAYS = '0';
+        const undecayed = await service.recall(1);
+        expect(undecayed.items.map((i) => i.id)).toEqual([1, 2]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('samples additional pages when page 1 saturates MEMORY_LIST_LIMIT instead of blind truncation', async () => {
+      process.env.MEMORY_LIST_LIMIT = '2';
+      process.env.MEMORY_RECALL_LIMIT = '2';
+      const now = new Date('2026-06-10T00:00:00.000Z');
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+
+      try {
+        const page1: MemoryItemRecord[] = [
+          buildItem({ id: 10, item_metadata: { confidence: 0.1 }, updated_at: now }),
+          buildItem({ id: 9, item_metadata: { confidence: 0.2 }, updated_at: now }),
+        ];
+        const page2: MemoryItemRecord[] = [
+          buildItem({ id: 8, item_metadata: { confidence: 0.95 }, updated_at: now }),
+        ];
+        const repo = buildRepository({ 1: [] });
+        vi.mocked(repo.listItems).mockImplementation(async (filters) => {
+          if (!filters?.offset) return page1;
+          if (filters.offset === 2) return page2;
+          return [];
+        });
+        const service = createMemoryService(repo);
+
+        const result = await service.recall(1);
+        expect(repo.listItems).toHaveBeenCalledTimes(2);
+        expect(repo.listItems).toHaveBeenNthCalledWith(1, { spaceId: 1 });
+        expect(repo.listItems).toHaveBeenNthCalledWith(2, { spaceId: 1, limit: 2, offset: 2 });
+        expect(result.items.map((i) => i.id)).toEqual([8, 9]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

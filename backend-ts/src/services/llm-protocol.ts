@@ -4,6 +4,8 @@
  */
 
 import { parseEnvFloat, parseEnvInt } from '../lib/env-parse.js';
+import { fetchJson } from '../lib/http-client.js';
+import { normalizeBaseUrl } from '../lib/outbound-url-guard.js';
 
 export interface LLMTool {
   name: string;
@@ -85,7 +87,7 @@ export function loadLLMConfig(): LLMConfig {
         provider: 'ollama',
         apiKey: '',
         model: model || 'llama3.1/latest',
-        baseUrl: baseUrl || 'http://localhost:11434',
+        baseUrl: baseUrl || 'http://localhost:11434/v1',
         temperature,
         maxTokens,
         timeoutMs,
@@ -94,26 +96,78 @@ export function loadLLMConfig(): LLMConfig {
   }
 }
 
-export async function callLLM(messages: LLMMessage[], config: LLMConfig): Promise<LLMResponse> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), config.timeoutMs);
+function resolveOllamaEndpoint(normalizedBaseUrl: string): { url: string; isNativeChat: boolean } {
+  if (normalizedBaseUrl.endsWith('/api/chat')) {
+    return { url: normalizedBaseUrl, isNativeChat: true };
+  }
+  if (normalizedBaseUrl.endsWith('/chat/completions')) {
+    return { url: normalizedBaseUrl, isNativeChat: false };
+  }
+  if (normalizedBaseUrl.endsWith('/v1')) {
+    return { url: `${normalizedBaseUrl}/chat/completions`, isNativeChat: false };
+  }
+  return { url: `${normalizedBaseUrl}/v1/chat/completions`, isNativeChat: false };
+}
 
+function buildClaudePayloadMessages(messages: LLMMessage[]): {
+  system?: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+} {
+  const systemParts: string[] = [];
+  const mergedMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      const trimmed = msg.content.trim();
+      if (trimmed) {
+        systemParts.push(trimmed);
+      }
+      continue;
+    }
+
+    const role = msg.role as 'user' | 'assistant';
+    const prev = mergedMessages[mergedMessages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = prev.content ? `${prev.content}\n\n${msg.content}` : msg.content;
+    } else {
+      mergedMessages.push({ role, content: msg.content });
+    }
+  }
+
+  const system = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
+  if (mergedMessages.length === 0 && system) {
+    return {
+      system,
+      messages: [{ role: 'user', content: system }],
+    };
+  }
+
+  return {
+    ...(system ? { system } : {}),
+    messages: mergedMessages,
+  };
+}
+
+export async function callLLM(messages: LLMMessage[], config: LLMConfig): Promise<LLMResponse> {
   try {
+    const normalizedBaseUrl = normalizeBaseUrl(config.baseUrl);
     let url: string;
     let body: string;
     let headers: Record<string, string>;
 
     if (config.provider === 'openai' || config.provider === 'ollama') {
-      url = `${config.baseUrl}/chat/completions`;
+      const ollamaTarget = config.provider === 'ollama' ? resolveOllamaEndpoint(normalizedBaseUrl) : null;
+      url = ollamaTarget ? ollamaTarget.url : `${normalizedBaseUrl}/chat/completions`;
       headers = {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
+        ...(config.provider === 'openai' || config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
       };
       const bodyObj: Record<string, unknown> = {
         model: config.model,
         messages,
         temperature: config.temperature,
         max_tokens: config.maxTokens,
+        ...(ollamaTarget?.isNativeChat ? { stream: false } : {}),
       };
       if (config.tools && config.tools.length > 0) {
         bodyObj.tools = config.tools.map((t) => ({
@@ -133,18 +187,17 @@ export async function callLLM(messages: LLMMessage[], config: LLMConfig): Promis
       }
       body = JSON.stringify(bodyObj);
     } else if (config.provider === 'claude') {
-      url = `${config.baseUrl}/v1/messages`;
+      url = `${normalizedBaseUrl}/v1/messages`;
       headers = {
         'Content-Type': 'application/json',
         'x-api-key': config.apiKey,
         'anthropic-version': '2023-06-01',
       };
+      const claudePayload = buildClaudePayloadMessages(messages);
       const bodyObj: Record<string, unknown> = {
         model: config.model,
-        messages: messages.map((m) => ({
-          role: (m.role === 'system' ? 'user' : m.role) as 'user' | 'assistant',
-          content: m.content,
-        })),
+        ...(claudePayload.system ? { system: claudePayload.system } : {}),
+        messages: claudePayload.messages,
         max_tokens: config.maxTokens,
         temperature: config.temperature,
       };
@@ -172,53 +225,85 @@ export async function callLLM(messages: LLMMessage[], config: LLMConfig): Promis
       throw new Error(`Unknown provider: ${config.provider}`);
     }
 
-    const response = await fetch(url, {
+    const response = await fetchJson<Record<string, unknown>>(url, {
       method: 'POST',
       headers,
       body,
-      signal: controller.signal,
+      timeoutMs: config.timeoutMs,
+      urlGuard:
+        config.provider === 'ollama'
+          ? { allowPrivate: true, allowHttp: true }
+          : { allowPrivate: false, allowHttp: false },
+      readErrorBody: true,
     });
 
-    clearTimeout(timeoutId);
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`LLM API error: ${response.status} ${response.statusText}: ${errorText}`);
+      throw new Error(`LLM API error: ${response.status} ${response.statusText}: ${response.text}`);
     }
-    const data = (await response.json()) as Record<string, unknown>;
-    return parseLLMResponse(data, config);
+    return parseLLMResponse((response.data ?? {}) as Record<string, unknown>, config);
   } catch (error) {
-    clearTimeout(timeoutId);
-    if (error instanceof DOMException && error.name === 'AbortError') {
+    if ((error instanceof DOMException || error instanceof Error) && error.name === 'AbortError') {
       throw new Error(`LLM timeout after ${config.timeoutMs}ms`);
     }
     throw new Error(`LLM error: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function parseLLMResponse(data: Record<string, unknown>, config: LLMConfig): LLMResponse {
-  // OpenAI format
-  const choices = data.choices as Array<Record<string, unknown>> | undefined;
-  if (choices && choices.length > 0) {
+  if (!isPlainObject(data)) {
+    throw new Error('LLM invalid response structure: expected JSON object');
+  }
+
+  // OpenAI / OpenAI-compatible Ollama format
+  if ('choices' in data) {
+    const choices = data.choices;
+    if (!Array.isArray(choices) || choices.length === 0) {
+      throw new Error('LLM invalid response structure: empty or invalid choices array');
+    }
     const choice = choices[0];
-    const msg = choice.message as Record<string, unknown> | undefined;
-    const rawToolCalls = msg?.tool_calls as Array<Record<string, unknown>> | undefined;
+    if (!isPlainObject(choice) || !isPlainObject(choice.message)) {
+      throw new Error('LLM invalid response structure: missing choice.message object');
+    }
+    const msg = choice.message;
+    const rawToolCalls = Array.isArray(msg.tool_calls)
+      ? (msg.tool_calls as Array<Record<string, unknown>>)
+      : undefined;
     const toolCalls = parseOpenAIToolCalls(rawToolCalls);
-    return {
-      content: (msg?.content as string) || '',
-      provider: config.provider,
-      model: config.model,
-      ...(toolCalls ? { toolCalls } : {}),
-    };
+    if (typeof msg.content === 'string') {
+      return {
+        content: msg.content,
+        provider: config.provider,
+        model: config.model,
+        ...(toolCalls ? { toolCalls } : {}),
+      };
+    }
+    if ((msg.content === null || msg.content === undefined) && toolCalls) {
+      return {
+        content: '',
+        provider: config.provider,
+        model: config.model,
+        toolCalls,
+      };
+    }
+    throw new Error('LLM invalid response structure: choice.message.content must be a string or accompanied by tool_calls');
   }
 
   // Claude format
-  if (data.content && Array.isArray(data.content)) {
-    const contentBlocks = data.content as Array<Record<string, unknown>>;
-    const textBlocks = contentBlocks
-      .filter((b: Record<string, unknown>) => b.type === 'text')
-      .map((b: Record<string, unknown>) => b.text)
+  if ('content' in data && Array.isArray(data.content)) {
+    const contentBlocks = data.content;
+    if (!contentBlocks.every((block) => isPlainObject(block) && typeof block.type === 'string')) {
+      throw new Error('LLM invalid response structure: Claude content blocks must be objects with string type');
+    }
+    const typedBlocks = contentBlocks as Array<Record<string, unknown>>;
+    const textBlocks = typedBlocks
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text as string)
       .join('');
-    const toolCalls = parseClaudeToolUses(contentBlocks);
+    const toolCalls = parseClaudeToolUses(typedBlocks);
     return {
       content: textBlocks,
       provider: config.provider,
@@ -227,25 +312,33 @@ export function parseLLMResponse(data: Record<string, unknown>, config: LLMConfi
     };
   }
 
-  // Ollama format
-  const msg = data.message as Record<string, unknown> | undefined;
-  if (msg?.content) {
-    const rawToolCalls = msg.tool_calls as Array<Record<string, unknown>> | undefined;
+  // Ollama native /api/chat format
+  if ('message' in data && isPlainObject(data.message)) {
+    const msg = data.message;
+    const rawToolCalls = Array.isArray(msg.tool_calls)
+      ? (msg.tool_calls as Array<Record<string, unknown>>)
+      : undefined;
     const toolCalls = parseOpenAIToolCalls(rawToolCalls);
-    return {
-      content: msg.content as string,
-      provider: config.provider,
-      model: config.model,
-      ...(toolCalls ? { toolCalls } : {}),
-    };
+    if (typeof msg.content === 'string') {
+      return {
+        content: msg.content,
+        provider: config.provider,
+        model: config.model,
+        ...(toolCalls ? { toolCalls } : {}),
+      };
+    }
+    if ((msg.content === null || msg.content === undefined) && toolCalls) {
+      return {
+        content: '',
+        provider: config.provider,
+        model: config.model,
+        toolCalls,
+      };
+    }
+    throw new Error('LLM invalid response structure: Ollama message.content must be a string or accompanied by tool_calls');
   }
 
-  // Fallback
-  return {
-    content: typeof data === 'string' ? data : String(data),
-    provider: config.provider,
-    model: config.model,
-  };
+  throw new Error('LLM invalid response structure: unrecognized payload format');
 }
 
 function parseOpenAIToolCalls(raw: Array<Record<string, unknown>> | undefined): LLMToolCall[] | undefined {

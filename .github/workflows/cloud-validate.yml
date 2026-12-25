@@ -6,15 +6,23 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-validate-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
 env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: advice.defaultBranchName
   GIT_CONFIG_VALUE_0: "false"
 
 jobs:
-  # TypeScript backend 閳?primary validation gate
+  # TypeScript backend, sidecars & repo guards — primary blocking validation gate
   backend-ts-validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       redis:
         image: redis:7-alpine
@@ -31,12 +39,28 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             backend-ts/package-lock.json
             sidecar-kit/package-lock.json
+            douyin-sidecar/package-lock.json
             qq-sidecar/package-lock.json
+
+      - name: Run Prisma CVE guard
+        run: npm run audit:prisma-guard
+
+      - name: Run root governance script tests
+        run: npm run test:root-scripts
+
+      - name: Check frontend contract drift
+        run: |
+          npm run gen:contracts
+          git diff --exit-code frontend/src/lib/contracts.generated.ts
 
       - name: Install sidecar-kit dependencies
         run: npm --prefix sidecar-kit ci
+
+      - name: Lint sidecar-kit
+        run: npm --prefix sidecar-kit run lint
 
       - name: Run sidecar-kit tests
         run: npm --prefix sidecar-kit test
@@ -44,11 +68,23 @@ jobs:
       - name: Build sidecar-kit
         run: npm --prefix sidecar-kit run build
 
-      - name: Install backend-ts dependencies
-        run: npm --prefix backend-ts ci
+      - name: Install douyin-sidecar dependencies
+        run: npm --prefix douyin-sidecar ci
+
+      - name: Lint douyin-sidecar
+        run: npm --prefix douyin-sidecar run lint
+
+      - name: Run douyin-sidecar tests
+        run: npm --prefix douyin-sidecar test
+
+      - name: Build douyin-sidecar
+        run: npm --prefix douyin-sidecar run build
 
       - name: Install qq-sidecar dependencies
         run: npm --prefix qq-sidecar ci
+
+      - name: Lint qq-sidecar
+        run: npm --prefix qq-sidecar run lint
 
       - name: Run qq-sidecar tests
         run: npm --prefix qq-sidecar test
@@ -56,8 +92,28 @@ jobs:
       - name: Build qq-sidecar
         run: npm --prefix qq-sidecar run build
 
+      - name: Install backend-ts dependencies
+        run: npm --prefix backend-ts ci
+
       - name: Generate Prisma client
         run: npm --prefix backend-ts run prisma:generate
+
+      - name: Validate Prisma schema
+        working-directory: backend-ts
+        run: npx --no-install prisma validate
+
+      - name: Check Prisma migration drift
+        run: node scripts/check-prisma-migrate-diff.mjs
+
+      - name: Verify Prisma SQLite index migration guardrail
+        run: npm --prefix backend-ts test -- test/prisma-index-migration.test.ts
+
+      - name: Lint backend-ts
+        run: npm --prefix backend-ts run lint
+
+      - name: Typecheck backend-ts
+        working-directory: backend-ts
+        run: npx --no-install tsc -p tsconfig.json --noEmit
 
       - name: Run backend-ts tests
         run: npm --prefix backend-ts test
@@ -65,17 +121,16 @@ jobs:
       - name: Build backend-ts
         run: npm --prefix backend-ts run build
 
-      # promptfoo eval baseline (D6, TASK-001). MVP non-blocking: continue-on-error true
-      # so missing LLM creds (secrets unset) never block CI. When secrets.LLM_* are
-      # populated (pre-release / prod) this runs a real regression against the Doro persona
-      # baseline. Uses promptfooconfig.yaml at backend-ts root (3 baseline assertions).
-      - name: promptfoo eval (prompt baseline)
-        continue-on-error: true
+      # Blocking promptfoo eval baseline using pinned local promptfoo and real generateReplyWithMeta
+      # provider (`file://scripts/promptfoo-provider.mjs`). Runs deterministically offline when
+      # secrets.LLM_API_KEY is unset and exercises the live provider when secrets are populated.
+      - name: Run promptfoo eval (blocking baseline)
         env:
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-        run: cd backend-ts && npx promptfoo@latest eval --config promptfooconfig.yaml
+        run: npm --prefix backend-ts run prompt:eval -- --no-cache
 
       - name: Run QQ OneBot smoke
         run: bash smoke.sh qq-onebot
@@ -110,12 +165,6 @@ jobs:
           bash smoke.sh preflight --strict --api-key "$API_KEY" --report "$REPORT_PATH"
           node -e "const fs=require('node:fs'); const report=JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); if (report.status !== 'preflight_ready') { console.error('Preflight gate failed:', report.status); console.error(JSON.stringify(report.delivery_preflight, null, 2)); process.exit(1); } console.log('Preflight gate passed.');" "$REPORT_PATH"
 
-      # Strict staging smoke (product_ready gate incl. auth_probe_healthy) moved to
-      # build-and-push-ghcr pre-release-smoke job — it needs real Bilibili credentials
-      # (PRE_RELEASE_SMOKE_BASE_URL on Oracle pre-release env) to probe auth live, which
-      # CI cannot provide with placeholder sessdata. CI keeps preflight (build + foundation
-      # + delivery contract); strict/real-chain run against the pre-release deployment.
-
       - name: Upload staging smoke reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -126,9 +175,10 @@ jobs:
             .artifacts/staging/*.json
             backend-ts/ci-preflight-report.json
 
-  # Frontend build validation
+  # Frontend, companion, docs-site & container validation
   frontend-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -142,9 +192,13 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             pet-companion-web/package-lock.json
+            docs-site/package-lock.json
 
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
+
+      - name: Lint frontend
+        run: npm --prefix frontend run lint
 
       - name: Run frontend tests
         run: npm --prefix frontend test
@@ -155,22 +209,49 @@ jobs:
       - name: Install companion dependencies
         run: npm --prefix pet-companion-web ci
 
+      - name: Lint companion
+        run: npm --prefix pet-companion-web run lint
+
       - name: Run companion tests
         run: npm --prefix pet-companion-web test
 
       - name: Build companion assets
         run: npm --prefix pet-companion-web run build
 
-      - name: Build Docker image
+      - name: Install docs-site dependencies
+        run: npm --prefix docs-site ci
+
+      - name: Lint docs-site
+        run: npm --prefix docs-site run lint
+
+      - name: Run docs-site tests
+        run: npm --prefix docs-site test
+
+      - name: Build docs-site assets
+        run: npm --prefix docs-site run build
+
+      - name: Validate docker compose configuration (including sidecar profile)
+        env:
+          CREDENTIAL_ENCRYPTION_KEY: ef6e945de4590077bcf7857bdbde3ceedcd3268741b04cfa7a77208d1c2ef79c
+        run: docker compose --profile sidecar config --quiet
+
+      - name: Build backend Docker image
         run: docker build -f backend-ts/Dockerfile -t bilibili-electronic-pet:ci .
 
       - name: Smoke containerized Prisma migrate path
         run: docker run --rm -e DATABASE_URL=file:/tmp/container-smoke.db bilibili-electronic-pet:ci npm run prisma:migrate:prod
 
-  # Release gate 閳?full TS suite
+      - name: Build douyin-sidecar Docker image
+        run: docker build -f douyin-sidecar/Dockerfile -t bilibili-douyin-sidecar:ci .
+
+      - name: Build qq-sidecar Docker image
+        run: docker build -f qq-sidecar/Dockerfile -t bilibili-qq-sidecar:ci .
+
+  # Release gate — full blocking verification on default branch / manual dispatch
   release-only-gate:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [backend-ts-validate, frontend-build]
 
     steps:
@@ -183,36 +264,46 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             backend-ts/package-lock.json
             sidecar-kit/package-lock.json
+            douyin-sidecar/package-lock.json
             qq-sidecar/package-lock.json
 
-      - name: Install sidecar-kit dependencies
-        run: npm --prefix sidecar-kit ci
+      - name: Run repo release guards
+        run: |
+          npm run audit:prisma-guard
+          npm run test:root-scripts
+          npm run gen:contracts
+          git diff --exit-code frontend/src/lib/contracts.generated.ts
 
-      - name: Run sidecar-kit tests
-        run: npm --prefix sidecar-kit test
+      - name: Validate sidecar-kit
+        run: |
+          npm --prefix sidecar-kit ci
+          npm --prefix sidecar-kit run lint
+          npm --prefix sidecar-kit test
+          npm --prefix sidecar-kit run build
 
-      - name: Build sidecar-kit
-        run: npm --prefix sidecar-kit run build
+      - name: Validate douyin-sidecar
+        run: |
+          npm --prefix douyin-sidecar ci
+          npm --prefix douyin-sidecar run lint
+          npm --prefix douyin-sidecar test
+          npm --prefix douyin-sidecar run build
 
-      - name: Install backend-ts dependencies
-        run: npm --prefix backend-ts ci
+      - name: Validate qq-sidecar
+        run: |
+          npm --prefix qq-sidecar ci
+          npm --prefix qq-sidecar run lint
+          npm --prefix qq-sidecar test
+          npm --prefix qq-sidecar run build
 
-      - name: Install qq-sidecar dependencies
-        run: npm --prefix qq-sidecar ci
-
-      - name: Run qq-sidecar tests
-        run: npm --prefix qq-sidecar test
-
-      - name: Build qq-sidecar
-        run: npm --prefix qq-sidecar run build
-
-      - name: Generate Prisma client
-        run: npm --prefix backend-ts run prisma:generate
-
-      - name: Run backend-ts full suite
-        run: npm --prefix backend-ts test
-
-      - name: Build backend-ts
-        run: npm --prefix backend-ts run build
+      - name: Validate backend-ts full suite
+        run: |
+          npm --prefix backend-ts ci
+          npm --prefix backend-ts run prisma:generate
+          (cd backend-ts && npx --no-install prisma validate)
+          node scripts/check-prisma-migrate-diff.mjs
+          npm --prefix backend-ts run lint
+          npm --prefix backend-ts test
+          npm --prefix backend-ts run build

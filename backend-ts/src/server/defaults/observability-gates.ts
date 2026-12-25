@@ -1,18 +1,24 @@
 import { getPrisma } from '../../lib/prisma.js';
 import { parseEnvInt } from '../../lib/env-parse.js';
 import { createLogger } from '../../lib/logger.js';
-import { ensureTraceId, getObservabilityDropCount, recordObservabilityEvent } from '../../services/observability.js';
+import { ensureTraceId, getSharedObservabilityDropCount, recordObservabilityEvent } from '../../services/observability.js';
 import { getGroupCount } from '../normalizers.js';
 
 const log = createLogger('observability-gates');
+
+const CANONICAL_ANTIRISK_SUMMARY_EVENT_TYPES = [
+  'antirisk_signal_detected',
+  'reply_visibility_check',
+  'account_alive_probe_failed',
+];
 
 export async function defaultGetObservabilitySummary(input: { windowMinutes: number }): Promise<{
   ok: boolean;
   summary: Record<string, unknown>;
 }> {
-  // G-002 / coding spec: online eval groupBy antirisk signal subclass.
-  // Aggregates backoff_applied events (and antirisk_signal_detected) by error_subclass
-  // so behavior_anomaly (-352) and rate_limit (-429) can be counted separately.
+  // G-002 / W1-02: online eval groupBy antirisk signal subclass using canonical signal events
+  // (excluding derived `backoff_applied` rows so a single -352/-429 incident is not double-counted)
+  // and cross-process shared observability drop count.
   const windowMs = Math.max(1, input.windowMinutes) * 60 * 1000;
   const since = new Date(Date.now() - windowMs);
   const prisma = getPrisma();
@@ -21,12 +27,12 @@ export async function defaultGetObservabilitySummary(input: { windowMinutes: num
       by: ['error_subclass'],
       where: {
         created_at: { gte: since },
-        event_type: { in: ['backoff_applied', 'antirisk_signal_detected'] },
+        event_type: { in: CANONICAL_ANTIRISK_SUMMARY_EVENT_TYPES },
         error_subclass: { not: null },
       },
       _count: { _all: true },
     }),
-    Promise.resolve(getObservabilityDropCount()),
+    getSharedObservabilityDropCount(),
   ]);
 
   const byErrorSubclass: Record<string, number> = {};
@@ -69,17 +75,16 @@ export async function defaultIsBackoffActiveRateExceeded(): Promise<boolean> {
       prisma.observabilityEvent.count({
         where: { event_type: 'backoff_applied', created_at: { gte: since } },
       }),
-      // BUG-002: filter the denominator to delivery-attempted statuses only. Counting ALL
-      // publishLog rows (incl. manual_queue 'pending_review') dilutes the rate: manual_queue
-      // rows never hit the Bilibili API so they can't contribute to backoff_applied, yet they
-      // inflate the denominator within the 600s window and mask real -352 pressure as green
-      // (e.g. 100 manual + 10 real attempts, 4 backoff → 0.036 < 0.3 false green).
+      // BUG-002 / W1-02: filter denominator to delivery-attempted statuses including
+      // 'shadowbanned' (real API posts that were later confirmed invisible). Counting
+      // manual_queue 'pending_review' rows would dilute real -352/-429 pressure.
       prisma.publishLog.count({
-        where: { created_at: { gte: since }, status: { in: ['published', 'failed'] } },
+        where: { created_at: { gte: since }, status: { in: ['published', 'failed', 'shadowbanned'] } },
       }),
     ]);
-    // No publish attempts in the window -> no rate to exceed (fail-open, avoids div-by-zero).
-    if (publishIntentCount === 0) return false;
+    // W1-02 fail-closed: if backoff_applied fired despite 0 logged publish attempts in the
+    // window, treat rate as exceeded rather than returning false green on div-by-zero.
+    if (publishIntentCount === 0) return backoffAppliedCount > 0;
     const rate = backoffAppliedCount / publishIntentCount;
     return rate >= BACKOFF_ACTIVE_RATE_THRESHOLD;
   } catch (error) {
@@ -161,16 +166,13 @@ export async function defaultIsPassiveResponseViolationExceeded(): Promise<boole
 // so a DB blip must NOT be assumed safe — unlike the backoff_active_rate /
 // passive_response_violation gates which are soft signals (fail-open). The window
 // default (86400s / 24h) is a conservative placeholder tunable by SME DD-03.
-const BEHAVIOR_ANOMALY_WINDOW_SECONDS = parseEnvInt(
-  process.env.BEHAVIOR_ANOMALY_WINDOW_SECONDS,
-  86400,
-  60,
-  2_592_000,
-);
+function resolveBehaviorAnomalyWindowSeconds(): number {
+  return parseEnvInt(process.env.BEHAVIOR_ANOMALY_WINDOW_SECONDS, 86400, 60, 2_592_000);
+}
 
 export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
   const prisma = getPrisma();
-  const since = new Date(Date.now() - BEHAVIOR_ANOMALY_WINDOW_SECONDS * 1000);
+  const since = new Date(Date.now() - resolveBehaviorAnomalyWindowSeconds() * 1000);
   try {
     const count = await prisma.observabilityEvent.count({
       where: {
@@ -212,16 +214,13 @@ export async function defaultIsBehaviorAnomalyCountZero(): Promise<boolean> {
 // window OR on DB error): mirrors isBehaviorAnomalyCountZero — a DB blip must NOT be assumed
 // safe. probe_failed verdicts are NOT counted here (they record no antirisk signal, C-004
 // fail-open), so a transient probe glitch cannot flip this red.
-const REPLY_VISIBILITY_WINDOW_SECONDS = parseEnvInt(
-  process.env.REPLY_VISIBILITY_WINDOW_SECONDS,
-  86400,
-  60,
-  2_592_000,
-);
+function resolveReplyVisibilityWindowSeconds(): number {
+  return parseEnvInt(process.env.REPLY_VISIBILITY_WINDOW_SECONDS, 86400, 60, 2_592_000);
+}
 
 export async function defaultIsReplyVisibilityHealthy(): Promise<boolean> {
   const prisma = getPrisma();
-  const since = new Date(Date.now() - REPLY_VISIBILITY_WINDOW_SECONDS * 1000);
+  const since = new Date(Date.now() - resolveReplyVisibilityWindowSeconds() * 1000);
   try {
     const count = await prisma.observabilityEvent.count({
       where: {

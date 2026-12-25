@@ -25,12 +25,21 @@ function parsePercentValue(value) {
   return Math.max(0, Math.min(100, num));
 }
 
-function resolveMoodSlug(moodLabel) {
+export function resolveMoodSlug(moodLabel) {
   const label = String(moodLabel ?? '').trim().toLowerCase();
   if (label.includes('play') || label.includes('joy') || label.includes('happy') || label.includes('bright')) {
     return 'playful';
   }
-  if (label.includes('calm') || label.includes('cozy') || label.includes('rest') || label.includes('settl')) {
+  if (label.includes('alert') || label.includes('attentive')) {
+    return 'alert';
+  }
+  if (
+    label.includes('calm') ||
+    label.includes('cozy') ||
+    label.includes('rest') ||
+    label.includes('settl') ||
+    label.includes('comfort')
+  ) {
     return 'calm';
   }
   if (label.includes('sleep') || label.includes('tired') || label.includes('low')) {
@@ -167,12 +176,106 @@ export function renderInteractions(interactions, selectedFilter) {
     .join('');
 }
 
+function detectNonLiveBackendStatus(rawState, normalizedState) {
+  const candidates = [rawState?.backendStatus, rawState?.companion?.backendStatus, normalizedState?.backendStatus];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const status = candidate.trim().toLowerCase();
+      if (status && status !== 'live') {
+        return { status, reason: candidate.trim() };
+      }
+    } else if (candidate && typeof candidate === 'object') {
+      if (typeof candidate.status === 'string') {
+        const status = candidate.status.trim().toLowerCase();
+        if (status && status !== 'live') {
+          return { status, reason: candidate.reason || status };
+        }
+      }
+      if (candidate.degraded === true) {
+        return { status: 'degraded', reason: candidate.reason || 'backend_degraded' };
+      }
+    }
+  }
+
+  const loopText = `${rawState?.loopMode ?? ''} ${rawState?.adapterLabel ?? ''} ${normalizedState?.loopMode ?? ''} ${normalizedState?.adapterLabel ?? ''}`.toLowerCase();
+  if (loopText.includes('offline')) {
+    return { status: 'offline', reason: 'backend_offline' };
+  }
+  if (
+    normalizedState?.degraded === true ||
+    rawState?.degraded === true ||
+    rawState?.companion?.degraded === true ||
+    rawState?.dataSource === 'local-fallback' ||
+    normalizedState?.dataSource === 'local-fallback' ||
+    loopText.includes('degraded')
+  ) {
+    return {
+      status: 'degraded',
+      reason: normalizedState?.backendStatus?.reason || 'backend_degraded',
+    };
+  }
+
+  return null;
+}
+
+export function applyDegradedStateGuards(rawState, normalizedState) {
+  const nonLive = detectNonLiveBackendStatus(rawState, normalizedState);
+  if (!nonLive) {
+    return normalizedState;
+  }
+
+  const isOffline = nonLive.status === 'offline';
+  const badgeValue = isOffline ? 'Offline' : 'Degraded';
+  const fallbackDetail = isOffline
+    ? 'Companion backend is offline; showing degraded state instead of live data.'
+    : 'Companion backend is degraded; live sync is currently unavailable.';
+
+  const highlightCards = Array.isArray(normalizedState.highlightCards)
+    ? normalizedState.highlightCards.map((card) => {
+        if (card.label === 'Connection' || card.value === 'Live link') {
+          return {
+            ...card,
+            value: badgeValue,
+            tone: 'warning',
+            detail:
+              card.detail && !/live/i.test(card.detail)
+                ? card.detail
+                : fallbackDetail,
+          };
+        }
+        return card;
+      })
+    : [];
+
+  const dataSourceLabel = /live/i.test(String(normalizedState.dataSourceLabel ?? ''))
+    ? isOffline
+      ? 'Offline snapshot'
+      : 'Degraded backend snapshot'
+    : normalizedState.dataSourceLabel;
+
+  return {
+    ...normalizedState,
+    degraded: true,
+    dataSourceLabel,
+    backendStatus: {
+      ...normalizedState.backendStatus,
+      degraded: true,
+      status: nonLive.status,
+      reason: normalizedState.backendStatus?.reason || nonLive.reason,
+    },
+    highlightCards,
+  };
+}
+
 export function renderDegradedPanel(state) {
   if (!state.degraded) {
     return '';
   }
 
   const attemptedEndpoints = [state.backendStatus.endpoint, state.backendStatus.legacyEndpoint].filter(Boolean).join(' -> ');
+  const reason = String(state.backendStatus.reason || 'backend_unavailable');
+  const needsAuthLink = reason.includes('401') || reason.includes('403');
 
   return `
     <section class="panel panel-degraded" role="status">
@@ -183,9 +286,10 @@ export function renderDegradedPanel(state) {
       </p>
       <ul class="signal-list">
         <li class="signal-item"><strong>Surface source:</strong> ${escapeHtml(state.dataSourceLabel)}</li>
-        <li class="signal-item"><strong>Backend error:</strong> ${escapeHtml(state.backendStatus.reason || 'backend_unavailable')}</li>
+        <li class="signal-item"><strong>Backend error:</strong> ${escapeHtml(reason)}</li>
         ${attemptedEndpoints ? `<li class="signal-item"><strong>Attempted endpoints:</strong> ${escapeHtml(attemptedEndpoints)}</li>` : ''}
         <li class="signal-item"><strong>Retry:</strong> ${escapeHtml(state.retryGuidance)}</li>
+        ${needsAuthLink ? '<li class="signal-item"><strong>Authentication:</strong> <a href="/admin" data-role="degraded-admin-link">Sign in at /admin</a> to restore authenticated companion sync.</li>' : ''}
       </ul>
     </section>
   `;
@@ -206,7 +310,7 @@ export function renderHighlightCards(cards) {
 }
 
 export function createStateMarkup(rawState, selectedFilter = 'all', reaction = null) {
-  const state = normalizeState(rawState);
+  const state = applyDegradedStateGuards(rawState, normalizeState(rawState));
   const normalizedFilter = normalizeInteractionFilter(selectedFilter);
   const moodSlug = resolveMoodSlug(state.mood.label);
   const reactionClass = reaction?.action ? ` is-reacting is-reacting-${escapeHtml(reaction.action)}` : '';
@@ -348,10 +452,10 @@ export function createStateMarkup(rawState, selectedFilter = 'all', reaction = n
 
 export function createActionErrorMarkup(actionLabel, error) {
   const message = error instanceof Error && error.message ? error.message : 'Unknown adapter error';
-  const guidance =
-    message.includes('401') || message.includes('403')
-      ? 'Sign in through the Admin console or provide a valid admin session to publish actions.'
-      : 'Your draft note was preserved so you can retry once the companion backend responds.';
+  const isAuthError = message.includes('401') || message.includes('403');
+  const guidance = isAuthError
+    ? 'Sign in through the Admin console or provide a valid admin session to publish actions.'
+    : 'Your draft note was preserved so you can retry once the companion backend responds.';
 
   return `
     <div class="action-error-copy">
@@ -360,6 +464,7 @@ export function createActionErrorMarkup(actionLabel, error) {
     </div>
     <div class="action-error-controls">
       <button class="action-error-button is-primary" type="button" data-role="action-error-retry">Retry ${escapeHtml(actionLabel)}</button>
+      ${isAuthError ? '<a class="action-error-button" href="/admin" data-role="action-error-admin-link">Admin login</a>' : ''}
       <button class="action-error-button" type="button" data-role="action-error-dismiss">Dismiss</button>
     </div>
   `;
@@ -367,13 +472,24 @@ export function createActionErrorMarkup(actionLabel, error) {
 
 export function createErrorMarkup(error) {
   const message = error instanceof Error ? error.message : 'Unknown adapter error';
+  const isAuthError = message.includes('401') || message.includes('403');
 
   return `
     <section class="panel panel-error" role="alert">
       <p class="section-label">Adapter state</p>
       <h2>Companion unavailable</h2>
       <p class="panel-copy">${escapeHtml(message)}</p>
-      <p class="hint-text">The surface stays bootable even when the local adapter cannot provide state.</p>
+      <p class="hint-text">
+        ${
+          isAuthError
+            ? 'Your admin session is missing or expired. Sign in at /admin and retry loading companion state.'
+            : 'The surface stays bootable even when the local adapter cannot provide state.'
+        }
+      </p>
+      <div class="action-error-controls">
+        <button class="action-error-button is-primary" type="button" data-role="state-error-retry">Retry</button>
+        <a class="action-error-button" href="/admin" data-role="state-error-admin-link">Admin login</a>
+      </div>
     </section>
   `;
 }

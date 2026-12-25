@@ -1,7 +1,11 @@
 import Fastify from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { registerReadinessRoute, type ReadinessRouteDependencies } from '../src/routes/readiness.js';
+import {
+  COMPLIANCE_CHECK_LOG_INTERVAL_MS,
+  __resetComplianceCheckThrottleForTest,
+} from '../src/routes/readiness-evaluator.js';
 import { issueAdminSession } from '../src/server/admin-auth.js';
 import type { BilibiliDiagnostics, CompanionStateV2, RuntimeSettings } from '../src/server/contracts.js';
 import type { PlatformConnectionSnapshot } from '../src/server/platform-contracts.js';
@@ -163,6 +167,15 @@ async function injectReadiness(
 }
 
 describe('readiness route coverage', () => {
+  beforeEach(() => {
+    __resetComplianceCheckThrottleForTest();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetComplianceCheckThrottleForTest();
+  });
+
   it('falls back to default diagnostics when database is down and records foundation blockers', async () => {
     const { response, deps } = await injectReadiness({
       checkDatabaseConnection: () => ({ connected: false, error: 'down' }),
@@ -635,5 +648,60 @@ describe('readiness route coverage', () => {
     expect(body.authenticated).toBe(true);
     expect(body).toHaveProperty('completion_matrix');
     expect(body).toHaveProperty('product_readiness');
+  });
+
+  it('rate-limits compliance_mode_check writes to mode changes or once per 15 minutes (W2-02)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-09T00:00:00.000Z'));
+
+    const recordObservabilityEvent = vi.fn(async () => undefined);
+    let passiveMode = false;
+    const app = Fastify();
+    const deps = buildDeps({
+      recordObservabilityEvent,
+      ensureTraceId: () => 'trace-compliance-throttle',
+      isComplianceModePassive: () => passiveMode,
+    });
+    registerReadinessRoute(app, deps);
+    const headers = { 'x-api-key': deps.settings.apiKey };
+
+    // 1st authenticated poll writes compliance_mode_check (off)
+    await app.inject({ method: 'GET', url: '/readiness', headers });
+    expect(recordObservabilityEvent).toHaveBeenCalledTimes(1);
+    expect(recordObservabilityEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event_type: 'compliance_mode_check',
+        status: 'off',
+        metadata: expect.objectContaining({ compliance_mode: 'off' }),
+      }),
+    );
+
+    // Immediate repeat with same mode is throttled (0 additional writes)
+    await app.inject({ method: 'GET', url: '/readiness', headers });
+    expect(recordObservabilityEvent).toHaveBeenCalledTimes(1);
+
+    // Advancing 14m59s still suppresses duplicate writes
+    vi.advanceTimersByTime(COMPLIANCE_CHECK_LOG_INTERVAL_MS - 1_000);
+    await app.inject({ method: 'GET', url: '/readiness', headers });
+    expect(recordObservabilityEvent).toHaveBeenCalledTimes(1);
+
+    // Reaching 15m interval writes again
+    vi.advanceTimersByTime(1_000);
+    await app.inject({ method: 'GET', url: '/readiness', headers });
+    expect(recordObservabilityEvent).toHaveBeenCalledTimes(2);
+
+    // Mode switch immediately writes without waiting 15m
+    passiveMode = true;
+    await app.inject({ method: 'GET', url: '/readiness', headers });
+    expect(recordObservabilityEvent).toHaveBeenCalledTimes(3);
+    expect(recordObservabilityEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event_type: 'compliance_mode_check',
+        status: 'passive',
+        metadata: expect.objectContaining({ compliance_mode: 'passive' }),
+      }),
+    );
+
+    await app.close();
   });
 });

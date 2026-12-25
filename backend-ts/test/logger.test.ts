@@ -91,4 +91,44 @@ describe('structured logger (ISS-008)', () => {
     expect(redacted.self).toBe('[Circular]');
     expect(redactSensitiveString('bili_jct=secret123')).toBe('bili_jct=[REDACTED]');
   });
+
+  it('redacts ?key=, BUVID3, buvid4, x-api-key, x_api_key, x-admin-session, and x_admin_session (W1-02)', () => {
+    const redactedObj = redactSensitiveValue({
+      BUVID3: 'buvid3-secret',
+      buvid4: 'buvid4-secret',
+      'x-api-key': 'hdr-api-secret',
+      x_api_key: 'snake-api-secret',
+      'x-admin-session': 'hdr-session-secret',
+      x_admin_session: 'snake-session-secret',
+      safe: 'visible',
+    }) as Record<string, unknown>;
+
+    expect(redactedObj.BUVID3).toBe('[REDACTED]');
+    expect(redactedObj.buvid4).toBe('[REDACTED]');
+    expect(redactedObj['x-api-key']).toBe('[REDACTED]');
+    expect(redactedObj.x_api_key).toBe('[REDACTED]');
+    expect(redactedObj['x-admin-session']).toBe('[REDACTED]');
+    expect(redactedObj.x_admin_session).toBe('[REDACTED]');
+    expect(redactedObj.safe).toBe('visible');
+
+    const redactedUrl = redactSensitiveString(
+      'GET https://www.googleapis.com/customsearch/v1?key=AIzaSecret999&cx=12345&q=hello',
+    );
+    expect(redactedUrl).toContain('?key=[REDACTED]&cx=12345');
+    expect(redactedUrl).not.toContain('AIzaSecret999');
+
+    const redactedCookie = redactSensitiveString('Cookie: BUVID3=bv3_secret; buvid4=bv4_secret');
+    expect(redactedCookie).toContain('BUVID3=[REDACTED]');
+    expect(redactedCookie).toContain('buvid4=[REDACTED]');
+    expect(redactedCookie).not.toContain('bv3_secret');
+    expect(redactedCookie).not.toContain('bv4_secret');
+
+    const redactedHeaders = redactSensitiveString(
+      'x-api-key: key_hdr_1, x_api_key=key_snake_2, x-admin-session: sess_hdr_3, x_admin_session=sess_snake_4',
+    );
+    expect(redactedHeaders).not.toContain('key_hdr_1');
+    expect(redactedHeaders).not.toContain('key_snake_2');
+    expect(redactedHeaders).not.toContain('sess_hdr_3');
+    expect(redactedHeaders).not.toContain('sess_snake_4');
+  });
 });

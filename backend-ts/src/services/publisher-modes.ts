@@ -6,7 +6,7 @@
 import type { PublishReason } from '../domain/publish/types.js';
 import { createLogger } from '../lib/logger.js';
 import { prisma as getPrisma } from './db-queries.js';
-import { postReply, verifyReplyVisible } from './bilibili-client.js';
+import * as bilibiliClient from './bilibili-client.js';
 import { loadBilibiliRuntimeConfig } from './bilibili-runtime-config.js';
 import { recordAntiriskSignal, recordObservabilityEvent } from './observability.js';
 import { applyBackoff } from './backoff-decision.js';
@@ -24,6 +24,210 @@ const log = createLogger('publisher-modes');
 
 type PublishTuple = [boolean, PublishReason, Date | null, Record<string, unknown> | null];
 
+export const MAX_STAGE_DAILY_QUOTA = 10_000;
+export const STALE_PENDING_RESERVATION_MS = 5 * 60 * 1000;
+
+export type BilibiliReplyTargetHint = {
+  containerId?: string;
+  parentExternalId?: string;
+};
+
+export type ResolvedBilibiliReplyTarget = {
+  oid?: string;
+  root: string;
+  parent: string;
+};
+
+/**
+ * Parse STAGE_DAILY_QUOTA strictly with dual bounds [0, MAX_STAGE_DAILY_QUOTA].
+ * Returns default 10 when unset; returns null (fail-closed) on non-integer or out-of-range values.
+ */
+export function parseStageDailyQuota(rawQuota: string | undefined = process.env.STAGE_DAILY_QUOTA): number | null {
+  if (rawQuota === undefined) {
+    return 10;
+  }
+  const trimmed = rawQuota.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_STAGE_DAILY_QUOTA) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * Shared daily real-publish quota check (W0-02).
+ * Counts today's published/shadowbanned rows for the platform (excluding dry_run/simulated sources)
+ * instead of filtering `source: 'real_publish'` which never matched production provenance strings.
+ */
+export async function checkStageDailyQuota(
+  platform: string,
+): Promise<{ ok: true } | { ok: false; reason: 'stage_quota_misconfigured' | 'stage_quota_exceeded' }> {
+  const dailyQuota = parseStageDailyQuota(process.env.STAGE_DAILY_QUOTA);
+  if (dailyQuota === null) {
+    return { ok: false, reason: 'stage_quota_misconfigured' };
+  }
+
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  let todayPublished = 0;
+  try {
+    const prisma = getPrisma();
+    const publishLogModel = prisma.publishLog as {
+      count?: (args: unknown) => Promise<number>;
+    };
+    if (typeof publishLogModel.count === 'function') {
+      todayPublished = await publishLogModel.count({
+        where: {
+          platform,
+          status: { in: ['published', 'shadowbanned'] },
+          source: { notIn: ['dry_run', 'simulated'] },
+          published_at: { gte: startOfDay },
+        },
+      });
+    }
+  } catch (error) {
+    if (!isPublishLogStorageError(error)) {
+      throw error;
+    }
+  }
+
+  if (todayPublished >= dailyQuota) {
+    return { ok: false, reason: 'stage_quota_exceeded' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Resolve Bilibili video numeric aid (oid) + root/parent rpid from Comment -> BilibiliVideo.
+ * Fail-safe: returns `{ oid: undefined, root, parent }` when DB models/rows are absent (e.g. isolated unit tests).
+ */
+export async function resolveBilibiliReplyTarget(
+  context: Pick<PublishLogContext, 'canonicalCommentId' | 'commentId'>,
+  targetHint?: BilibiliReplyTargetHint,
+): Promise<ResolvedBilibiliReplyTarget> {
+  let videoId = targetHint?.containerId?.trim() || '';
+  let parentId = targetHint?.parentExternalId?.trim() || '';
+
+  const prisma = getPrisma() as unknown as {
+    comment?: {
+      findUnique?: (args: unknown) => Promise<{ video_id?: string | null; parent_id?: string | null } | null>;
+      findFirst?: (args: unknown) => Promise<{ video_id?: string | null; parent_id?: string | null } | null>;
+    };
+    bilibiliVideo?: {
+      findUnique?: (args: unknown) => Promise<{ aid?: bigint | number | string | null } | null>;
+    };
+  };
+
+  if (!videoId || !parentId) {
+    try {
+      let commentRow: { video_id?: string | null; parent_id?: string | null } | null = null;
+      if (typeof prisma.comment?.findUnique === 'function') {
+        commentRow = await prisma.comment.findUnique({
+          where: { canonical_comment_id: context.canonicalCommentId },
+          select: { video_id: true, parent_id: true },
+        });
+      } else if (typeof prisma.comment?.findFirst === 'function') {
+        commentRow = await prisma.comment.findFirst({
+          where: { comment_id: context.commentId },
+          select: { video_id: true, parent_id: true },
+        });
+      }
+      if (!videoId && commentRow?.video_id) {
+        videoId = commentRow.video_id.trim();
+      }
+      if (!parentId && commentRow?.parent_id) {
+        parentId = commentRow.parent_id.trim();
+      }
+    } catch {
+      // Fail-safe fallback when Comment lookup is unavailable
+    }
+  }
+
+  let resolvedOid: string | undefined;
+  if (videoId) {
+    if (/^\d+$/.test(videoId)) {
+      resolvedOid = videoId;
+    } else if (typeof prisma.bilibiliVideo?.findUnique === 'function') {
+      try {
+        const videoRow = await prisma.bilibiliVideo.findUnique({
+          where: { bvid: videoId },
+          select: { aid: true },
+        });
+        if (videoRow?.aid !== null && videoRow?.aid !== undefined) {
+          const aidStr = String(videoRow.aid).trim();
+          if (/^\d+$/.test(aidStr) && aidStr !== '0') {
+            resolvedOid = aidStr;
+          }
+        }
+      } catch {
+        // Fail-safe fallback when BilibiliVideo lookup is unavailable
+      }
+    }
+  }
+
+  const root = parentId && parentId !== '0' ? parentId : context.commentId;
+  return {
+    ...(resolvedOid ? { oid: resolvedOid } : {}),
+    root,
+    parent: context.commentId,
+  };
+}
+
+/**
+ * Reclaim a prior failed / pending_review / stale-pending PublishLog row in-place before falling back
+ * to safeCreatePublishLog so retries and manual approvals are never wedged by uq_publish_logs_canonical_reply.
+ */
+export async function recordOrReclaimPublishLog(data: {
+  platform: string;
+  canonical_comment_id: string;
+  comment_id: string;
+  reply_hash: string;
+  source: string;
+  status: string;
+  published_at: Date | null;
+  failure_reason: string | null;
+}): Promise<void> {
+  const prisma = getPrisma();
+  const publishLogModel = prisma.publishLog as {
+    updateMany?: (args: unknown) => Promise<{ count: number }>;
+  };
+  if (typeof publishLogModel.updateMany === 'function') {
+    const stalePendingCutoff = new Date(Date.now() - STALE_PENDING_RESERVATION_MS);
+    try {
+      const updated = await publishLogModel.updateMany({
+        where: {
+          canonical_comment_id: data.canonical_comment_id,
+          reply_hash: data.reply_hash,
+          OR: [
+            { status: 'failed' },
+            { status: 'pending_review' },
+            { status: 'pending', created_at: { lt: stalePendingCutoff } },
+          ],
+        },
+        data: {
+          platform: data.platform,
+          source: data.source,
+          status: data.status,
+          published_at: data.published_at,
+          failure_reason: data.failure_reason,
+          reservation_key: null,
+        },
+      });
+      if (updated && updated.count > 0) {
+        return;
+      }
+    } catch (error) {
+      if (!isPublishLogStorageError(error)) {
+        throw error;
+      }
+    }
+  }
+  await safeCreatePublishLog(data);
+}
+
 /**
  * manual_queue mode: Record job for human review
  */
@@ -34,7 +238,7 @@ export async function publishManualQueue(
   const replyHash = createReplyHash(context.commentId, replyText);
   const now = new Date();
 
-  await safeCreatePublishLog({
+  await recordOrReclaimPublishLog({
     platform: context.platform,
     canonical_comment_id: context.canonicalCommentId,
     comment_id: context.commentId,
@@ -71,7 +275,7 @@ export async function publishSimulated(
     // On -352, throw to route through classifyAntiriskSubclass → applyBackoff (mirrors
     // publishReal -352 throw path) so the simulated stage can exercise the full
     // antirisk chain end-to-end.
-    const result = await postReply(context.commentId, replyText, { mockPostReplyResult: mock });
+    const result = await bilibiliClient.postReply(context.commentId, replyText, { mockPostReplyResult: mock });
     if (!result.success && result.error_code === -352) {
       throw new Error(`-352 behavior_anomaly v_voucher=${result.v_voucher ?? ''}`);
     }
@@ -88,7 +292,7 @@ export async function publishSimulated(
   const replyHash = createReplyHash(context.commentId, replyText);
   const now = new Date();
 
-  await safeCreatePublishLog({
+  await recordOrReclaimPublishLog({
     platform: context.platform,
     canonical_comment_id: context.canonicalCommentId,
     comment_id: context.commentId,
@@ -107,14 +311,25 @@ export async function publishSimulated(
 
 /**
  * webhook mode: Call external webhook via unified publish kernel transport (ISS-001).
+ * LOCKED CONTRACT: Write PublishLog ONLY on success; NEVER write PublishLog when webhook fails.
  */
 export async function publishWebhook(
-  commentId: string,
+  contextOrCommentId: PublishLogContext | string,
   replyText: string,
   traceId?: string,
 ): Promise<PublishTuple> {
+  const context: PublishLogContext =
+    typeof contextOrCommentId === 'string'
+      ? {
+          platform: 'bilibili',
+          canonicalCommentId: `bilibili:${contextOrCommentId}`,
+          commentId: contextOrCommentId,
+          source: 'webhook',
+        }
+      : contextOrCommentId;
+
   const dispatch = await dispatchWebhookPublish({
-    commentId,
+    commentId: context.commentId,
     replyText,
     traceId,
     includeTraceHeader: true,
@@ -126,6 +341,17 @@ export async function publishWebhook(
   }
 
   if (dispatch.published) {
+    const replyHash = createReplyHash(context.commentId, replyText);
+    await recordOrReclaimPublishLog({
+      platform: context.platform,
+      canonical_comment_id: context.canonicalCommentId,
+      comment_id: context.commentId,
+      reply_hash: replyHash,
+      source: context.source || 'webhook',
+      status: 'published',
+      published_at: dispatch.publishedAt,
+      failure_reason: null,
+    });
     return [true, 'webhook_published', dispatch.publishedAt, { webhook_response: dispatch.responsePayload }];
   }
 
@@ -135,68 +361,79 @@ export async function publishWebhook(
 /**
  * real_publish mode: Post reply via Bilibili API
  *
- * On a structured API failure (e.g. -352 behavior_anomaly), postReply now
- * surfaces `error_code` + `v_voucher` instead of swallowing to a bare
- * {success:false}. When the error code is an antirisk signal, we throw an
- * Error carrying the v_voucher so publishIntentWithResult's catch path
- * classifies it via classifyAntiriskSubclass and records the antirisk signal.
+ * On a structured API failure (e.g. -352 behavior_anomaly, -429 / -412 rate_limit),
+ * postReply surfaces `error_code` + `v_voucher`. We throw an Error preserving the actual
+ * error_code so publishIntentWithResult's catch path classifies it accurately via
+ * classifyAntiriskSubclass and applies the right backoff cap (600s behavior_anomaly vs 60s rate_limit).
  */
 export async function publishReal(
   context: PublishLogContext,
   replyText: string,
   traceId?: string,
+  targetHint?: BilibiliReplyTargetHint,
 ): Promise<PublishTuple> {
-  // STAGE_DAILY_QUOTA (P3 warmup): limited real_publish 配额 env, 区分 limited/full.
-  // 当日 publishLog status='published' count >= STAGE_DAILY_QUOTA → stage_quota_exceeded.
-  // fail-closed, 不盲飞 (L1 配额 env). 默认 10 (保守值, 运营调参).
-  // CORR-003 fix: env 显式设为非数字 (如 'abc') 时 fail-closed 返回 stage_quota_misconfigured,
-  // 不静默跳过配额守卫 (fail-open 无限发布违背 L1). env 未设走默认 10.
-  const rawQuota = process.env.STAGE_DAILY_QUOTA;
-  const dailyQuota = rawQuota === undefined ? 10 : parseInt(rawQuota, 10);
-  if (!Number.isFinite(dailyQuota) || dailyQuota < 0) {
-    return [false, 'stage_quota_misconfigured', new Date(), null];
-  }
-  {
-    const startOfDay = new Date();
-    startOfDay.setUTCHours(0, 0, 0, 0);
-    let todayPublished = 0;
-    try {
-      const prisma = getPrisma();
-      todayPublished = await prisma.publishLog.count({
-        where: {
-          source: 'real_publish',
-          status: 'published',
-          published_at: { gte: startOfDay },
-        },
-      });
-    } catch (error) {
-      if (!isPublishLogStorageError(error)) {
-        throw error;
-      }
-    }
-    if (todayPublished >= dailyQuota) {
-      return [false, 'stage_quota_exceeded', new Date(), null];
-    }
+  // STAGE_DAILY_QUOTA (P3 warmup / W0-02): bounded quota check over platform real publishes.
+  const quotaCheck = await checkStageDailyQuota(context.platform);
+  if (!quotaCheck.ok) {
+    return [false, quotaCheck.reason, new Date(), null];
   }
 
-  const result = await postReply(context.commentId, replyText);
+  const replyTarget = await resolveBilibiliReplyTarget(context, targetHint);
+  const postReplyWithTarget = bilibiliClient.postReply as (
+    commentId: string,
+    replyText: string,
+    config?: Parameters<typeof bilibiliClient.postReply>[2],
+    target?: {
+      oid?: string | number | bigint;
+      root?: string | number | bigint;
+      parent?: string | number | bigint;
+    },
+  ) => ReturnType<typeof bilibiliClient.postReply>;
+  const result = replyTarget.oid
+    ? await postReplyWithTarget(context.commentId, replyText, undefined, {
+        oid: replyTarget.oid,
+        root: replyTarget.root,
+        parent: replyTarget.parent,
+      })
+    : await bilibiliClient.postReply(context.commentId, replyText);
   const publishedAt = new Date();
 
   if (!result.success) {
     const replyHash = createReplyHash(context.commentId, replyText);
 
-    // ISS-20260709-005: surface -352 behavior_anomaly (and any antirisk-classified
-    // error_code) to the publishIntentWithResult catch path so classifyAntiriskSubclass
-    // can record the signal and apply the behavior_anomaly backoff cap.
+    // W0-02: preserve actual error_code (-352 behavior_anomaly vs -429/-412 rate_limit)
+    // instead of collapsing -429/-412 into a hardcoded '-352 behavior_anomaly' string.
     if (result.error_code !== undefined) {
-      const codeProbe = { code: result.error_code, message: `-${result.error_code}` };
-      if (result.error_code === -352 || classifyAntiriskSubclass(codeProbe)) {
+      const code = result.error_code;
+      if (code === -352) {
         const voucher = result.v_voucher ?? '';
-        throw new Error(`-352 behavior_anomaly v_voucher=${voucher}`);
+        const err = new Error(`-352 behavior_anomaly v_voucher=${voucher}`) as Error & { code?: number };
+        err.code = -352;
+        throw err;
+      }
+      if (code === -429) {
+        const err = new Error('Bilibili reply API error: -429 rate_limit') as Error & { code?: number };
+        err.code = -429;
+        throw err;
+      }
+      if (code === -412 || code === 412) {
+        const err = new Error('Bilibili reply API error: -412 rate_limit') as Error & { code?: number };
+        err.code = -412;
+        throw err;
+      }
+      const codeProbe = { code, message: String(code) };
+      const detectedSubclass = classifyAntiriskSubclass(codeProbe);
+      if (detectedSubclass) {
+        const voucherPart = result.v_voucher ? ` v_voucher=${result.v_voucher}` : '';
+        const err = new Error(
+          `Bilibili reply API error: ${code} ${detectedSubclass}${voucherPart}`,
+        ) as Error & { code?: number };
+        err.code = code;
+        throw err;
       }
     }
 
-    await safeCreatePublishLog({
+    await recordOrReclaimPublishLog({
       platform: context.platform,
       canonical_comment_id: context.canonicalCommentId,
       comment_id: context.commentId,
@@ -236,8 +473,9 @@ export async function publishReal(
   let visibilityStatus: 'visible' | 'shadowbanned' | 'probe_failed' = 'probe_failed';
   let visibilityProbeMethod: 'sender_cookie' | 'seek_rpid' | null = null;
   let visibilityReason: string | null = 'config_unavailable';
-  if (probeConfig) {
-    const probeResult = await verifyReplyVisible(result.rpid, context.commentId, probeConfig);
+  if (probeConfig && 'verifyReplyVisible' in bilibiliClient && typeof bilibiliClient.verifyReplyVisible === 'function') {
+    const probeTargetOid = replyTarget.oid ?? context.commentId;
+    const probeResult = await bilibiliClient.verifyReplyVisible(result.rpid, probeTargetOid, probeConfig);
     visibilityStatus = probeResult.status;
     visibilityProbeMethod = probeResult.probe_method;
     visibilityReason = probeResult.reason ?? null;
@@ -264,7 +502,7 @@ export async function publishReal(
         ? `probe_failed:${visibilityReason ?? 'unknown'}`
         : null;
 
-  await safeCreatePublishLog({
+  await recordOrReclaimPublishLog({
     platform: context.platform,
     canonical_comment_id: context.canonicalCommentId,
     comment_id: context.commentId,

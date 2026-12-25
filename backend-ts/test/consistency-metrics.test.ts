@@ -226,12 +226,25 @@ describe('qaConsistency (TASK-006 G6 D5)', () => {
 // ── __ConsistencyMetricsTesting export ──────────────────────────
 
 describe('__ConsistencyMetricsTesting internals', () => {
-  it('tokenize splits on non-alphanumeric/CJK boundaries', () => {
+  it('tokenize splits ASCII words and emits CJK unigrams + bigrams (W2-01)', () => {
     expect(tokenize('hello, world!')).toEqual(['hello', 'world']);
-    expect(tokenize('你好 世界')).toEqual(['你好', '世界']);
+    expect(tokenize('你好 世界')).toEqual(['你', '好', '你好', '世', '界', '世界']);
     expect(tokenize('')).toEqual([]);
     // @ts-expect-error — 非字符串输入
     expect(tokenize(null)).toEqual([]);
+  });
+
+  it('qaConsistency measures unspaced Chinese overlap via shared CJK unigram+bigram tokenizer (W2-01)', () => {
+    const r = qaConsistency([
+      {
+        q1: '今天天气怎么样',
+        q2: '外面天气如何',
+        a1: '今天天气晴朗温暖',
+        a2: '今天天气晴朗温暖适合出门',
+      },
+    ]);
+    expect(r.score).toBeGreaterThan(0.5);
+    expect(r.score).toBeLessThan(1);
   });
 
   it('jaccardSimilarity set overlap', () => {

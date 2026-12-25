@@ -134,6 +134,9 @@ export function isInQuietHoursAt(rules: ReplyRules, date: Date): boolean {
 }
 
 export function samplePoisson(lambda: number): number {
+  if (!Number.isFinite(lambda) || lambda <= 0) {
+    return 0;
+  }
   const L = Math.exp(-lambda);
   let k = 0;
   let p = 1;
@@ -148,6 +151,36 @@ export function shouldReplyPoisson(lambda: number): boolean {
   return samplePoisson(lambda) >= 1;
 }
 
+const POISSON_STATE_SCALE: Record<ReplyState, number> = {
+  active: 1,
+  drowsy: 0.5,
+  quiet: 0.15,
+};
+
+/**
+ * 将内容概率（含 trigger keyword boost、block keyword penalty、长度惩罚）
+ * 映射到当前节奏状态的等效泊松 λ，确保启用 TimingEngine 时内容规则不被丢弃。
+ * 中性评论（contentProbability === baseReplyProbability）恒等还原为对应状态基准 λ。
+ */
+export function calculateEffectivePoissonLambda(
+  replyState: ReplyState,
+  contentProbability: number,
+  rules: ReplyRules,
+): number {
+  const baseP = rules.baseReplyProbability;
+  const baseStateLambda = Math.max(0, rules.poissonStates[replyState].lambda);
+  const stateScale =
+    baseP > 0
+      ? Math.min(1, Math.max(0, (1 - Math.exp(-baseStateLambda)) / baseP))
+      : POISSON_STATE_SCALE[replyState];
+
+  const effectiveProbability = Math.max(0, Math.min(0.9999, contentProbability * stateScale));
+  if (effectiveProbability <= 0) {
+    return 0;
+  }
+  return -Math.log(1 - effectiveProbability);
+}
+
 export function getCurrentReplyState(rules: ReplyRules, date: Date = new Date()): ReplyState {
   if (isInQuietHoursAt(rules, date)) {
     return 'quiet';
@@ -155,8 +188,12 @@ export function getCurrentReplyState(rules: ReplyRules, date: Date = new Date())
 
   const slotMs = rules.stateDriftIntervalMinutes * 60 * 1000;
   const slotIndex = Math.floor(date.getTime() / slotMs);
+  const clampedJitter = Math.max(0, Math.min(0.5, rules.stateTransitionJitter));
   const jitterSeed = Math.abs(Math.sin(slotIndex * 12.9898) * 43758.5453) % 1;
-  const jitterThreshold = 0.5 + (jitterSeed - 0.5) * rules.stateTransitionJitter * 2;
+  // 独立确定性 thresholdSeed（不同哈希盐），消除旧公式 jitterSeed < 0.5 + (jitterSeed - 0.5) * 2j 的代数抵消，
+  // 使 stateTransitionJitter 真正围绕 0.5 对称扰动状态转移阈值。
+  const thresholdSeed = Math.abs(Math.sin(slotIndex * 78.233 + 37.719) * 24634.6345) % 1;
+  const jitterThreshold = 0.5 + (thresholdSeed - 0.5) * clampedJitter * 2;
 
   return slotIndex % 2 === 0
     ? jitterSeed < jitterThreshold

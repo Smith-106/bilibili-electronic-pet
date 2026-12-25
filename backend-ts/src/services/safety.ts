@@ -14,16 +14,60 @@
  */
 
 import type { SafetyCheckService } from './interfaces.js';
-import { classifyReplyIntent } from './intent-agent.js';
+import { parseEnvInt } from '../lib/env-parse.js';
+import { reviewGeneratedReplySafety } from './intent-agent.js';
 
 // ── PII Patterns (migrated from Python settings) ──────────────
 
 const PII_PATTERNS: Record<string, RegExp> = {
-  phone: /1[3-9]\d{2}(?:-?\d{4}){2}/g,
+  phone: /(?<!\d)1[3-9]\d(?:-?\d{4}){2}(?!\d)/g,
   email: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/gi,
-  id_card: /[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]/g,
-  bank_card: /(?:62|4\d|5[1-5])\d{14,17}/g,
+  id_card: /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g,
+  bank_card: /(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)/g,
 };
+
+/**
+ * 对命中的 PII 值执行确定性脱敏，确保明文个人敏感信息绝不落库到 ReplyJob.risk_flags。
+ */
+function maskPiiValue(type: string, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '***';
+
+  if (type === 'phone') {
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length >= 7) {
+      return `${digits.slice(0, 3)}${'*'.repeat(Math.max(4, digits.length - 7))}${digits.slice(-4)}`;
+    }
+    return '***';
+  }
+
+  if (type === 'id_card') {
+    if (trimmed.length >= 8) {
+      return `${trimmed.slice(0, 4)}${'*'.repeat(trimmed.length - 8)}${trimmed.slice(-4)}`;
+    }
+    return '***';
+  }
+
+  if (type === 'bank_card') {
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length >= 8) {
+      return `${digits.slice(0, 4)}${'*'.repeat(digits.length - 8)}${digits.slice(-4)}`;
+    }
+    return '***';
+  }
+
+  if (type === 'email') {
+    const atIndex = trimmed.lastIndexOf('@');
+    if (atIndex > 0) {
+      const local = trimmed.slice(0, atIndex);
+      const domain = trimmed.slice(atIndex + 1);
+      return `${local[0]}***@${domain}`;
+    }
+    return '***';
+  }
+
+  return '***';
+}
 
 // ── Keyword Blacklist (migrated from Python settings) ─────────
 
@@ -49,12 +93,7 @@ function isPiiDetectionEnabled(): boolean {
 }
 
 function maxReplyChars(): number {
-  const env = process.env.SAFETY_MAX_REPLY_CHARS;
-  if (env) {
-    const n = parseInt(env, 10);
-    return Number.isFinite(n) && n > 0 ? n : 900;
-  }
-  return 900;
+  return parseEnvInt(process.env.SAFETY_MAX_REPLY_CHARS, 900, 1, 2000);
 }
 
 // ── Content Categories ──────────────────────────────────────
@@ -244,7 +283,7 @@ function checkPii(text: string): { detected: boolean; matches: Array<{ type: str
       const key = `${piiType}:${value}`;
       if (!seen.has(key)) {
         seen.add(key);
-        matches.push({ type: piiType, value });
+        matches.push({ type: piiType, value: maskPiiValue(piiType, value) });
       }
     }
   }
@@ -270,6 +309,7 @@ export const safetyCheck: SafetyCheckService = async (text) => {
     blocked_words: [],
     pii_matches: [],
     triggered_rules: [] as string[],
+    min_length: config.minContentLength,
     max_length: maxReplyChars(),
     actual_length: text.length,
   };
@@ -295,7 +335,16 @@ export const safetyCheck: SafetyCheckService = async (text) => {
     return [false, riskFlags];
   }
 
-  // --- Rule 3: Length limit (Python parity) ---
+  // --- Rule 3: Length limit (min & max) ---
+  const trimmedLength = text.trim().length;
+  if (trimmedLength < config.minContentLength) {
+    riskFlags.trimmed_length = trimmedLength;
+    riskFlags.triggered_rules.push('min_length');
+    riskFlags.decision = 'blocked';
+    riskFlags.reason = 'too_short';
+    return [false, riskFlags];
+  }
+
   const maxLen = maxReplyChars();
   if (text.length > maxLen) {
     riskFlags.triggered_rules.push('length_limit');
@@ -345,22 +394,32 @@ export const safetyCheck: SafetyCheckService = async (text) => {
     riskFlags.reason = decision === 'blocked' ? 'high_risk_content' : 'medium_risk_content';
   }
 
-  // D2 LLM-led 意图代理 sibling (TASK-007 G7, 非 replacement): LLM_REVIEW_GATE_ENABLED=true
-  // 且规则未 hard-block 时, 加第二遍 LLM pass. C-005 规则优先: 规则 blocked/manual_queue
-  // 已 hard-return (LLM 无权放行); 本 sibling 只在规则 ok 时加严 — LLM 判 skip/reject 时
-  // 升级为 manual_review. gate=false 时 classifyReplyIntent 短路 null (byte-for-byte 现有行为).
-  // fail-open: LLM 调用失败不阻断 (规则 ok 决策生效).
+  // D2 LLM 生成回复安全审查 sibling (与用户评论意图分类 classifyReplyIntent 语义分离):
+  // LLM_REVIEW_GATE_ENABLED=true 且规则未拦截/未升级 (decision === 'ok') 时, 对生成回复做
+  // 专用 LLM 安全复核. C-005 规则优先: 规则 blocked/manual_queue/manual_review 不允许 LLM 放行;
+  // 本 sibling 仅在规则 ok 时加严:
+  //   - safe          -> 保持 ok (safe=true)
+  //   - manual_review -> 升级为 manual_queue (safe=false)
+  //   - reject        -> 升级为 blocked (safe=false)
+  //   - null/失败     -> fail-open 保持规则 ok 决策
   if (decision === 'ok') {
-    const llmIntent = await classifyReplyIntent(text);
-    if (llmIntent === 'skip' || llmIntent === 'reject') {
-      riskFlags.triggered_rules.push('llm_intent_agent');
-      riskFlags.decision = 'manual_review';
-      riskFlags.reason = 'llm_intent_' + (llmIntent as string);
-      riskFlags.llm_intent = llmIntent;
+    const safetyVerdict = await reviewGeneratedReplySafety(text);
+    if (safetyVerdict === 'reject') {
+      riskFlags.triggered_rules.push('llm_safety_review');
+      riskFlags.decision = 'blocked';
+      riskFlags.reason = 'llm_safety_reject';
+      riskFlags.llm_safety_verdict = safetyVerdict;
       return [false, riskFlags];
     }
-    if (llmIntent !== null) {
-      riskFlags.llm_intent = llmIntent;
+    if (safetyVerdict === 'manual_review') {
+      riskFlags.triggered_rules.push('llm_safety_review');
+      riskFlags.decision = 'manual_queue';
+      riskFlags.reason = 'llm_safety_manual_review';
+      riskFlags.llm_safety_verdict = safetyVerdict;
+      return [false, riskFlags];
+    }
+    if (safetyVerdict === 'safe') {
+      riskFlags.llm_safety_verdict = safetyVerdict;
     }
   }
 
@@ -378,5 +437,6 @@ export const __safetyTesting = {
   isPiiDetectionEnabled,
   loadKeywordBlacklist,
   loadSafetyConfig,
+  maskPiiValue,
   maxReplyChars,
 };

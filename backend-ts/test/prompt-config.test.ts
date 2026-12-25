@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -201,5 +202,24 @@ length_distribution: bad
     expect(getPromptActionPool().length).toBeGreaterThan(0);
     expect(getPromptDefaultLength()).toBe('medium');
     expect(getPromptLengthDistribution()).toMatchObject({ medium: 0.8 });
+  });
+
+  it('loads single-source root config/prompt_doro.yaml with spam skip_keywords and no backend-ts shadow copy (W2-01)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const backendDir = resolve(here, '..');
+    const repoRoot = resolve(backendDir, '..');
+
+    expect(existsSync(join(repoRoot, 'config', 'prompt_doro.yaml'))).toBe(true);
+    expect(existsSync(join(backendDir, 'config', 'prompt_doro.yaml'))).toBe(false);
+
+    delete process.env.PROJECT_ROOT;
+    for (const dir of [repoRoot, backendDir]) {
+      clearConfigCache();
+      process.chdir(dir);
+      const skipKeywords = getPromptSkipKeywords();
+      for (const keyword of ['广告', 'vx', '加群', '刷粉', '代刷', '引流', '私聊领', '免费领', '扫码']) {
+        expect(skipKeywords).toContain(keyword);
+      }
+    }
   });
 });

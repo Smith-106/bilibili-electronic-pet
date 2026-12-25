@@ -305,4 +305,30 @@ describe('backoff-decision rebuildBackoffFromDb', () => {
     // Warning logged (console.warn spy).
     expect(console.warn).toHaveBeenCalled();
   });
+
+  it('uses resolved env backoff caps for rebuild window and caps DB query with take: 2000 (W1-02)', async () => {
+    process.env.ANTIRISK_BACKOFF_CAP_BEHAVIOR_ANOMALY = '1800';
+    const createdAt = new Date(Date.now() - 1200 * 1000); // 1200s ago — outside 600s default, inside 1800s env cap
+    prismaMock.observabilityEvent.findMany.mockResolvedValue([
+      { persona_id: 'persona-env-cap', error_subclass: 'behavior_anomaly', created_at: createdAt },
+    ]);
+
+    const before = Date.now();
+    await rebuildBackoffFromDb();
+
+    const callArg = prismaMock.observabilityEvent.findMany.mock.calls[0][0] as {
+      take?: number;
+      orderBy?: { created_at: string };
+      where: { created_at: { gte: Date } };
+    };
+    expect(callArg.take).toBe(2000);
+    expect(callArg.orderBy).toEqual({ created_at: 'desc' });
+    const sinceMs = callArg.where.created_at.gte.getTime();
+    expect(sinceMs).toBeLessThanOrEqual(before - 1800 * 1000 + 200);
+    expect(sinceMs).toBeGreaterThanOrEqual(before - 1800 * 1000 - 200);
+
+    const state = __getBackoffStateForTest('persona-env-cap');
+    expect(state).toBeDefined();
+    expect(state!.backoffUntil).toBe(createdAt.getTime() + 1800 * 1000);
+  });
 });

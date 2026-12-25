@@ -5,9 +5,27 @@ import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createServer } from '../src/main.js';
+import { DomainHttpError } from '../src/lib/domain-errors.js';
 import { resetPlatformControlState } from '../src/platforms/control-state.js';
-import type { RuntimeSettings } from '../src/server/contracts.js';
+import {
+  parseTrustProxyConfig,
+  resetFastifyRateLimiters,
+  setFastifyRateLimitDisabledForTesting,
+} from '../src/server/fastify-setup.js';
+import type { CompanionStateV2, RuntimeSettings } from '../src/server/contracts.js';
 import type { ServerDependencies } from '../src/server/dependencies.js';
+
+const trackedEnvKeys = [
+  'TRUST_PROXY',
+  'HTTP_BODY_LIMIT_BYTES',
+  'RATE_LIMIT_ENABLED',
+  'RATE_LIMIT_WINDOW_MS',
+  'RATE_LIMIT_MAX_KEYS',
+  'RATE_LIMIT_ADMIN_LOGIN_MAX',
+  'RATE_LIMIT_COMPANION_ACTIONS_MAX',
+  'RATE_LIMIT_EVENTS_COMMENT_MAX',
+  'RATE_LIMIT_GATEWAY_PUBLISH_MAX',
+] as const;
 
 const platformControlTempDirs: string[] = [];
 
@@ -106,8 +124,13 @@ beforeEach(() => {
 
 afterEach(() => {
   resetPlatformControlState();
+  resetFastifyRateLimiters();
+  setFastifyRateLimitDisabledForTesting(false);
   delete process.env.PLATFORM_CONTROL_STATE_FILE;
   delete process.env.CREDENTIAL_ENCRYPTION_KEY;
+  for (const key of trackedEnvKeys) {
+    delete process.env[key];
+  }
   while (platformControlTempDirs.length > 0) {
     const tempDir = platformControlTempDirs.pop();
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
@@ -4159,6 +4182,217 @@ describe('bilibili integration parity', () => {
 
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ detail: 'bvid_required' });
+
+    await app.close();
+  });
+});
+
+describe('W1-03 Fastify hardening, sliding-window rate limiter, error mapping, and overrides', () => {
+  it('parses TRUST_PROXY boolean, hop count, and CIDR list values safely', () => {
+    expect(parseTrustProxyConfig(undefined)).toBe(false);
+    expect(parseTrustProxyConfig('')).toBe(false);
+    expect(parseTrustProxyConfig('false')).toBe(false);
+    expect(parseTrustProxyConfig('0')).toBe(false);
+    expect(parseTrustProxyConfig('true')).toBe(true);
+    expect(parseTrustProxyConfig('2')).toBe(2);
+    expect(parseTrustProxyConfig('127.0.0.1, 10.0.0.0/8')).toEqual(['127.0.0.1', '10.0.0.0/8']);
+    expect(parseTrustProxyConfig('loopback')).toBe('loopback');
+  });
+
+  it('sets CSP, HSTS on HTTPS, and Cache-Control: no-store on /api/* and /gateway/*', async () => {
+    process.env.TRUST_PROXY = 'true';
+    const app = createServer(buildDeps({ settings: buildSettings({ apiKey: 'admin-key' }) }));
+
+    const healthHttp = await app.inject({ method: 'GET', url: '/health' });
+    expect(healthHttp.headers['x-content-type-options']).toBe('nosniff');
+    expect(healthHttp.headers['x-frame-options']).toBe('DENY');
+    expect(healthHttp.headers['referrer-policy']).toBe('no-referrer');
+    expect(healthHttp.headers['content-security-policy']).toContain("default-src 'self'");
+    expect(healthHttp.headers['strict-transport-security']).toBeUndefined();
+    expect(healthHttp.headers['cache-control']).toBeUndefined();
+
+    const apiHttps = await app.inject({
+      method: 'GET',
+      url: '/api/admin/overview',
+      headers: {
+        'x-api-key': 'admin-key',
+        'x-forwarded-proto': 'https',
+      },
+    });
+    expect(apiHttps.headers['strict-transport-security']).toContain('max-age=');
+    expect(apiHttps.headers['cache-control']).toBe('no-store');
+
+    const gatewayRes = await app.inject({
+      method: 'POST',
+      url: '/gateway/publish',
+      payload: {},
+    });
+    expect(gatewayRes.headers['cache-control']).toBe('no-store');
+
+    await app.close();
+  });
+
+  it('enforces bodyLimit and maps DomainHttpError, platform_not_configured, P2025, and P2003 cleanly', async () => {
+    process.env.HTTP_BODY_LIMIT_BYTES = '1024';
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-key', platformQqEnabled: false }),
+        getAdminOverview: async () => {
+          throw Object.assign(new Error('not found'), { code: 'P2025' });
+        },
+        listAdminJobs: async () => {
+          throw Object.assign(new Error('fk violation'), { code: 'P2003' });
+        },
+        createKnowledgeEntry: async () => {
+          throw new DomainHttpError(422, 'custom_domain_violation');
+        },
+      }),
+    );
+
+    const tooLarge = await app.inject({
+      method: 'POST',
+      url: '/api/admin/knowledge',
+      headers: { 'x-api-key': 'admin-key' },
+      payload: { category: 'faq', title: 'big', content: 'x'.repeat(2048) },
+    });
+    expect(tooLarge.statusCode).toBe(413);
+    expect(tooLarge.json()).toEqual({ detail: 'payload_too_large' });
+
+    const p2025 = await app.inject({
+      method: 'GET',
+      url: '/api/admin/overview',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    expect(p2025.statusCode).toBe(404);
+    expect(p2025.json()).toEqual({ detail: 'record_not_found' });
+
+    const p2003 = await app.inject({
+      method: 'GET',
+      url: '/api/admin/jobs',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    expect(p2003.statusCode).toBe(400);
+    expect(p2003.json()).toEqual({ detail: 'foreign_key_constraint_failed' });
+
+    const domainErr = await app.inject({
+      method: 'POST',
+      url: '/api/admin/knowledge',
+      headers: { 'x-api-key': 'admin-key' },
+      payload: { category: 'faq', title: 'ok', content: 'ok' },
+    });
+    expect(domainErr.statusCode).toBe(422);
+    expect(domainErr.json()).toEqual({ detail: 'custom_domain_violation' });
+
+    const unconfiguredPlatform = await app.inject({
+      method: 'POST',
+      url: '/api/admin/platforms/qq/control',
+      headers: { 'x-api-key': 'admin-key' },
+      payload: { enabled: true },
+    });
+    expect(unconfiguredPlatform.statusCode).toBe(409);
+    expect(unconfiguredPlatform.json()).toEqual({ detail: 'platform_not_configured' });
+
+    await app.close();
+  });
+
+  it('enforces bounded sliding-window rate limits across login, companion actions, comment ingress, and gateway publish', async () => {
+    process.env.RATE_LIMIT_ADMIN_LOGIN_MAX = '2';
+    process.env.RATE_LIMIT_COMPANION_ACTIONS_MAX = '2';
+    process.env.RATE_LIMIT_EVENTS_COMMENT_MAX = '2';
+    process.env.RATE_LIMIT_GATEWAY_PUBLISH_MAX = '2';
+
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({
+          apiKey: 'admin-key',
+          publicCompanionActionsEnabled: true,
+        }),
+        recordCompanionAction: async ({ action }) => ({ ok: true, action, item_key: 'k' }),
+        ingestCommentEvent: async ({ event }) => ({ ok: true, comment_id: event.comment_id, trace_id: 't' }),
+      }),
+    );
+
+    const targets = [
+      { url: '/api/admin/session/login', payload: { api_key: 'wrong' } },
+      { url: '/companion/actions', payload: { action: 'pat' } },
+      { url: '/events/comment', payload: { comment_id: 'c-1', content: 'hi' } },
+      { url: '/gateway/publish', payload: { comment_id: 'c-1', reply_text: 'yo' } },
+    ];
+
+    for (const target of targets) {
+      const first = await app.inject({ method: 'POST', url: target.url, payload: target.payload });
+      const second = await app.inject({ method: 'POST', url: target.url, payload: target.payload });
+      const third = await app.inject({ method: 'POST', url: target.url, payload: target.payload });
+
+      expect(first.statusCode).not.toBe(429);
+      expect(second.statusCode).not.toBe(429);
+      expect(third.statusCode).toBe(429);
+      expect(third.json()).toEqual({ detail: 'rate_limited' });
+      expect(Number(third.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    }
+
+    resetFastifyRateLimiters();
+    const afterReset = await app.inject({
+      method: 'POST',
+      url: '/companion/actions',
+      payload: { action: 'pat' },
+    });
+    expect(afterReset.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('honors overrides.getCompanionStateV2 on /companion/state-v2, /api/admin/pet/overview, and /readiness', async () => {
+    const customV2: CompanionStateV2 = {
+      version: 'v2',
+      snapshot: {
+        profile: { petName: 'OverrideMochi', species: 'test-cat', archetype: 'tester' },
+        relationship: { level: 'Bonded', note: 'Custom override state' },
+        progress: { stage: 'bonded', progressLabel: 'Bonded loop', nextMilestone: null },
+        needs: [{ key: 'energy', label: 'Energy', value: '99%', trend: 'up' }],
+        proactiveSignals: [],
+      },
+      companion: {
+        petName: 'OverrideMochi',
+        statusLine: 'Override active',
+        loopMode: 'Custom test mode',
+        lastCheckIn: '2026-12-25T00:00:00.000Z',
+        adapterLabel: 'Override adapter',
+        loopHint: 'Hint',
+        mood: { label: 'Brightened', note: 'Custom mood note' },
+        memoryTitle: 'Memory',
+        memorySummary: 'Summary',
+        vitals: [{ label: 'Energy', value: '99%' }],
+        recentSignals: [],
+        recentInteractions: [],
+      },
+    };
+    const getCompanionStateV2 = vi.fn(async () => customV2);
+    const app = createServer(
+      buildDeps({
+        settings: buildSettings({ apiKey: 'admin-key' }),
+        getCompanionStateV2,
+      }),
+    );
+
+    const publicV2 = await app.inject({ method: 'GET', url: '/companion/state-v2' });
+    const adminOverview = await app.inject({
+      method: 'GET',
+      url: '/api/admin/pet/overview',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+    const readiness = await app.inject({
+      method: 'GET',
+      url: '/readiness',
+      headers: { 'x-api-key': 'admin-key' },
+    });
+
+    expect(publicV2.statusCode).toBe(200);
+    expect(publicV2.json().snapshot.profile.petName).toBe('OverrideMochi');
+    expect(adminOverview.statusCode).toBe(200);
+    expect(adminOverview.json().item.snapshot.profile.petName).toBe('OverrideMochi');
+    expect(readiness.statusCode).toBe(200);
+    expect(getCompanionStateV2).toHaveBeenCalledTimes(3);
 
     await app.close();
   });

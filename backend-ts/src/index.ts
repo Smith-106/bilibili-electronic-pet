@@ -1,17 +1,19 @@
 import type { FastifyInstance } from 'fastify';
 import { createServer } from './main.js';
 import { disconnectPrisma } from './lib/prisma.js';
-import { parseEnvInt } from './lib/env-parse.js';
+import { MAX_INTERVAL_SECONDS, parseEnvInt } from './lib/env-parse.js';
 import { createLogger } from './lib/logger.js';
 import { closeSharedRuntimeState } from './lib/shared-runtime-state.js';
 import { hydratePlatformControlStateFromSharedStore } from './platforms/control-state.js';
 import { isEncryptionAvailable } from './services/credential-crypto.js';
-
-const log = createLogger('server');
 import { rebuildBackoffFromDb } from './services/backoff-decision.js';
 import { drainObservabilityBuffer } from './services/observability.js';
 import { probeBilibiliAuthScheduler } from './services/probe-scheduler.js';
+import { setStageReadyResolver } from './services/publisher.js';
+import { threeLayerFlagsAllOn } from './services/three-layer-flags.js';
 import { closeCommentEventQueue } from './server/comment-ingest.js';
+
+const log = createLogger('server');
 
 // ── 全局错误防护：防止未捕获异常导致进程静默崩溃 ──
 process.on('unhandledRejection', (reason) => {
@@ -27,38 +29,81 @@ let shuttingDown = false;
 let activeApp: FastifyInstance | null = null;
 let probeTimer: ReturnType<typeof setInterval> | null = null;
 
+function resolveShutdownDrainTimeoutMs(): number {
+  return parseEnvInt(process.env.SHUTDOWN_DRAIN_TIMEOUT_MS, 10_000, 100, 60_000);
+}
+
+async function runBoundedShutdownStep(
+  task: Promise<unknown>,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<void> {
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<'timeout'>((resolve) => {
+    timeoutId = setTimeout(() => {
+      onTimeout?.();
+      resolve('timeout');
+    }, timeoutMs);
+    if (typeof timeoutId.unref === 'function') {
+      timeoutId.unref();
+    }
+  });
+  try {
+    await Promise.race([task, timeoutPromise]);
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
 async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  log.info(`[server] Received ${signal}, shutting down gracefully...`, { signal });
+  const drainTimeoutMs = resolveShutdownDrainTimeoutMs();
+  log.info(`[server] Received ${signal}, shutting down gracefully...`, {
+    signal,
+    drain_timeout_ms: drainTimeoutMs,
+  });
   if (probeTimer) {
     clearInterval(probeTimer);
     probeTimer = null;
   }
-  if (activeApp && typeof activeApp.close === 'function') {
-    try {
-      await activeApp.close();
-    } catch (error) {
-      log.error('[server] Error closing Fastify server', error);
+  if (activeApp) {
+    const rawServer = activeApp.server as
+      | { closeIdleConnections?: () => void; closeAllConnections?: () => void }
+      | undefined;
+    rawServer?.closeIdleConnections?.();
+    if (typeof activeApp.close === 'function') {
+      try {
+        await runBoundedShutdownStep(activeApp.close(), drainTimeoutMs, () => {
+          log.warn('[server] Fastify close timed out, forcing remaining connections closed', {
+            timeout_ms: drainTimeoutMs,
+          });
+          rawServer?.closeAllConnections?.();
+        });
+      } catch (error) {
+        log.error('[server] Error closing Fastify server', error);
+      }
     }
   }
   try {
-    await closeCommentEventQueue();
+    await runBoundedShutdownStep(closeCommentEventQueue(), drainTimeoutMs);
   } catch (error) {
     log.error('[server] Error closing comment event queue', error);
   }
   try {
-    await drainObservabilityBuffer();
+    await runBoundedShutdownStep(drainObservabilityBuffer(), drainTimeoutMs);
   } catch (error) {
     log.error('[server] Error flushing observability buffer', error);
   }
   try {
-    await closeSharedRuntimeState();
+    await runBoundedShutdownStep(closeSharedRuntimeState(), drainTimeoutMs);
   } catch (error) {
     log.error('[server] Error closing shared runtime state', error);
   }
   try {
-    await disconnectPrisma();
+    await runBoundedShutdownStep(disconnectPrisma(), drainTimeoutMs);
     log.info('[server] Prisma disconnected successfully');
   } catch (error) {
     log.error('[server] Error disconnecting Prisma', error);
@@ -73,6 +118,10 @@ async function start(): Promise<void> {
     log.error('[boot] CREDENTIAL_ENCRYPTION_KEY not configured');
     process.exit(1);
   }
+
+  // W0-02 Gateway parity: register stage-ready resolver on API/Gateway startup (mirrors worker-main.ts)
+  // so Gateway real_publish stage gate evaluates STAGE_REAL_PUBLISH_READY && threeLayerFlagsAllOn().
+  setStageReadyResolver(() => process.env.STAGE_REAL_PUBLISH_READY === 'true' && threeLayerFlagsAllOn());
 
   const app = createServer();
   activeApp = app;
@@ -101,7 +150,12 @@ async function start(): Promise<void> {
   // Schedule probeBilibiliAuthScheduler in the API server too (mirrors worker-main.ts) so
   // each process maintains its own probe state. unref() keeps the timer from holding the
   // event loop open on its own.
-  const probeIntervalSeconds = parseEnvInt(process.env.PROBE_AUTH_INTERVAL_SECONDS, 3600, 10, 86400);
+  const probeIntervalSeconds = parseEnvInt(
+    process.env.PROBE_AUTH_INTERVAL_SECONDS,
+    3600,
+    10,
+    Math.min(86400, MAX_INTERVAL_SECONDS),
+  );
   probeTimer = setInterval(() => {
     void probeBilibiliAuthScheduler().catch((error) => {
       log.error('probe_scheduler_failed', error);

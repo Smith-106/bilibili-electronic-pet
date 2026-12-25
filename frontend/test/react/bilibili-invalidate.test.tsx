@@ -15,6 +15,7 @@ const mockApi = vi.hoisted(() => ({
 
 vi.mock('@/lib/admin-api', () => ({
   createAdminApi: () => mockApi,
+  logoutAdminSession: vi.fn().mockResolvedValue({ ok: true }),
 }))
 
 vi.mock('sonner', () => ({

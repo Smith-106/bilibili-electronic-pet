@@ -535,7 +535,7 @@ describe('qq sidecar server', () => {
 
     const wordingResponse = await app.inject({ method: 'POST', url: '/publish', payload });
     expect(wordingResponse.statusCode).toBe(502);
-    expect(wordingResponse.json()).toEqual({ published: false, reason: 'permission denied' });
+    expect(wordingResponse.json()).toEqual({ published: false, reason: 'onebot_retcode_100' });
 
     const retcodeResponse = await app.inject({ method: 'POST', url: '/publish', payload });
     expect(retcodeResponse.statusCode).toBe(502);
@@ -547,9 +547,55 @@ describe('qq sidecar server', () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       'http://127.0.0.1:3000/send_group_msg',
-      expect.objectContaining({ method: 'POST' }),
+      expect.objectContaining({ method: 'POST', redirect: 'error' }),
     );
     await app.close();
+  });
+
+  it('fails closed on non-JSON HTTP 200 and blocks unsafe cloud-metadata OneBot URLs', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error('html_error_page');
+      },
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payload = {
+      platform: 'qq',
+      comment_id: 'message-guard-1',
+      container_id: 'group-42',
+      reply_text: 'reply text',
+      force_publish: false,
+      trace_id: 'trace-guard-1',
+    };
+
+    const app = createServer({
+      QQ_DRIVER_MODE: 'onebot_http',
+      QQ_ONEBOT_URL: 'http://127.0.0.1:3000',
+    });
+    const invalidJsonResp = await app.inject({ method: 'POST', url: '/publish', payload });
+    expect(invalidJsonResp.statusCode).toBe(502);
+    expect(invalidJsonResp.json()).toEqual({
+      published: false,
+      reason: 'upstream_invalid_response',
+    });
+    await app.close();
+
+    fetchMock.mockClear();
+    const ssrfApp = createServer({
+      QQ_DRIVER_MODE: 'onebot_http',
+      QQ_ONEBOT_URL: 'http://169.254.169.254/latest/meta-data',
+    });
+    const ssrfResp = await ssrfApp.inject({ method: 'POST', url: '/publish', payload });
+    expect(ssrfResp.statusCode).toBe(502);
+    expect(ssrfResp.json()).toEqual({
+      published: false,
+      reason: 'unsafe_upstream_url',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    await ssrfApp.close();
   });
 
   it('uses OneBot JSON parse fallback and default retcode status handling', async () => {
@@ -636,6 +682,166 @@ describe('qq sidecar server', () => {
 
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({ published: false, reason: 'sidecar_auth_unconfigured' });
+    await app.close();
+  });
+
+  it('rejects mock driver mode in production even with a valid bearer token', async () => {
+    const app = createServer({
+      NODE_ENV: 'production',
+      QQ_SIDECAR_TOKEN: 'secret-token',
+      QQ_DRIVER_MODE: 'mock',
+    });
+    const healthz = await app.inject({ method: 'GET', url: '/healthz' });
+    expect(healthz.statusCode).toBe(200);
+    expect(healthz.json()).toMatchObject({ ok: true, service: 'qq-sidecar', mode: 'mock' });
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer secret-token' },
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-1',
+        reply_text: 'reply text',
+        force_publish: false,
+        trace_id: 'trace-qq-prod-mock-1',
+      },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      published: false,
+      reason: 'mock_mode_forbidden_in_production',
+    });
+    await app.close();
+  });
+
+  it('rejects negative OneBot retcode values even when status is ok or omitted', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ status: 'ok', retcode: -1 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ retcode: -100, wording: 'negative failure' }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const app = createServer({
+      QQ_DRIVER_MODE: 'onebot_http',
+      QQ_ONEBOT_URL: 'http://127.0.0.1:3000',
+    });
+    const payload = {
+      platform: 'qq',
+      comment_id: 'message-neg-1',
+      routing_metadata: { chat_type: 'group', group_id: 'group-88' },
+      reply_text: 'reply text',
+      force_publish: false,
+      trace_id: 'trace-qq-neg-1',
+    };
+
+    const negOneResp = await app.inject({ method: 'POST', url: '/publish', payload });
+    expect(negOneResp.statusCode).toBe(502);
+    expect(negOneResp.json()).toEqual({ published: false, reason: 'onebot_retcode_-1' });
+
+    const negHundredResp = await app.inject({ method: 'POST', url: '/publish', payload });
+    expect(negHundredResp.statusCode).toBe(502);
+    expect(negHundredResp.json()).toEqual({ published: false, reason: 'onebot_retcode_-100' });
+    await app.close();
+  });
+
+  it('returns 400 validation error when chat_type is group without group_id instead of falling back to private message', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: 'ok', retcode: 0 }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const app = createServer({
+      QQ_DRIVER_MODE: 'onebot_http',
+      QQ_ONEBOT_URL: 'http://127.0.0.1:3000',
+    });
+
+    const missingGroupResp = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-grp-1',
+        routing_metadata: {
+          chat_type: 'group',
+          user_id: 'user-8',
+        },
+        reply_text: 'group only reply',
+        force_publish: false,
+        trace_id: 'trace-qq-grp-1',
+      },
+    });
+    expect(missingGroupResp.statusCode).toBe(400);
+    expect(missingGroupResp.json()).toEqual({ published: false, reason: 'invalid_payload' });
+
+    const blankGroupResp = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-grp-2',
+        routing_metadata: {
+          chat_type: 'group',
+          group_id: '   ',
+          user_id: 'user-8',
+        },
+        reply_text: 'group only reply',
+        force_publish: false,
+        trace_id: 'trace-qq-grp-2',
+      },
+    });
+    expect(blankGroupResp.statusCode).toBe(400);
+    expect(blankGroupResp.json()).toEqual({ published: false, reason: 'invalid_payload' });
+
+    const missingPrivateUserResp = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-priv-1',
+        container_id: 'group-42',
+        routing_metadata: {
+          chat_type: 'private',
+        },
+        reply_text: 'private only reply',
+        force_publish: false,
+        trace_id: 'trace-qq-priv-1',
+      },
+    });
+    expect(missingPrivateUserResp.statusCode).toBe(502);
+    expect(missingPrivateUserResp.json()).toEqual({
+      published: false,
+      reason: 'unsupported_target',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const implicitPrivateResp = await app.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'qq',
+        comment_id: 'message-priv-2',
+        routing_metadata: {
+          user_id: 'user-9',
+        },
+        reply_text: 'implicit private reply',
+        force_publish: false,
+        trace_id: 'trace-qq-priv-2',
+      },
+    });
+    expect(implicitPrivateResp.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:3000/send_private_msg',
+      expect.objectContaining({ method: 'POST' }),
+    );
     await app.close();
   });
 

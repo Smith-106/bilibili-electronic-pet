@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  assertSafeSidecarUrl,
   createSidecarServer,
   hasText,
   isAuthorizedBearer,
@@ -9,6 +10,8 @@ import {
   publishViaWebhookProxy,
   resolveListenPort,
   resolveUpstreamTimeoutSeconds,
+  SAFE_SIDECAR_ERROR_REASONS,
+  sanitizeSidecarReason,
   startSidecarService,
 } from '../src/index.js';
 
@@ -98,6 +101,10 @@ describe('sidecar-kit helpers', () => {
       custom_flag: true,
     });
 
+    const healthz = await app.inject({ method: 'GET', url: '/healthz' });
+    expect(healthz.statusCode).toBe(200);
+    expect(healthz.json()).toEqual(health.json());
+
     const unauth = await app.inject({
       method: 'POST',
       url: '/publish',
@@ -148,6 +155,56 @@ describe('sidecar-kit helpers', () => {
     expect(prodResp.json()).toEqual({ published: false, reason: 'sidecar_auth_unconfigured' });
     await prodFailClosed.close();
 
+    const prodMockForbidden = createTestServer(
+      { NODE_ENV: 'production', DEMO_SIDECAR_TOKEN: 'secret-token' },
+      'mock',
+    );
+    const prodMockResp = await prodMockForbidden.inject({
+      method: 'POST',
+      url: '/publish',
+      headers: { authorization: 'Bearer secret-token' },
+      payload: {
+        platform: 'demo',
+        comment_id: 'c1',
+        reply_text: 'hello',
+        force_publish: false,
+        trace_id: 'trace-prod-mock',
+      },
+    });
+    expect(prodMockResp.statusCode).toBe(503);
+    expect(prodMockResp.json()).toEqual({
+      published: false,
+      reason: 'mock_mode_forbidden_in_production',
+    });
+    await prodMockForbidden.close();
+
+    const customInvalidApp = createSidecarServer({
+      fastifyFactory: Fastify,
+      serviceName: 'demo-sidecar',
+      platform: 'demo',
+      mode: 'custom',
+      env: {},
+      tokenEnvKey: 'DEMO_SIDECAR_TOKEN',
+      upstreamUrlEnvKey: 'DEMO_UPSTREAM_URL',
+      upstreamTokenEnvKey: 'DEMO_UPSTREAM_TOKEN',
+      upstreamTimeoutEnvKey: 'DEMO_UPSTREAM_TIMEOUT_SECONDS',
+      publishHandler: async () => ({ published: false, reason: 'invalid_payload' }),
+    });
+    const customInvalidResp = await customInvalidApp.inject({
+      method: 'POST',
+      url: '/publish',
+      payload: {
+        platform: 'demo',
+        comment_id: 'c1',
+        reply_text: 'hello',
+        force_publish: false,
+        trace_id: 'trace-custom-invalid',
+      },
+    });
+    expect(customInvalidResp.statusCode).toBe(400);
+    expect(customInvalidResp.json()).toEqual({ published: false, reason: 'invalid_payload' });
+    await customInvalidApp.close();
+
     const customApp = createSidecarServer({
       fastifyFactory: Fastify,
       serviceName: 'demo-sidecar',
@@ -175,25 +232,79 @@ describe('sidecar-kit helpers', () => {
     await customApp.close();
   });
 
-  it('handles webhook proxy success, failure, non-json errors, auth errors, and network throws', async () => {
+  it('validates sidecar outbound URLs against SSRF and sanitizes upstream reasons', () => {
+    expect(assertSafeSidecarUrl('https://upstream.example.test/publish').href).toBe(
+      'https://upstream.example.test/publish',
+    );
+    expect(assertSafeSidecarUrl('http://127.0.0.1:3000/send_group_msg').hostname).toBe('127.0.0.1');
+    expect(assertSafeSidecarUrl('http://[::1]:3000/send_group_msg').hostname).toBe('[::1]');
+    expect(assertSafeSidecarUrl('http://[::ffff:127.0.0.1]:3000/hook').protocol).toBe('http:');
+
+    for (const badUrl of [
+      'not-a-url',
+      'file:///etc/passwd',
+      'ftp://example.test/file',
+      'http://169.254.169.254/latest/meta-data',
+      'http://169.254.170.2/v2/credentials',
+      'http://100.100.100.200/latest/meta-data',
+      'http://0.0.0.0:8080/publish',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://[fd00:ec2::254]/latest/meta-data',
+      'http://[fe80::1]/publish',
+      'http://[::]/publish',
+      'http://[::ffff:169.254.169.254]/latest/meta-data',
+      'http://[::ffff:a9fe:a9fe]/latest/meta-data',
+    ]) {
+      expect(() => assertSafeSidecarUrl(badUrl)).toThrow();
+    }
+
+    expect(sanitizeSidecarReason(null, 'fallback')).toBe('fallback');
+    expect(sanitizeSidecarReason('   ', 'fallback')).toBe('fallback');
+    expect(sanitizeSidecarReason('SQLSTATE[28000] secret', 'fallback')).toBe('fallback');
+    expect(sanitizeSidecarReason('  upstream_publish_ok  ', 'fallback')).toBe('upstream_publish_ok');
+    expect(
+      sanitizeSidecarReason('sidecar_publish_ok', 'upstream_500', SAFE_SIDECAR_ERROR_REASONS),
+    ).toBe('upstream_500');
+  });
+
+  it('handles webhook proxy success, failure, non-json errors, auth errors, SSRF blocks, and network throws', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
         ok: true,
+        status: 200,
         json: async () => ({
           published: true,
-          reason: 'ok_custom',
+          reason: 'upstream_publish_ok',
           published_at: '2026-12-09T00:00:00.000Z',
         }),
       })
       .mockResolvedValueOnce({
         ok: true,
+        status: 200,
         json: async () => ({ published: false }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new Error('html_login_page');
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ['not', 'an', 'object'],
       })
       .mockResolvedValueOnce({
         ok: false,
         status: 503,
-        json: async () => ({ reason: 'busy' }),
+        json: async () => ({ reason: 'upstream_busy' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        json: async () => ({ reason: 'SQLSTATE[28000] raw internal message' }),
       })
       .mockResolvedValueOnce({
         ok: false,
@@ -226,6 +337,19 @@ describe('sidecar-kit helpers', () => {
       await publishViaWebhookProxy(
         payload,
         {
+          upstreamUrl: 'http://169.254.169.254/latest/meta-data',
+          timeoutSeconds: 15,
+          failureLogEvent: 'demo_failed',
+        },
+        log,
+      ),
+    ).toEqual({ published: false, reason: 'unsafe_upstream_url' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    expect(
+      await publishViaWebhookProxy(
+        payload,
+        {
           upstreamUrl: 'https://example.test/publish',
           upstreamToken: 'tok',
           timeoutSeconds: 15,
@@ -235,9 +359,13 @@ describe('sidecar-kit helpers', () => {
       ),
     ).toEqual({
       published: true,
-      reason: 'ok_custom',
+      reason: 'upstream_publish_ok',
       published_at: '2026-12-09T00:00:00.000Z',
     });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://example.test/publish',
+      expect.objectContaining({ redirect: 'error' }),
+    );
 
     const falsePub = await publishViaWebhookProxy(
       payload,
@@ -248,7 +376,7 @@ describe('sidecar-kit helpers', () => {
       },
       log,
     );
-    expect(falsePub).toMatchObject({ published: false, reason: 'sidecar_publish_ok' });
+    expect(falsePub).toMatchObject({ published: false, reason: 'upstream_rejected' });
     expect(falsePub.published_at).toEqual(expect.any(String));
 
     expect(
@@ -261,7 +389,43 @@ describe('sidecar-kit helpers', () => {
         },
         log,
       ),
-    ).toEqual({ published: false, reason: 'busy' });
+    ).toEqual({ published: false, reason: 'upstream_invalid_response' });
+
+    expect(
+      await publishViaWebhookProxy(
+        payload,
+        {
+          upstreamUrl: 'https://example.test/publish',
+          timeoutSeconds: 15,
+          failureLogEvent: 'demo_failed',
+        },
+        log,
+      ),
+    ).toEqual({ published: false, reason: 'upstream_invalid_response' });
+
+    expect(
+      await publishViaWebhookProxy(
+        payload,
+        {
+          upstreamUrl: 'https://example.test/publish',
+          timeoutSeconds: 15,
+          failureLogEvent: 'demo_failed',
+        },
+        log,
+      ),
+    ).toEqual({ published: false, reason: 'upstream_busy' });
+
+    expect(
+      await publishViaWebhookProxy(
+        payload,
+        {
+          upstreamUrl: 'https://example.test/publish',
+          timeoutSeconds: 15,
+          failureLogEvent: 'demo_failed',
+        },
+        log,
+      ),
+    ).toEqual({ published: false, reason: 'upstream_503' });
 
     expect(
       await publishViaWebhookProxy(
@@ -296,6 +460,7 @@ describe('sidecar-kit helpers', () => {
     fetchMock
       .mockResolvedValueOnce({
         ok: true,
+        status: 200,
         json: async () => ({ published: true }),
       })
       .mockResolvedValueOnce({
@@ -315,6 +480,7 @@ describe('sidecar-kit helpers', () => {
       payload,
     });
     expect(errResp.statusCode).toBe(502);
+    expect(errResp.json()).toEqual({ published: false, reason: 'upstream_503' });
     await webhookServer.close();
   });
 

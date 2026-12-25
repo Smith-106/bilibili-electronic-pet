@@ -1,3 +1,4 @@
+import { UnrecoverableError } from 'bullmq';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -15,11 +16,13 @@ import {
 } from '../src/workers/worker-config.js';
 
 describe('worker error classification', () => {
-  it('creates non-retryable worker error', () => {
+  it('creates non-retryable worker error extending BullMQ UnrecoverableError', () => {
     const error = new NonRetryableWorkerError('input invalid');
     expect(error.name).toBe('NonRetryableWorkerError');
     expect(error.message).toBe('input invalid');
     expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(UnrecoverableError);
+    expect(error).toBeInstanceOf(NonRetryableWorkerError);
   });
 
   it('creates retryable worker error', () => {

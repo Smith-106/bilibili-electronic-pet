@@ -7,12 +7,26 @@
  */
 
 import { readFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ── Defaults (matching Python) ────────────────────────────
 
 const DEFAULT_ACTION_POOL = ['(轻轻靠近)', '(小声嘟囔)', '(抬头认真看)'];
-const DEFAULT_SKIP_KEYWORDS = ['广告', 'vx', '加群', '私聊', '兼职', '刷单'];
+const DEFAULT_SKIP_KEYWORDS = [
+  '广告',
+  'vx',
+  '加群',
+  '私聊',
+  '兼职',
+  '刷单',
+  '刷粉',
+  '代刷',
+  '引流',
+  '私聊领',
+  '免费领',
+  '扫码',
+];
 const DEFAULT_BANNED_WORDS = ['仇恨', '去死', '手机号', '身份证'];
 
 export type PromptLengthMode = 'short' | 'medium' | 'long' | 'extra_long';
@@ -95,15 +109,26 @@ function parseSimpleYaml(text: string): Record<string, unknown> {
 
 let cachedConfig: Record<string, unknown> | null = null;
 
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+
 function findProjectRoot(): string {
-  // Try env var first
+  // Try env var first (preserves test overrides and explicit deployment roots)
   const envRoot = process.env.PROJECT_ROOT;
   if (envRoot) return envRoot;
 
-  // Try relative to dist/ or src/
+  // Try cwd and parent of cwd (covers repo root, Docker /app, and backend-ts/ cwd)
   const cwd = process.cwd();
   if (existsSync(resolve(cwd, 'config/prompt_doro.yaml'))) return cwd;
   if (existsSync(resolve(cwd, '../config/prompt_doro.yaml'))) return resolve(cwd, '..');
+
+  // Fallback relative to this module (handles Docker /app/dist/services -> /app
+  // and repo <root>/backend-ts/{src,dist}/services -> <root> even under arbitrary cwd)
+  const dockerAppRoot = resolve(MODULE_DIR, '../..');
+  if (existsSync(resolve(dockerAppRoot, 'config/prompt_doro.yaml'))) return dockerAppRoot;
+
+  const repoRoot = resolve(MODULE_DIR, '../../..');
+  if (existsSync(resolve(repoRoot, 'config/prompt_doro.yaml'))) return repoRoot;
+
   return cwd;
 }
 

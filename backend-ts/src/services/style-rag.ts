@@ -26,27 +26,21 @@
  */
 
 import type { SpeakingStyle } from './three-layer-persona.js';
+import { tokenizeCjk } from '../lib/cjk-tokenizer.js';
 
 // BM25 标准参数 (Robertson & Zaragoza, k1=1.5, b=0.75)
 const BM25_K1 = 1.5;
 const BM25_B = 0.75;
 
 // ============================================================
-// Tokenize (复用 consistency-metrics pattern)
+// Tokenize (共享 CJK unigram/bigram + Latin/digit 分词器)
 // ============================================================
 
 /**
- * 文本分词: 复用 consistency-metrics.tokenize pattern (lowercase + CJK/ASCII split).
- *
- * CJK caveat (TASK-006): MVP 无中文分词器, 按 CJK 字符级 + ASCII 词级混合 split.
- * 伪分词对 BM25 排序仍有效 (CJK 字符重叠即相关性信号).
+ * 文本分词: 复用共享 cjk-tokenizer (CJK unigram/bigram + Latin/digit word split).
  */
 export function tokenize(text: string): string[] {
-  if (typeof text !== 'string') return [];
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9一-龥]+/u)
-    .filter((t) => t.length > 0);
+  return tokenizeCjk(text);
 }
 
 // ============================================================

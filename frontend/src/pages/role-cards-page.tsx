@@ -37,6 +37,8 @@ type RoleCardRecord = RoleCard & {
   tone?: unknown
   constraints?: unknown
   enabled?: boolean
+  is_active?: boolean
+  active?: boolean
 }
 
 const emptyForm: CardFormData = {
@@ -53,12 +55,45 @@ type PendingAction = 'save' | 'activate' | 'disable' | null
 
 function serializeTextField(value: unknown): string {
   if (value == null || value === '') return ''
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2)
+      } catch {
+        return value
+      }
+    }
+    return value
+  }
   try {
     return JSON.stringify(value, null, 2)
   } catch {
     return String(value)
   }
+}
+
+function parseToneInput(raw: string): { ok: true; value: string | Record<string, unknown> } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: true, value: '' }
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return { ok: false, error: 'Tone JSON 必须为对象格式（例如 {"core_traits": ...}）' }
+      }
+      return { ok: true, value: parsed as Record<string, unknown> }
+    } catch {
+      return { ok: false, error: 'Tone JSON 格式无效，请检查括号、逗号与引号' }
+    }
+  }
+  return { ok: true, value: trimmed }
+}
+
+function isRoleCardActive(card: RoleCardRecord | null): boolean {
+  return Boolean(card && (card.is_active ?? card.active))
 }
 
 function cardToForm(card: RoleCardRecord | null): CardFormData {
@@ -68,7 +103,7 @@ function cardToForm(card: RoleCardRecord | null): CardFormData {
     name: card.name || '',
     description: card.description || '',
     system_prompt: card.system_prompt || '',
-    tone: typeof card.tone === 'string' ? card.tone : serializeTextField(card.tone),
+    tone: serializeTextField(card.tone),
     constraints: serializeTextField(card.constraints),
   }
 }
@@ -157,10 +192,20 @@ export function RoleCardsPage() {
     setForm((prev) => ({ ...prev, [field]: value }))
   }
 
+  const toneValidation = useMemo(() => parseToneInput(form.tone), [form.tone])
+  const toneError = toneValidation.ok ? '' : toneValidation.error
+  const currentCardActive = isRoleCardActive(originalData)
+
   async function handleSave() {
     const trimmedKey = form.key.trim()
     if (!trimmedKey) {
       toast.warning('Key 不能为空')
+      return
+    }
+
+    const parsedTone = parseToneInput(form.tone)
+    if (!parsedTone.ok) {
+      toast.warning(parsedTone.error)
       return
     }
 
@@ -169,7 +214,7 @@ export function RoleCardsPage() {
       name: form.name.trim(),
       description: form.description.trim(),
       system_prompt: form.system_prompt.trim(),
-      tone: form.tone.trim(),
+      tone: parsedTone.value,
     }
     const rawConstraints = form.constraints.trim()
     if (!rawConstraints) {
@@ -271,7 +316,7 @@ export function RoleCardsPage() {
               <SelectItem value="__new__">-- 新建 --</SelectItem>
               {cards.map((c) => (
                 <SelectItem key={c.key} value={String(c.key)}>
-                  {c.name || c.key}{c.enabled === false ? ' (禁用)' : ''}
+                  {c.name || c.key}{isRoleCardActive(c) ? ' (当前生效)' : ''}{c.enabled === false ? ' (禁用)' : ''}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -299,6 +344,16 @@ export function RoleCardsPage() {
         <div className="space-y-4 rounded-xl border bg-card p-6 shadow-(--shadow-card)">
           <h2 className="flex flex-wrap items-center gap-2 text-lg font-semibold">
             <span>{originalData ? `编辑: ${originalData.name || originalData.key}` : '新建角色卡'}</span>
+            {currentCardActive && (
+              <span className="rounded-full bg-badge-success-bg px-2 py-0.5 text-xs font-medium text-badge-success-fg">
+                当前生效
+              </span>
+            )}
+            {originalData?.enabled === false && (
+              <span className="rounded-full bg-badge-muted-bg px-2 py-0.5 text-xs font-medium text-badge-muted-fg">
+                已禁用
+              </span>
+            )}
             {dirty && (
               <span className="text-sm font-normal text-warning" role="status">· 未保存</span>
             )}
@@ -345,13 +400,22 @@ export function RoleCardsPage() {
             />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="rc-tone">语气 (Tone)</Label>
-            <Input
+            <Label htmlFor="rc-tone">语气 / 三层人格配置 (Tone)</Label>
+            <Textarea
               id="rc-tone"
-              placeholder="例: friendly, witty"
+              rows={4}
+              placeholder='语气描述（如 friendly, witty）或 JSON 对象（如 {"core_traits": ...}）'
               value={form.tone}
               onChange={(e) => updateField('tone', e.target.value)}
+              aria-invalid={Boolean(toneError)}
+              aria-describedby={toneError ? 'rc-tone-error' : undefined}
+              className="font-mono text-sm"
             />
+            {toneError && (
+              <p id="rc-tone-error" role="alert" className="text-xs text-destructive">
+                {toneError}
+              </p>
+            )}
           </div>
           <div className="space-y-1">
             <Label htmlFor="rc-constraints">约束 (Constraints)</Label>
@@ -368,7 +432,7 @@ export function RoleCardsPage() {
               {pendingAction === 'save' && <Loader2 className="animate-spin" aria-hidden="true" />}
               {pendingAction === 'save' ? '保存中...' : '保存角色卡'}
             </Button>
-            {originalData && originalData.enabled === false && (
+            {originalData && !currentCardActive && (
               <Button variant="secondary" onClick={handleActivate} disabled={busy} aria-busy={pendingAction === 'activate'}>
                 {pendingAction === 'activate' && <Loader2 className="animate-spin" aria-hidden="true" />}
                 {pendingAction === 'activate' ? '激活中...' : '激活'}

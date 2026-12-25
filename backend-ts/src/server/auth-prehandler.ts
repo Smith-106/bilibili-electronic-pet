@@ -1,6 +1,10 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
-import { verifyAdminSessionToken } from './admin-auth.js';
+import {
+  verifyAdminSessionFromRequest,
+  verifyAdminSessionFromRequestAsync,
+  verifyAdminSessionToken,
+} from './admin-auth.js';
 import type { RuntimeSettings } from './contracts.js';
 import { isProductionRuntime } from './normalizers.js';
 import { timingSafeStringCompare } from '../lib/timing-safe-compare.js';
@@ -44,12 +48,7 @@ function recordAuthUnconfigured(gate: 'admin_auth' | 'comment_ingress_auth'): vo
  * 3) 若仅配置了 adminSessionSecret 而未配 apiKey → false（需走 session）；
  * 4) 生产环境两者均未配置 → fail-closed 返回 false；非生产开发/测试态两者均未配置 → true。
  */
-function isAdminRequestAuthenticated(request: FastifyRequest, settings: RuntimeSettings): boolean {
-  const providedSessionToken = getHeaderValue(request.headers['x-admin-session']).trim();
-  if (providedSessionToken && verifyAdminSessionToken(providedSessionToken, settings)) {
-    return true;
-  }
-
+function checkApiKeyAuthFallback(request: FastifyRequest, settings: RuntimeSettings): boolean {
   const expected = settings.apiKey.trim();
   const hasSessionSecret = String(settings.adminSessionSecret ?? '').trim().length > 0;
   if (!expected) {
@@ -63,11 +62,44 @@ function isAdminRequestAuthenticated(request: FastifyRequest, settings: RuntimeS
   return timingSafeStringCompare(provided, expected);
 }
 
+function isAdminRequestAuthenticated(request: FastifyRequest, settings: RuntimeSettings): boolean {
+  const sessionAuth = verifyAdminSessionFromRequest(request, settings);
+  if (sessionAuth.authenticated) {
+    return true;
+  }
+  return checkApiKeyAuthFallback(request, settings);
+}
+
+/**
+ * 异步管理员请求鉴权判定（校验 Redis 跨实例 session 吊销状态）。
+ */
+async function isAdminRequestAuthenticatedAsync(
+  request: FastifyRequest,
+  settings: RuntimeSettings,
+): Promise<boolean> {
+  const sessionAuth = await verifyAdminSessionFromRequestAsync(request, settings);
+  if (sessionAuth.authenticated) {
+    return true;
+  }
+  if (sessionAuth.reason === 'session_revoked' || sessionAuth.reason === 'csrf_check_failed') {
+    return false;
+  }
+  return checkApiKeyAuthFallback(request, settings);
+}
+
 /** Check x-api-key header; returns false and sends 401 on failure */
 function checkApiKey(request: FastifyRequest, reply: FastifyReply, settings: RuntimeSettings): boolean {
   const providedSessionToken = getHeaderValue(request.headers['x-admin-session']).trim();
   if (providedSessionToken && verifyAdminSessionToken(providedSessionToken, settings)) {
     return true;
+  }
+  const sessionAuth = verifyAdminSessionFromRequest(request, settings);
+  if (sessionAuth.authenticated) {
+    return true;
+  }
+  if (sessionAuth.reason === 'csrf_check_failed') {
+    void reply.code(403).send({ detail: 'csrf_rejected' });
+    return false;
   }
 
   const expected = settings.apiKey.trim();
@@ -119,4 +151,10 @@ function checkCommentIngressAuth(request: FastifyRequest, reply: FastifyReply, s
   return false;
 }
 
-export { checkApiKey, checkCommentIngressAuth, getHeaderValue, isAdminRequestAuthenticated };
+export {
+  checkApiKey,
+  checkCommentIngressAuth,
+  getHeaderValue,
+  isAdminRequestAuthenticated,
+  isAdminRequestAuthenticatedAsync,
+};

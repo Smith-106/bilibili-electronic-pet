@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { redactCompanionStateForPublic } from '../src/app/pet-core/service.js';
 import { buildDegradedCompanionState } from '../src/main.js';
 
 describe('companion degraded runtime state', () => {
@@ -27,5 +28,29 @@ describe('companion degraded runtime state', () => {
 
     expect(JSON.stringify(state).toLowerCase()).not.toContain('prototype');
     expect(JSON.stringify(state).toLowerCase()).not.toContain('fallback');
+  });
+
+  it('preserves degraded wording while stripping raw action note PII in public redaction', () => {
+    const degraded = buildDegradedCompanionState('sqlite_busy');
+    expect(redactCompanionStateForPublic(degraded)).toEqual(degraded);
+
+    const withNote = {
+      ...degraded,
+      mood: { label: 'Comforted', note: 'Pat recorded with note: private ticket #991' },
+      recentInteractions: [
+        {
+          kind: 'pat' as const,
+          title: 'Pat interaction',
+          detail: 'A gentle pat settled Mochi and raised the bond signal. Note: private ticket #991',
+          timestamp: '2026-04-12T00:00:00.000Z',
+          source: 'Memory',
+        },
+      ],
+    };
+    const redacted = redactCompanionStateForPublic(withNote);
+    expect(JSON.stringify(redacted)).not.toContain('private ticket #991');
+    expect(redacted.recentInteractions[0]?.detail).toBe(
+      'A gentle pat settled Mochi and raised the bond signal.',
+    );
   });
 });

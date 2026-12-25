@@ -238,4 +238,85 @@ describe('backend entrypoint', () => {
 
     process.exit = originalExit;
   });
+
+  it('registers setStageReadyResolver at startup so API/Gateway evaluates stage readiness (W0-02)', async () => {
+    const tracked = [
+      'STAGE_REAL_PUBLISH_READY',
+      'ANTIRISK_BACKOFF_ENABLED',
+      'TIMING_ENGINE_ENABLED',
+      'PASSIVE_RESPONSE_GATE_ENABLED',
+      'ANTIRISK_C_RATE_LIMIT_ENABLED',
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const key of tracked) {
+      saved.set(key, process.env[key]);
+      delete process.env[key];
+    }
+
+    try {
+      await import('../src/index.js');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const { isStageRealPublishReady, __resetStageReadyResolverForTest } = await import(
+        '../src/services/publisher-mode.js'
+      );
+
+      expect(isStageRealPublishReady()).toBe(false);
+      process.env.STAGE_REAL_PUBLISH_READY = 'true';
+      expect(isStageRealPublishReady()).toBe(true);
+      process.env.ANTIRISK_BACKOFF_ENABLED = 'false';
+      expect(isStageRealPublishReady()).toBe(false);
+
+      __resetStageReadyResolverForTest();
+    } finally {
+      for (const key of tracked) {
+        const previous = saved.get(key);
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      }
+    }
+  });
+
+  it('calls closeIdleConnections and enforces bounded SHUTDOWN_DRAIN_TIMEOUT_MS on hanging Fastify close (W1-02)', async () => {
+    const trackedEnvKeys = ['SHUTDOWN_DRAIN_TIMEOUT_MS'] as const;
+    const saved = Object.fromEntries(trackedEnvKeys.map((k) => [k, process.env[k]]));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const exitMock = vi.fn();
+    const originalExit = process.exit;
+    const closeIdleConnections = vi.fn();
+    const closeAllConnections = vi.fn();
+    const hangingClose = vi.fn(() => new Promise<void>(() => {}));
+
+    process.env.SHUTDOWN_DRAIN_TIMEOUT_MS = '100';
+    process.exit = exitMock as unknown as typeof process.exit;
+    createServerMock.mockReturnValueOnce({
+      listen: listenMock,
+      close: hangingClose,
+      server: { closeIdleConnections, closeAllConnections },
+    } as never);
+
+    try {
+      await import('../src/index.js');
+      await Promise.resolve();
+
+      process.emit('SIGTERM');
+      await new Promise((resolve) => setTimeout(resolve, 180));
+
+      expect(closeIdleConnections).toHaveBeenCalledOnce();
+      expect(hangingClose).toHaveBeenCalledOnce();
+      expect(closeAllConnections).toHaveBeenCalledOnce();
+      expect(disconnectPrismaMock).toHaveBeenCalled();
+      expect(exitMock).toHaveBeenCalledWith(0);
+    } finally {
+      process.exit = originalExit;
+      for (const key of trackedEnvKeys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
 });

@@ -68,6 +68,22 @@ describe('knowledge service coverage', () => {
     ).toBe('Knowledge Context:\nQ: How?\nA: Like this.\n\nAnswer only.\n\nCategory: persona\n');
     expect(buildKnowledgeContext([{ title: 'ignored' }] as never)).toBe('');
   });
+
+  it('recalls multi-term CJK knowledge candidates, deduplicates, and reranks by overlap (W2-01)', async () => {
+    dbSearchKnowledgeMock
+      .mockResolvedValueOnce([{ id: 1, question: '默认回答', answer: '普通回复' }])
+      .mockResolvedValueOnce([
+        { id: 1, question: '默认回答', answer: '普通回复' },
+        { id: 2, question: '桌面宠物养成攻略', answer: '介绍哔哩哔哩宠物喂养与互动规则' },
+      ])
+      .mockResolvedValue([]);
+
+    const results = await searchKnowledge('哔哩哔哩宠物喂养互动');
+
+    expect(dbSearchKnowledgeMock.mock.calls.length).toBeGreaterThan(1);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toMatchObject({ id: 2 });
+  });
 });
 
 describe('generator service coverage', () => {

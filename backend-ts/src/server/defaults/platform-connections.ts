@@ -1,6 +1,7 @@
 import { getPlatformControlState, setPlatformControlState } from '../../platforms/control-state.js';
 import { listPlatformAdapters, resolvePlatformAdapter } from '../../platforms/registry.js';
 import { ensureTraceId, recordObservabilityEvent } from '../../services/observability.js';
+import { DomainHttpError } from '../../lib/domain-errors.js';
 import { createLogger } from '../../lib/logger.js';
 import type { PlatformName, PlatformConnectionSnapshot, RuntimeSettings } from '../contracts.js';
 
@@ -102,7 +103,7 @@ export function defaultUpdatePlatformConnectionControl(
   const adapter = resolvePlatformAdapter(input.platform);
   const baseEnabled = adapter.isEnabled(settings);
   if (!baseEnabled && input.enabled) {
-    throw new Error('platform_not_configured');
+    throw new DomainHttpError(409, 'platform_not_configured', 'PLATFORM_NOT_CONFIGURED');
   }
 
   setPlatformControlState(input.platform, { enabled: input.enabled });

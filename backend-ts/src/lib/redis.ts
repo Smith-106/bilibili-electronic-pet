@@ -1,7 +1,7 @@
 import { Redis } from 'ioredis';
 
 import type { ConnectionStatus } from '../domain/contracts/runtime.js';
-import { buildRedisConnectionConfig } from './redis-config.js';
+import { buildRedisProbeConnectionConfig } from './redis-config.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('redis');
@@ -14,9 +14,12 @@ const log = createLogger('redis');
  */
 export async function checkRedisConnection(): Promise<ConnectionStatus> {
   const redis = new Redis({
-    ...buildRedisConnectionConfig(),
+    ...buildRedisProbeConnectionConfig(),
     lazyConnect: true,
     connectTimeout: 1000,
+  });
+  redis.on('error', () => {
+    // Prevent unhandled EventEmitter 'error' crashes during one-shot probes; try/catch logs cleanly.
   });
 
   try {

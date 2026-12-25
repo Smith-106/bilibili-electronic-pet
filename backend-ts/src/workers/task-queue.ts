@@ -3,10 +3,19 @@
  */
 
 import { Queue, Worker, Job, QueueOptions, WorkerOptions, type JobsOptions } from 'bullmq';
-import { RedisConnectionConfig, buildRedisConnectionConfig } from './config.js';
+import {
+  type RedisConnectionConfig,
+  buildProducerRedisConnectionConfig,
+  buildWorkerRedisConnectionConfig,
+} from '../lib/redis-config.js';
 import { NonRetryableWorkerError, RetryableWorkerError } from './errors.js';
 import { recordObservabilityEvent, ensureTraceId } from '../services/observability.js';
-import { WorkerConfig, buildDefaultWorkerConfig } from './worker-config.js';
+import {
+  WorkerConfig,
+  buildDefaultWorkerConfig,
+  buildDefaultWorkerRetryConfig,
+  secondsToMs,
+} from './worker-config.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('task-queue');
@@ -23,6 +32,24 @@ export type BaseTaskPayload = {
  */
 export type TaskProcessor<P extends BaseTaskPayload> = (job: Job<P>) => Promise<Record<string, unknown>>;
 
+export const DEFAULT_WORKER_RETRY_JITTER = 0.5;
+
+/**
+ * Build BullMQ job retry/backoff options from live worker retry env vars
+ * (`WORKER_MAX_RETRIES`, `WORKER_RETRY_BACKOFF`, `WORKER_RETRY_JITTER`).
+ */
+export function buildWorkerRetryJobOptions(): Pick<JobsOptions, 'attempts' | 'backoff'> {
+  const retryConfig = buildDefaultWorkerRetryConfig();
+  return {
+    attempts: Math.max(1, retryConfig.maxRetries),
+    backoff: {
+      type: 'exponential',
+      delay: secondsToMs(retryConfig.retryBackoff),
+      ...(retryConfig.retryJitter ? { jitter: DEFAULT_WORKER_RETRY_JITTER } : {}),
+    },
+  };
+}
+
 /**
  * Task queue factory
  */
@@ -30,15 +57,12 @@ export function createTaskQueue<P extends BaseTaskPayload>(
   queueName: string,
   connection?: RedisConnectionConfig,
 ): Queue<P, unknown, string> {
-  const config = connection ?? buildRedisConnectionConfig();
+  const config = connection ?? buildProducerRedisConnectionConfig();
+  const retryJobOptions = buildWorkerRetryJobOptions();
   const options: QueueOptions = {
     connection: config,
     defaultJobOptions: {
-      attempts: 3,
-      backoff: {
-        type: 'exponential',
-        delay: 2000,
-      },
+      ...retryJobOptions,
       removeOnComplete: {
         count: 100,
         age: 24 * 3600, // 24 hours
@@ -50,7 +74,18 @@ export function createTaskQueue<P extends BaseTaskPayload>(
     },
   };
 
-  return new Queue<P>(queueName, options);
+  const queue = new Queue<P>(queueName, options);
+  // 监听队列级 error 事件，防止 Redis 断连触发 Node 未捕获 error 崩溃
+  if (typeof queue.on === 'function') {
+    queue.on('error', (error: Error) => {
+      log.warn('task_queue_error', {
+        queue: queueName,
+        error_class: error instanceof Error ? error.constructor.name : typeof error,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+  return queue;
 }
 
 /**
@@ -64,7 +99,7 @@ export function createTaskWorker<P extends BaseTaskPayload>(
 ): Worker<P> {
   const config = workerConfig ?? buildDefaultWorkerConfig();
   const killSwitch = (config as WorkerConfig).killSwitch ?? false;
-  const redisConfig = connection ?? buildRedisConnectionConfig();
+  const redisConfig = connection ?? buildWorkerRedisConnectionConfig();
 
   const workerOptions: WorkerOptions = {
     connection: redisConfig,
@@ -217,23 +252,46 @@ export function normalizeQueueError(error: unknown): string {
   return 'queue_unavailable';
 }
 
+const DEFAULT_TRY_ENQUEUE_TIMEOUT_MS = 3000;
+
 export async function tryEnqueueTask<P extends BaseTaskPayload>(
   queue: Queue<P, unknown, string>,
   payload: P,
   jobId?: string,
   options?: JobsOptions,
+  timeoutMs = DEFAULT_TRY_ENQUEUE_TIMEOUT_MS,
 ): Promise<{ queued: true } | { queued: false; error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const addOptions: JobsOptions = {
       ...(options ?? {}),
       ...(jobId ? { jobId } : {}),
     };
-    await (queue.add as unknown as TypedQueueAdd<P>).call(queue, 'process', payload, addOptions);
+    const addPromise = (queue.add as unknown as TypedQueueAdd<P>).call(queue, 'process', payload, addOptions);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      // 超时后若底层 queue.add 晚些 reject，避免触发 UnhandledPromiseRejection
+      addPromise.catch(() => undefined);
+      await Promise.race([
+        addPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('queue_timeout'));
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } else {
+      await addPromise;
+    }
     return { queued: true };
   } catch (error) {
     return {
       queued: false,
       error: normalizeQueueError(error),
     };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }

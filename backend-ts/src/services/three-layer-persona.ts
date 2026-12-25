@@ -169,7 +169,9 @@ function sanitizeCoreTraits(raw: Record<string, unknown>): CoreTraits {
   return result;
 }
 
-function sanitizeSpeakingStyle(raw: Record<string, unknown>): SpeakingStyle {
+const MAX_SPEAKING_STYLE_DEPTH = 1;
+
+function sanitizeSpeakingStyle(raw: Record<string, unknown>, depth = 0): SpeakingStyle {
   const result: SpeakingStyle = {};
   if (typeof raw.tone === 'string' && raw.tone.trim()) {
     result.tone = raw.tone.trim();
@@ -181,13 +183,12 @@ function sanitizeSpeakingStyle(raw: Record<string, unknown>): SpeakingStyle {
   if (raw.sentence_length === 'short' || raw.sentence_length === 'medium' || raw.sentence_length === 'long') {
     result.sentence_length = raw.sentence_length;
   }
-  // G2 style_hints 语料库 (TASK-M3-002): 递归 sanitize 每条 hint (复用 tone 列, 零 migration).
-  // 缺失/非数组 → undefined (byte-for-byte fallback).
-  if (Array.isArray(raw.style_hints)) {
+  // G2 style_hints 语料库 (TASK-M3-002): 限制递归深度为 1，防止恶意深层嵌套 payload 触发栈溢出 DoS。
+  if (depth < MAX_SPEAKING_STYLE_DEPTH && Array.isArray(raw.style_hints)) {
     const hints: SpeakingStyle[] = [];
     for (const item of raw.style_hints) {
       if (item && typeof item === 'object' && !Array.isArray(item)) {
-        hints.push(sanitizeSpeakingStyle(item as Record<string, unknown>));
+        hints.push(sanitizeSpeakingStyle(item as Record<string, unknown>, depth + 1));
       }
     }
     if (hints.length > 0) {
@@ -320,6 +321,7 @@ export function renderThreeLayerPersonaSegment(persona: ThreeLayerPersona, query
     if (ct.extraversion !== undefined) traitLines.push(`extraversion=${scoreLabel(ct.extraversion)}`);
     if (ct.agreeableness !== undefined) traitLines.push(`agreeableness=${scoreLabel(ct.agreeableness)}`);
     if (ct.neuroticism !== undefined) traitLines.push(`neuroticism=${scoreLabel(ct.neuroticism)}`);
+    if (ct.defense_maturity !== undefined) traitLines.push(`defense_maturity=${scoreLabel(ct.defense_maturity)}`);
     if (traitLines.length > 0) {
       parts.push(`人格底色 (Core Traits): ${traitLines.join(', ')}`);
     }

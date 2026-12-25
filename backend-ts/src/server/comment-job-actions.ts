@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 
 import { upsertCompanionFeedItem } from '../app/memory/companion-feed.js';
 import { buildCommentReplyPublishIntent } from '../domain/publish/comment-reply-intent.js';
+import { rememberReplyPhrase as defaultRememberReplyPhrase } from '../services/dedupe.js';
 import { recordObservabilityEvent } from '../services/observability.js';
 import { publishIntentWithResult } from '../services/publisher.js';
 import { createLogger } from '../lib/logger.js';
@@ -67,6 +68,7 @@ type CommentJobActionDeps = {
   createTraceId: (preferred?: string) => string;
   writeAuditLog: (prisma: PrismaClient, input: AuditLogInput) => Promise<void>;
   enqueueCommentEventJob: (payload: Record<string, unknown>) => Promise<QueueResult>;
+  rememberReplyPhrase?: (userId: string, replyText: string) => Promise<void>;
 };
 
 async function retryJob(deps: CommentJobActionDeps, input: RetryJobInput): Promise<RetryJobResult> {
@@ -192,7 +194,19 @@ async function approveJob(deps: CommentJobActionDeps, input: ApproveJobInput): P
     throw { statusCode: 500, detail: 'approve_publish_failed' };
   }
 
-  const newRiskFlags = typeof job.risk_flags === 'string' ? JSON.parse(job.risk_flags) : job.risk_flags || {};
+  let newRiskFlags: Record<string, unknown> = {};
+  if (typeof job.risk_flags === 'string') {
+    try {
+      const parsed = JSON.parse(job.risk_flags);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        newRiskFlags = parsed as Record<string, unknown>;
+      }
+    } catch {
+      newRiskFlags = {};
+    }
+  } else if (job.risk_flags && typeof job.risk_flags === 'object' && !Array.isArray(job.risk_flags)) {
+    newRiskFlags = job.risk_flags as Record<string, unknown>;
+  }
   const updatedJob = await prisma.replyJob.update({
     where: { id: input.jobId },
     data: {
@@ -211,22 +225,9 @@ async function approveJob(deps: CommentJobActionDeps, input: ApproveJobInput): P
 
   try {
     if (comment.user_id) {
-      // ARCH-004: 原冗余 dynamic import db-queries 取已 in-scope 的 prisma (line 67 deps.getPrisma),
-      // server→services 运行时层泄漏 + 隐藏静态分析. 直接用 in-scope prisma.
-      const existingState = await prisma.userState.findUnique({ where: { user_id: comment.user_id } });
-      const recentPhrases = existingState
-        ? typeof existingState.recent_phrases === 'string'
-          ? JSON.parse(existingState.recent_phrases)
-          : existingState.recent_phrases
-        : { phrases: [] };
-      const phrases = Array.isArray(recentPhrases.phrases) ? recentPhrases.phrases : [];
-      phrases.push(replyText.substring(0, 60));
-      if (phrases.length > 20) phrases.shift();
-      await prisma.userState.upsert({
-        where: { user_id: comment.user_id },
-        update: { recent_phrases: JSON.stringify({ phrases }) },
-        create: { user_id: comment.user_id, recent_phrases: JSON.stringify({ phrases: [replyText.substring(0, 60)] }) },
-      });
+      // 复用 Worker 侧 rememberReplyPhrase，保持 UserState.recent_phrases 字典结构一致且不覆盖 cooldown_enabled
+      const rememberPhraseFn = deps.rememberReplyPhrase ?? defaultRememberReplyPhrase;
+      await rememberPhraseFn(comment.user_id, replyText);
     }
   } catch (error) {
     // OBS-004 sibling: userState 反重复短语 upsert 失败非关键路径, 但须可观测 (spec coding-conventions-014).
@@ -319,7 +320,7 @@ async function approveJobsBatch(deps: CommentJobActionDeps, input: { jobIds: num
     payload: { job_ids: input.jobIds, summary },
   });
 
-  return { ok: true, summary, results, trace_id: traceId };
+  return { ok: failed === 0, summary, results, trace_id: traceId };
 }
 
 async function retryJobsBatch(

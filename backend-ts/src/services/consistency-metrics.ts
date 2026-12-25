@@ -24,7 +24,8 @@
  */
 
 import type { CoreTraits } from './three-layer-persona.js';
-import { __llmClientTesting } from './llm-client.js';
+import { invokeLLM } from './llm-client.js';
+import { jaccardTokenSimilarity, tokenizeCjk } from '../lib/cjk-tokenizer.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('consistency-metrics');
@@ -45,15 +46,10 @@ export interface ConsistencyMetric {
 // ============================================================
 
 /**
- * 分词: 按非字母数字字符切分, 转小写, 过滤空 token.
- * 纯 TS 实现, 无分词器依赖 (C-001).
+ * 共享 CJK unigram/bigram + Latin/digit 分词 (W2-01).
  */
 function tokenize(text: string): string[] {
-  if (typeof text !== 'string') return [];
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9一-龥]+/u)
-    .filter((t) => t.length > 0);
+  return tokenizeCjk(text);
 }
 
 /**
@@ -61,21 +57,14 @@ function tokenize(text: string): string[] {
  * 两空集 → 1 (约定: 两空输入视为完全一致).
  */
 function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 && b.size === 0) return 1;
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const t of a) {
-    if (b.has(t)) intersection += 1;
-  }
-  const union = a.size + b.size - intersection;
-  return union === 0 ? 0 : intersection / union;
+  return jaccardTokenSimilarity(a, b);
 }
 
 /**
  * token overlap (Jaccard on word sets) between two raw strings.
  */
 function tokenOverlap(a: string, b: string): number {
-  return jaccardSimilarity(new Set(tokenize(a)), new Set(tokenize(b)));
+  return jaccardTokenSimilarity(a, b);
 }
 
 /**
@@ -378,8 +367,6 @@ export async function llmJudgeConsistency(
     if (a.length === 0 || b.length === 0) {
       return { name, score: 0, details: 'empty input' };
     }
-    const { callLLM, loadLLMConfig } = __llmClientTesting;
-    const config = loadLLMConfig();
     const messages = [
       { role: 'system' as const, content: buildLlmJudgeSystemPrompt() },
       {
@@ -387,7 +374,7 @@ export async function llmJudgeConsistency(
         content: `文本A: ${a}\n\n文本B: ${b}\n\n判定这两段文本语义是否一致, 输出一行 JSON.`,
       },
     ];
-    const response = await callLLM(messages, config);
+    const response = await invokeLLM(messages);
     const verdict = parseLlmJudgeVerdict(response.content);
     if (verdict === null) {
       // 解析失败 fail-open: 不崩, 返 score 0 + raw content 截断.

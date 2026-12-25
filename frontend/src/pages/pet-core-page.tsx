@@ -1,6 +1,12 @@
 ﻿import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { createAdminApi } from '@/lib/admin-api'
+import {
+  createAdminApi,
+  type CompanionInteraction,
+  type PetActionName,
+  type PetNeedSnapshot,
+  type PetProactiveSignal,
+} from '@/lib/admin-api'
 import { cn } from '@/lib/utils'
 import { StatCard } from '@/components/stat-card'
 import { QueryErrorBanner } from '@/components/query-error-banner'
@@ -15,7 +21,7 @@ import { toastMutationError } from '@/lib/feedback'
 
 const api = createAdminApi()
 
-const PET_ACTIONS: Array<{ key: string; label: string; variant: 'default' | 'secondary' | 'outline' }> = [
+const PET_ACTIONS: ReadonlyArray<{ key: PetActionName; label: string; variant: 'default' | 'secondary' | 'outline' }> = [
   { key: 'pat', label: '摸摸', variant: 'default' },
   { key: 'feed', label: '喂食', variant: 'secondary' },
   { key: 'wake', label: '唤醒', variant: 'outline' },
@@ -24,7 +30,6 @@ const PET_ACTIONS: Array<{ key: string; label: string; variant: 'default' | 'sec
 export function PetCorePage() {
   const queryClient = useQueryClient()
   const [note, setNote] = useState('')
-  const [actionPending, setActionPending] = useState('')
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
     queryKey: ['pet-overview'],
@@ -32,36 +37,39 @@ export function PetCorePage() {
   })
 
   const actionMutation = useMutation({
-    mutationFn: ({ action, note }: { action: string; note: string }) =>
+    mutationFn: ({ action, note }: { action: PetActionName; note: string }) =>
       api.recordPetAction(action, note || ''),
+    retry: false,
     onSuccess: (_, vars) => {
       const label = PET_ACTIONS.find((a) => a.key === vars.action)?.label || vars.action
       toast.success(`${label} 已记录`)
       setNote('')
       queryClient.invalidateQueries({ queryKey: ['pet-overview'] })
     },
-    onError: (err: Error, vars) => {
-      toastMutationError(`宠物动作失败: ${err.message}`, {
-        retry: () => actionMutation.mutate(vars),
-      })
-    },
-    onSettled: () => {
-      setActionPending('')
+    onError: (err: Error) => {
+      // 宠物动作属于非幂等追加写入，不提供自动重试，保留备注供人工确认后再提交
+      toastMutationError(`宠物动作失败：${err.message}。备注已保留，请确认状态后再手动触发`)
     },
   })
 
-  const item = (data as Record<string, unknown>)?.item as Record<string, unknown> || {}
-  const snapshot = (item.snapshot as Record<string, unknown>) || {}
-  const companion = (item.companion as Record<string, unknown>) || {}
-  const relationship = (snapshot.relationship as Record<string, unknown>) || {}
-  const progress = (snapshot.progress as Record<string, unknown>) || {}
-  const needs = Array.isArray(snapshot.needs) ? (snapshot.needs as Array<Record<string, unknown>>) : []
-  const signals = Array.isArray(snapshot.proactiveSignals) ? (snapshot.proactiveSignals as Array<Record<string, unknown>>) : []
-  const recentInteractions = Array.isArray(companion.recentInteractions) ? (companion.recentInteractions as Array<Record<string, unknown>>) : []
+  const item = data?.item
+  const snapshot = item?.snapshot
+  const companion = item?.companion
+  const relationship = snapshot?.relationship
+  const progress = snapshot?.progress
+  const needs: readonly PetNeedSnapshot[] = Array.isArray(snapshot?.needs) ? snapshot.needs : []
+  const signals: readonly PetProactiveSignal[] = Array.isArray(snapshot?.proactiveSignals)
+    ? snapshot.proactiveSignals
+    : []
+  const recentInteractions: readonly CompanionInteraction[] = Array.isArray(companion?.recentInteractions)
+    ? companion.recentInteractions
+    : []
 
-  function handleAction(actionKey: string) {
-    if (actionPending) return
-    setActionPending(actionKey)
+  const isActionPending = actionMutation.isPending
+  const pendingActionKey: PetActionName | '' = isActionPending ? (actionMutation.variables?.action ?? '') : ''
+
+  function handleAction(actionKey: PetActionName) {
+    if (actionMutation.isPending) return
     const trimmedNote = note.trim().slice(0, 160)
     actionMutation.mutate({ action: actionKey, note: trimmedNote })
   }
@@ -80,7 +88,7 @@ export function PetCorePage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold tracking-tight">宠物核心</h1>
         <Button variant="outline" onClick={() => void refetch()} disabled={isFetching} aria-busy={isFetching}>
-          <RefreshCw className={`mr-2 h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <RefreshCw className={`mr-2 h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" focusable="false" />
           刷新
         </Button>
       </div>
@@ -99,13 +107,13 @@ export function PetCorePage() {
         <section className="space-y-4 rounded-xl border bg-card p-6 shadow-(--shadow-card)">
           <h2 className="text-base font-semibold">关系与阶段</h2>
           <div className="grid grid-cols-2 gap-3">
-            <StatCard label="关系等级" value={String(relationship.level || '-')} className="border-0 bg-muted/40 shadow-none" />
-            <StatCard label="当前阶段" value={String(progress.progressLabel || '-')} className="border-0 bg-muted/40 shadow-none" />
+            <StatCard label="关系等级" value={relationship?.level || '-'} className="border-0 bg-muted/40 shadow-none" />
+            <StatCard label="当前阶段" value={progress?.progressLabel || '-'} className="border-0 bg-muted/40 shadow-none" />
           </div>
-          {Boolean(relationship.note) && (
-            <p className="break-words text-sm text-muted-foreground">{String(relationship.note)}</p>
+          {Boolean(relationship?.note) && (
+            <p className="break-words text-sm text-muted-foreground">{relationship?.note}</p>
           )}
-          <p className="break-words text-sm text-muted-foreground">{String(progress.nextMilestone || '暂无下一阶段里程碑')}</p>
+          <p className="break-words text-sm text-muted-foreground">{progress?.nextMilestone || '暂无下一阶段里程碑'}</p>
         </section>
 
         {/* Needs */}
@@ -116,7 +124,7 @@ export function PetCorePage() {
           ) : (
             <div className="grid grid-cols-2 gap-3">
               {needs.map((n, i) => (
-                <StatCard key={i} label={String(n.label || n.key || '需求')} value={String(n.value || '-')} className="border-0 bg-muted/40 shadow-none" />
+                <StatCard key={n.key || i} label={n.label || n.key || '需求'} value={n.value || '-'} className="border-0 bg-muted/40 shadow-none" />
               ))}
             </div>
           )}
@@ -130,8 +138,8 @@ export function PetCorePage() {
           ) : (
             <ul className="space-y-2 text-sm">
               {signals.map((s, i) => (
-                <li key={i} className="break-words">
-                  <strong>{String(s.label || s.key || '信号')}</strong>: {String(s.detail || '-')}
+                <li key={s.key || i} className="break-words">
+                  <strong>{s.label || s.key || '信号'}</strong>: {s.detail || '-'}
                 </li>
               ))}
             </ul>
@@ -144,25 +152,25 @@ export function PetCorePage() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <StatCard
               label="宠物名"
-              value={String(companion.petName || '-')}
+              value={companion?.petName || '-'}
               className="border-0 bg-muted/40 shadow-none"
               valueClassName="text-base font-semibold break-words"
             />
             <StatCard
               label="循环模式"
-              value={String(companion.loopMode || '-')}
+              value={companion?.loopMode || '-'}
               className="border-0 bg-muted/40 shadow-none"
               valueClassName="text-base font-semibold break-words"
             />
             <StatCard
               label="状态来源"
-              value={String(companion.adapterLabel || '-')}
+              value={companion?.adapterLabel || '-'}
               className="border-0 bg-muted/40 shadow-none sm:col-span-2"
               valueClassName="text-base font-semibold break-words"
             />
           </div>
-          {Boolean(companion.statusLine) && (
-            <p className="break-words text-sm text-muted-foreground">{String(companion.statusLine)}</p>
+          {Boolean(companion?.statusLine) && (
+            <p className="break-words text-sm text-muted-foreground">{companion?.statusLine}</p>
           )}
         </section>
 
@@ -179,7 +187,7 @@ export function PetCorePage() {
               placeholder="可选备注，会写入 pet-core 交互历史。"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              disabled={!!actionPending}
+              disabled={isActionPending}
               aria-describedby="note-counter"
             />
             <p
@@ -199,16 +207,16 @@ export function PetCorePage() {
                 size="sm"
                 variant={a.variant}
                 onClick={() => handleAction(a.key)}
-                disabled={!!actionPending}
-                aria-busy={actionPending === a.key}
+                disabled={isActionPending}
+                aria-busy={pendingActionKey === a.key}
               >
-                {actionPending === a.key && <Loader2 className="animate-spin" aria-hidden="true" />}
-                {actionPending === a.key ? `${a.label}...` : a.label}
+                {pendingActionKey === a.key && <Loader2 className="animate-spin" aria-hidden="true" focusable="false" />}
+                {pendingActionKey === a.key ? `${a.label}...` : a.label}
               </Button>
             ))}
           </div>
           <p className="text-sm text-muted-foreground" role="status">
-            {actionPending ? '正在记录宠物动作...' : '准备记录下一次宠物动作。'}
+            {isActionPending ? '正在记录宠物动作...' : '准备记录下一次宠物动作。'}
           </p>
         </section>
 
@@ -220,16 +228,16 @@ export function PetCorePage() {
           ) : (
             <div className="space-y-3">
               {recentInteractions.map((entry, i) => (
-                <div key={i} className="rounded-lg border bg-background/50 p-3">
+                <div key={`${entry.kind}-${entry.timestamp}-${i}`} className="rounded-lg border bg-background/50 p-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium">{String(entry.title || entry.kind || '互动')}</div>
-                      <div className="mt-1 break-words text-sm text-muted-foreground">{String(entry.detail || '-')}</div>
+                      <div className="text-sm font-medium">{entry.title || entry.kind || '互动'}</div>
+                      <div className="mt-1 break-words text-sm text-muted-foreground">{entry.detail || '-'}</div>
                     </div>
                     <div className="shrink-0 text-right text-xs text-muted-foreground">
-                      <div>{String(entry.source || 'pet-core')}</div>
+                      <div>{entry.source || 'pet-core'}</div>
                       <div className="mt-1">
-                        <Timestamp value={typeof entry.timestamp === 'string' ? entry.timestamp : null} />
+                        <Timestamp value={entry.timestamp || null} />
                       </div>
                     </div>
                   </div>

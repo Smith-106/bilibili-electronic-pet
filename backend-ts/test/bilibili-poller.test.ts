@@ -139,6 +139,7 @@ describe('pollAllVideos runtime config integration', () => {
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
+        code: 0,
         data: {
           replies: [
             {
@@ -188,6 +189,7 @@ describe('pollAllVideos runtime config integration', () => {
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
+        code: 0,
         data: {
           replies: [
             {
@@ -233,6 +235,7 @@ describe('pollAllVideos runtime config integration', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               {
@@ -249,6 +252,7 @@ describe('pollAllVideos runtime config integration', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [],
           },
@@ -341,6 +345,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             aid: 1001,
           },
@@ -349,6 +354,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               {
@@ -391,21 +397,21 @@ describe('pollVideoById', () => {
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
-      'https://api.bilibili.com/x/v2/reply?type=1&oid=1001&pn=1&ps=20&sort=1',
+      'https://api.bilibili.com/x/v2/reply?type=1&oid=1001&pn=1&ps=20&sort=0',
       expect.objectContaining({
         headers: expect.objectContaining({
-          Cookie: 'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid;',
+          Cookie: 'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid',
         }),
       }),
     );
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenNthCalledWith(1, {
       where: { id: 31 },
-      data: { aid: 1001 },
+      data: { aid: 1001n },
     });
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenNthCalledWith(2, {
       where: { id: 31 },
       data: {
-        last_rpid: 12,
+        last_rpid: 12n,
         last_polled_at: expect.any(Date),
         last_poll_status: 'ok',
         last_poll_error: null,
@@ -528,6 +534,7 @@ describe('pollVideoById', () => {
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
+        code: 0,
         data: {
           replies: [
             {
@@ -595,6 +602,7 @@ describe('pollVideoById', () => {
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
+        code: 0,
         data: {
           replies: null,
         },
@@ -642,6 +650,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               {
@@ -660,6 +669,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [],
           },
@@ -672,7 +682,7 @@ describe('pollVideoById', () => {
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith({
       where: { id: 48 },
       data: {
-        last_rpid: 12,
+        last_rpid: 12n,
         last_polled_at: expect.any(Date),
         last_poll_status: 'ok',
         last_poll_error: null,
@@ -733,6 +743,7 @@ describe('pollVideoById', () => {
       return {
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               {
@@ -767,7 +778,7 @@ describe('pollVideoById', () => {
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith({
       where: { id: 50 },
       data: {
-        last_rpid: 7005,
+        last_rpid: 7005n,
         last_polled_at: expect.any(Date),
         last_poll_status: 'ok',
         last_poll_error: null,
@@ -819,7 +830,7 @@ describe('pollVideoById', () => {
         {
           bvid: 'BV-http-error',
           comments: 0,
-          status: 'success',
+          status: 'error',
         },
       ],
     });
@@ -942,7 +953,7 @@ describe('pollVideoById', () => {
         {
           bvid: 'BV-retry',
           comments: 0,
-          status: 'success',
+          status: 'error',
         },
       ],
     });
@@ -987,7 +998,7 @@ describe('pollVideoById', () => {
 
     expect(result.details[0]).toMatchObject({
       bvid: 'BV-timeout',
-      status: 'success',
+      status: 'error',
       comments: 0,
     });
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith({
@@ -1028,7 +1039,7 @@ describe('pollVideoById', () => {
 
     expect(result.details[0]).toMatchObject({
       bvid: 'BV-plain-retry',
-      status: 'success',
+      status: 'error',
       comments: 0,
     });
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('plain network down'));
@@ -1068,6 +1079,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               { rpid: 'not-a-number', mid: 1, content: { message: 'bad' }, parent: 0, ctime: 1 },
@@ -1079,6 +1091,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               { rpid: 200, mid: 2, content: { message: 'dup-across-page' }, parent: 0, ctime: 2 },
@@ -1120,6 +1133,7 @@ describe('pollVideoById', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
+          code: 0,
           data: {
             replies: [
               { rpid: 301, mid: 1, content: { message: 'a' }, parent: 0, ctime: 1 },
@@ -1128,7 +1142,7 @@ describe('pollVideoById', () => {
           },
         }),
       })
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: { replies: [] } }) });
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ code: 0, data: { replies: [] } }) });
 
     const p2002 = Object.assign(new Error('Unique constraint'), { code: 'P2002' });
     mockPrisma.comment.createMany.mockRejectedValueOnce(p2002);
@@ -1143,9 +1157,171 @@ describe('pollVideoById', () => {
     expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 62 },
-        data: expect.objectContaining({ last_rpid: 302, last_poll_status: 'ok' }),
+        data: expect.objectContaining({ last_rpid: 302n, last_poll_status: 'ok' }),
       }),
     );
     infoSpy.mockRestore();
+  });
+
+  it('guards last_rpid watermark and preserves error status on partial page failure (W0-02)', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    loadBilibiliRuntimeConfig.mockResolvedValue(runtimeConfig);
+    mockPrisma.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      id: 63,
+      bvid: 'BV-partial',
+      aid: 1063n,
+      last_rpid: 100n,
+    });
+    mockPrisma.bilibiliVideo.update.mockResolvedValue(undefined);
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            replies: [
+              { rpid: 205, mid: 1, content: { message: 'page1-newest' }, parent: 0, ctime: 2 },
+              { rpid: 204, mid: 2, content: { message: 'page1-second' }, parent: 0, ctime: 1 },
+            ],
+          },
+        }),
+      })
+      // Non-retryable 404 on page 2 simulates mid-pagination failure without timer delay
+      .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) });
+
+    const result = await pollVideoById(63);
+
+    // Page 1 comments are still persisted durably
+    expect(mockPrisma.comment.createMany).toHaveBeenCalledTimes(1);
+    expect(result.comments).toBe(2);
+    expect(result.details[0]).toMatchObject({
+      bvid: 'BV-partial',
+      comments: 2,
+      status: 'partial_error',
+    });
+    // Watermark must NOT advance and last_poll_status must NOT be overwritten with 'ok'
+    expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith({
+      where: { id: 63 },
+      data: { last_poll_status: 'error', last_poll_error: 'retry_exhausted' },
+    });
+    infoSpy.mockRestore();
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('handles 64-bit BigInt rpid/aid > 2^53-1 without precision loss and forwards buvid4 cookie (W0-02)', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    loadBilibiliRuntimeConfig.mockResolvedValue({ ...runtimeConfig, buvid4: 'db-buvid4' });
+    mockPrisma.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      id: 64,
+      bvid: 'BV-bigint',
+      aid: 9007199254740993n,
+      last_rpid: 9007199254740994n,
+    });
+    mockPrisma.bilibiliVideo.update.mockResolvedValue(undefined);
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            replies: [
+              {
+                rpid: 9007199254740996,
+                rpid_str: '9007199254740997',
+                mid: 1,
+                mid_str: '9007199254740999',
+                content: { message: 'huge-rpid-1' },
+                parent: 0,
+                parent_str: '9007199254740995',
+                ctime: 1700000002,
+              },
+              {
+                rpid: 9007199254740996,
+                rpid_str: '9007199254740995',
+                mid: 2,
+                content: { message: 'huge-rpid-2' },
+                parent: 0,
+                ctime: 1700000001,
+              },
+            ],
+          },
+        }),
+      })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ code: 0, data: { replies: [] } }) });
+
+    const result = await pollVideoById(64);
+
+    expect(result.comments).toBe(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://api.bilibili.com/x/v2/reply?type=1&oid=9007199254740993&pn=1&ps=20&sort=0',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Cookie: 'SESSDATA=db-sess; bili_jct=db-jct; BUVID3=db-buvid; buvid4=db-buvid4',
+        }),
+      }),
+    );
+    expect(mockPrisma.comment.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          canonical_comment_id: 'bilibili:9007199254740997',
+          comment_id: '9007199254740997',
+          user_id: '9007199254740999',
+          parent_id: '9007199254740995',
+        }),
+        expect.objectContaining({
+          canonical_comment_id: 'bilibili:9007199254740995',
+          comment_id: '9007199254740995',
+        }),
+      ],
+    });
+    expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 64 },
+        data: expect.objectContaining({
+          last_rpid: 9007199254740997n,
+          last_poll_status: 'ok',
+        }),
+      }),
+    );
+    infoSpy.mockRestore();
+  });
+
+  it('treats non-zero Bilibili JSON error codes (e.g. -412) as errors rather than empty pages', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers();
+    loadBilibiliRuntimeConfig.mockResolvedValue(runtimeConfig);
+    mockPrisma.bilibiliVideo.findUnique.mockResolvedValueOnce({
+      id: 65,
+      bvid: 'BV-412',
+      aid: 1065n,
+      last_rpid: 0n,
+    });
+    mockPrisma.bilibiliVideo.update.mockResolvedValue(undefined);
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ code: -412, message: 'request intercepted' }),
+    });
+
+    const pending = pollVideoById(65);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result.details[0]).toMatchObject({
+      bvid: 'BV-412',
+      comments: 0,
+      status: 'error',
+    });
+    expect(mockPrisma.bilibiliVideo.update).toHaveBeenCalledWith({
+      where: { id: 65 },
+      data: { last_poll_status: 'error', last_poll_error: 'retry_exhausted' },
+    });
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 });

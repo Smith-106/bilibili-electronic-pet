@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseEnvFloat, parseEnvInt, parseOptionalEnvInt } from '../src/lib/env-parse.js';
+import {
+  MAX_INTERVAL_SECONDS,
+  MAX_TIMEOUT_MS,
+  parseEnvBoolean,
+  parseEnvFloat,
+  parseEnvInt,
+  parseOptionalEnvInt,
+} from '../src/lib/env-parse.js';
 
 describe('env-parse bounded helpers (ISS-011)', () => {
   describe('parseEnvInt', () => {
@@ -53,6 +60,31 @@ describe('env-parse bounded helpers (ISS-011)', () => {
       expect(parseOptionalEnvInt('0', 1, 128)).toBeUndefined();
       expect(parseOptionalEnvInt('129', 1, 128)).toBeUndefined();
       expect(parseOptionalEnvInt('16', 1, 128)).toBe(16);
+    });
+  });
+
+  describe('parseEnvBoolean & timer bounds (W1-02)', () => {
+    it('parses canonical true/false tokens case-insensitively and falls back on unknown values', () => {
+      expect(parseEnvBoolean(undefined, true)).toBe(true);
+      expect(parseEnvBoolean('   ', false)).toBe(false);
+      expect(parseEnvBoolean('true', false)).toBe(true);
+      expect(parseEnvBoolean('1', false)).toBe(true);
+      expect(parseEnvBoolean(' YES ', false)).toBe(true);
+      expect(parseEnvBoolean('On', false)).toBe(true);
+      expect(parseEnvBoolean('false', true)).toBe(false);
+      expect(parseEnvBoolean('0', true)).toBe(false);
+      expect(parseEnvBoolean('no', true)).toBe(false);
+      expect(parseEnvBoolean('OFF', true)).toBe(false);
+      expect(parseEnvBoolean('maybe', true)).toBe(true);
+      expect(parseEnvBoolean('maybe', false)).toBe(false);
+    });
+
+    it('keeps MAX_INTERVAL_SECONDS * 1000 within 32-bit signed timeout limit', () => {
+      expect(MAX_TIMEOUT_MS).toBe(2_147_483_647);
+      expect(MAX_INTERVAL_SECONDS * 1000).toBeLessThanOrEqual(MAX_TIMEOUT_MS);
+      expect(parseEnvInt('999999999', 300, 1, MAX_INTERVAL_SECONDS, { overflow: 'clamp-max' })).toBe(
+        MAX_INTERVAL_SECONDS,
+      );
     });
   });
 });

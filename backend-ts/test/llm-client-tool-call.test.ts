@@ -480,3 +480,58 @@ describe('parseLLMResponse Ollama tool_calls 解析 (TASK-M3-003 G3)', () => {
     expect(resp.toolCalls).toBeUndefined();
   });
 });
+
+describe('W2-01 Claude system elevation, adjacent role merging, and strict response validation', () => {
+  it('elevates multiple system messages into top-level system and merges adjacent user/assistant messages', async () => {
+    process.env.LLM_PROVIDER = 'claude';
+    process.env.LLM_MODEL = 'claude-sonnet-4-6';
+    process.env.LLM_BASE_URL = 'https://api.anthropic.com';
+    const { getCalls } = mockFetchOnce({
+      content: [{ type: 'text', text: 'merged ok' }],
+    });
+    const config = __llmClientTesting.loadLLMConfig();
+
+    await __llmClientTesting.callLLM(
+      [
+        { role: 'system', content: 'sys-1' },
+        { role: 'system', content: 'sys-2' },
+        { role: 'user', content: 'u-1' },
+        { role: 'user', content: 'u-2' },
+        { role: 'assistant', content: 'a-1' },
+        { role: 'assistant', content: 'a-2' },
+        { role: 'user', content: 'u-3' },
+      ],
+      config,
+    );
+
+    const body = JSON.parse(getCalls()[0].body);
+    expect(body.system).toBe('sys-1\n\nsys-2');
+    expect(body.messages).toEqual([
+      { role: 'user', content: 'u-1\n\nu-2' },
+      { role: 'assistant', content: 'a-1\n\na-2' },
+      { role: 'user', content: 'u-3' },
+    ]);
+  });
+
+  it('parseLLMResponse throws on invalid OpenAI/Claude/Ollama payloads instead of stringifying objects', () => {
+    const openaiConfig = __llmClientTesting.loadLLMConfig();
+    const claudeConfig = { ...openaiConfig, provider: 'claude' as const };
+    const ollamaConfig = { ...openaiConfig, provider: 'ollama' as const };
+
+    expect(() => __llmClientTesting.parseLLMResponse('raw text', openaiConfig)).toThrow(
+      /LLM invalid response structure/,
+    );
+    expect(() => __llmClientTesting.parseLLMResponse({ choices: [] }, openaiConfig)).toThrow(
+      /LLM invalid response structure/,
+    );
+    expect(() => __llmClientTesting.parseLLMResponse({ choices: [{ message: {} }] }, openaiConfig)).toThrow(
+      /LLM invalid response structure/,
+    );
+    expect(() => __llmClientTesting.parseLLMResponse({ content: 'not-array' }, claudeConfig)).toThrow(
+      /LLM invalid response structure/,
+    );
+    expect(() => __llmClientTesting.parseLLMResponse({ unexpected: true }, ollamaConfig)).toThrow(
+      /LLM invalid response structure/,
+    );
+  });
+});

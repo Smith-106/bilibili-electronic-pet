@@ -21,6 +21,19 @@ function hasText(value) {
   return String(value ?? '').trim().length > 0;
 }
 
+const CREDENTIAL_ENCRYPTION_KEY_PATTERN = /^[0-9a-fA-F]{64}$/;
+
+function inspectCredentialEncryptionKey(env) {
+  const raw = String(env.CREDENTIAL_ENCRYPTION_KEY ?? env.BILIBILI_COOKIE_ENCRYPTION_KEY ?? '').trim();
+  if (!raw) {
+    return { present: false, valid: false, status: 'missing' };
+  }
+  if (!CREDENTIAL_ENCRYPTION_KEY_PATTERN.test(raw)) {
+    return { present: true, valid: false, status: 'invalid_format' };
+  }
+  return { present: true, valid: true, status: 'valid' };
+}
+
 function parseArgs(argv) {
   const result = {
     baseUrl: null,
@@ -277,6 +290,7 @@ function buildEnvMatrix(env, options) {
     hasText(env.BILIBILI_SESSDATA) &&
     hasText(env.BILIBILI_BILI_JCT) &&
     hasText(env.BILIBILI_BUVID3);
+  const encryptionKey = inspectCredentialEncryptionKey(env);
 
   return [
     { name: 'API_KEY', required: strict || nativeRealChain, present: hasText(options.apiKey) },
@@ -326,9 +340,11 @@ function buildEnvMatrix(env, options) {
     },
     {
       name: 'CREDENTIAL_ENCRYPTION_KEY (or legacy BILIBILI_COOKIE_ENCRYPTION_KEY)',
-      required: false,
-      present: hasText(env.CREDENTIAL_ENCRYPTION_KEY) || hasText(env.BILIBILI_COOKIE_ENCRYPTION_KEY),
-      note: 'Required when runtime credentials are stored in the database',
+      required: strict || nativeRealChain,
+      present: encryptionKey.valid,
+      configured: encryptionKey.present,
+      valid_format: encryptionKey.valid,
+      note: 'Required at backend/worker boot and in strict preflight; must be 64-character hex (/^[0-9a-fA-F]{64}$/)',
     },
   ];
 }
@@ -485,6 +501,8 @@ function createPreflightCapability({
 
 function buildDeliveryPreflight(env, options = {}) {
   const expandedScopeTrial = options.expandedScopeTrial === true;
+  const strict = options.strict === true;
+  const preReleaseRealChain = options.preReleaseRealChain === true;
   const llmProvider = String(env.LLM_PROVIDER ?? 'mock').trim().toLowerCase() || 'mock';
   const llmMissing = [];
   const llmNotes = [];
@@ -557,8 +575,7 @@ function buildDeliveryPreflight(env, options = {}) {
     hasText(env.BILIBILI_SESSDATA) &&
     hasText(env.BILIBILI_BILI_JCT) &&
     hasText(env.BILIBILI_BUVID3);
-  const encryptionKeyPresent =
-    hasText(env.CREDENTIAL_ENCRYPTION_KEY) || hasText(env.BILIBILI_COOKIE_ENCRYPTION_KEY);
+  const encryptionKey = inspectCredentialEncryptionKey(env);
   let nativeStatus = nativeCapabilityActive ? 'configured' : 'inactive';
 
   if (nativeCapabilityActive && !envCredentialPresent) {
@@ -566,11 +583,33 @@ function buildDeliveryPreflight(env, options = {}) {
     nativeMissing.push('BILIBILI_SESSDATA/BILIBILI_BILI_JCT/BILIBILI_BUVID3 or active DB credential');
     nativeNotes.push('An active database credential can satisfy runtime auth even when env cookies are absent.');
   }
-  if (nativeCapabilityActive && !encryptionKeyPresent) {
-    nativeNotes.push('Set CREDENTIAL_ENCRYPTION_KEY when runtime credentials will be stored in the database.');
+  if (nativeCapabilityActive && !encryptionKey.present) {
+    nativeNotes.push('Set CREDENTIAL_ENCRYPTION_KEY (64-char hex) for runtime boot and encrypted DB credential storage.');
+  } else if (nativeCapabilityActive && !encryptionKey.valid) {
+    nativeNotes.push('CREDENTIAL_ENCRYPTION_KEY must be a valid 64-character hexadecimal string (/^[0-9a-fA-F]{64}$/).');
   }
   if (realPublishMode) {
     nativeNotes.push('real_publish mode uses native Bilibili runtime credentials and delivery checks.');
+  }
+
+  const encryptionRequired = strict || preReleaseRealChain || nativeCapabilityActive;
+  const encryptionActive = encryptionRequired || encryptionKey.present;
+  const encryptionMissing = [];
+  const encryptionNotes = [
+    'API and Worker fail closed at boot unless CREDENTIAL_ENCRYPTION_KEY (or legacy BILIBILI_COOKIE_ENCRYPTION_KEY) is a 64-character hex string.',
+  ];
+  let encryptionStatus = 'inactive';
+
+  if (encryptionActive) {
+    if (!encryptionKey.present) {
+      encryptionStatus = 'missing_inputs';
+      encryptionMissing.push('CREDENTIAL_ENCRYPTION_KEY (64-char hex)');
+    } else if (!encryptionKey.valid) {
+      encryptionStatus = 'invalid_inputs';
+      encryptionMissing.push('CREDENTIAL_ENCRYPTION_KEY (must match /^[0-9a-fA-F]{64}$/)');
+    } else {
+      encryptionStatus = 'configured';
+    }
   }
 
   const externalTrialMissing = [];
@@ -665,6 +704,16 @@ function buildDeliveryPreflight(env, options = {}) {
       optionalInputs: [],
       missingInputs: commentIngressMissing,
       notes: ['Required for production comment event ingress and strict product smoke.'],
+    }),
+    createPreflightCapability({
+      capability: 'credential_encryption',
+      active: encryptionActive,
+      status: encryptionStatus,
+      mode: 'aes-256-gcm-hex64',
+      requiredInputs: ['CREDENTIAL_ENCRYPTION_KEY (64-char hex)'],
+      optionalInputs: ['CREDENTIAL_ENCRYPTION_KEY_PREVIOUS', 'BILIBILI_COOKIE_ENCRYPTION_KEY'],
+      missingInputs: encryptionMissing,
+      notes: encryptionNotes,
     }),
     createPreflightCapability({
       capability: 'external_platform_trial',
@@ -774,7 +823,11 @@ async function main() {
   const preflightOnly = parsedArgs.preflightOnly;
   const reportPath = parsedArgs.reportPath ?? process.env.REPORT_PATH ?? null;
 
-  const deliveryPreflight = buildDeliveryPreflight(process.env, { expandedScopeTrial });
+  const deliveryPreflight = buildDeliveryPreflight(process.env, {
+    expandedScopeTrial,
+    strict,
+    preReleaseRealChain,
+  });
 
   const report = {
     started_at: new Date().toISOString(),

@@ -3,6 +3,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPetCoreRepository } from '../src/infra/db/repositories/pet-core-repository.js';
 
 const mockPrisma = {
+  $transaction: vi.fn(async (cb: unknown) =>
+    typeof cb === 'function'
+      ? (cb as (tx: typeof mockPrisma) => Promise<unknown>)(mockPrisma)
+      : Promise.all(cb as Promise<unknown>[]),
+  ),
   petState: {
     findUnique: vi.fn(),
     upsert: vi.fn(),
@@ -10,14 +15,32 @@ const mockPrisma = {
   petAction: {
     findMany: vi.fn(),
     create: vi.fn(),
+    deleteMany: vi.fn(),
+  },
+  memorySpace: {
+    findUnique: vi.fn(),
+  },
+  memoryItem: {
+    findMany: vi.fn(),
+    deleteMany: vi.fn(),
   },
 };
 
 beforeEach(() => {
+  mockPrisma.$transaction.mockReset();
+  mockPrisma.$transaction.mockImplementation(async (cb: unknown) =>
+    typeof cb === 'function'
+      ? (cb as (tx: typeof mockPrisma) => Promise<unknown>)(mockPrisma)
+      : Promise.all(cb as Promise<unknown>[]),
+  );
   mockPrisma.petState.findUnique.mockReset();
   mockPrisma.petState.upsert.mockReset();
   mockPrisma.petAction.findMany.mockReset();
   mockPrisma.petAction.create.mockReset();
+  mockPrisma.petAction.deleteMany.mockReset();
+  mockPrisma.memorySpace.findUnique.mockReset();
+  mockPrisma.memoryItem.findMany.mockReset();
+  mockPrisma.memoryItem.deleteMany.mockReset();
 });
 
 describe('pet core repository', () => {
@@ -241,5 +264,138 @@ describe('pet core repository', () => {
         state_metadata: JSON.stringify({}),
       },
     });
+  });
+
+  it('records state update, action creation, and history trimming atomically inside $transaction', async () => {
+    const repository = createPetCoreRepository(mockPrisma as never);
+    const now = new Date('2026-04-12T01:00:00.000Z');
+    mockPrisma.petState.findUnique.mockResolvedValue({
+      id: 7,
+      profile_key: 'default',
+      pet_name: 'Mochi',
+      species: 'browser-companion',
+      archetype: 'gentle-helper',
+      mood_label: 'Curious',
+      mood_note: 'Initial',
+      relationship_level: 'Settling',
+      relationship_note: 'Still settling',
+      progress_stage: 'starter',
+      progress_label: 'Starter loop',
+      next_milestone: 'Stable care rhythm',
+      last_check_in_at: null,
+      needs_json: '[]',
+      proactive_signals_json: '[]',
+      state_metadata: '{"action_count":1}',
+      created_at: now,
+      updated_at: now,
+    });
+    mockPrisma.petState.upsert.mockResolvedValue({
+      id: 7,
+      profile_key: 'default',
+      pet_name: 'Mochi',
+      species: 'browser-companion',
+      archetype: 'gentle-helper',
+      mood_label: 'Comforted',
+      mood_note: 'Pat strengthened',
+      relationship_level: 'Settling',
+      relationship_note: 'Still settling',
+      progress_stage: 'starter',
+      progress_label: 'Starter loop',
+      next_milestone: 'Stable care rhythm',
+      last_check_in_at: now,
+      needs_json: '[]',
+      proactive_signals_json: '[]',
+      state_metadata: '{"action_count":2}',
+      created_at: now,
+      updated_at: now,
+    });
+    mockPrisma.petAction.create.mockResolvedValue({
+      id: 501,
+      profile_key: 'default',
+      action: 'pat',
+      note: 'good job',
+      event_detail: 'Pat interaction recorded. good job',
+      state_metadata: '{"progress_stage":"starter"}',
+      created_at: now,
+      pet_state_id: 7,
+    });
+    // 1st findMany: overflow pet_actions; 2nd findMany: recent actions
+    mockPrisma.petAction.findMany
+      .mockResolvedValueOnce([{ id: 1 }, { id: 2 }])
+      .mockResolvedValueOnce([
+        {
+          id: 501,
+          profile_key: 'default',
+          action: 'pat',
+          note: 'good job',
+          event_detail: 'Pat interaction recorded. good job',
+          state_metadata: '{"progress_stage":"starter"}',
+          created_at: now,
+          pet_state_id: 7,
+        },
+      ]);
+    mockPrisma.petAction.deleteMany.mockResolvedValue({ count: 2 });
+    mockPrisma.memorySpace.findUnique.mockResolvedValue({ id: 99 });
+    mockPrisma.memoryItem.findMany.mockResolvedValue([{ id: 10 }, { id: 11 }, { id: 12 }]);
+    mockPrisma.memoryItem.deleteMany.mockResolvedValue({ count: 3 });
+
+    const result = await repository.recordActionAtomic({
+      profileKey: 'default',
+      maxActionHistory: 500,
+      maxCompanionMemoryHistory: 200,
+      recentActionsLimit: 6,
+      computeTransition: (current) => {
+        expect(current?.state_metadata.action_count).toBe(1);
+        return {
+          nextState: {
+            profile_key: 'default',
+            pet_name: 'Mochi',
+            species: 'browser-companion',
+            archetype: 'gentle-helper',
+            mood_label: 'Comforted',
+            mood_note: 'Pat strengthened',
+            relationship_level: 'Settling',
+            relationship_note: 'Still settling',
+            progress_stage: 'starter',
+            progress_label: 'Starter loop',
+            next_milestone: 'Stable care rhythm',
+            last_check_in_at: now,
+            needs: [],
+            proactive_signals: [],
+            state_metadata: { action_count: 2 },
+          },
+          action: 'pat',
+          note: 'good job',
+          eventDetail: 'Pat interaction recorded. good job',
+          actionStateMetadata: { progress_stage: 'starter' },
+        };
+      },
+    });
+
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.petAction.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [1, 2] } } });
+    expect(mockPrisma.memorySpace.findUnique).toHaveBeenCalledWith({
+      where: { space_key: 'companion:system' },
+      select: { id: true },
+    });
+    expect(mockPrisma.memoryItem.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [10, 11, 12] } } });
+    expect(result.state.id).toBe(7);
+    expect(result.action.id).toBe(501);
+    expect(result.recentActions).toHaveLength(1);
+    expect(result.trimmedActions).toBe(2);
+    expect(result.trimmedCompanionMemoryItems).toBe(3);
+  });
+
+  it('propagates transaction failure without swallowing errors', async () => {
+    const repository = createPetCoreRepository(mockPrisma as never);
+    mockPrisma.$transaction.mockRejectedValueOnce(new Error('tx_conflict'));
+
+    await expect(
+      repository.recordActionAtomic({
+        computeTransition: () => {
+          throw new Error('should_not_run');
+        },
+      }),
+    ).rejects.toThrow('tx_conflict');
   });
 });

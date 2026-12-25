@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
+import { DomainHttpError } from '../src/lib/domain-errors.js';
 import { registerAdminCoreRoutes, type AdminCoreRouteDependencies } from '../src/routes/admin-core.js';
 import type { CompanionStateV2, RuntimeSettings } from '../src/server/contracts.js';
 
@@ -421,6 +422,38 @@ describe('admin core route coverage', () => {
     expect(jobs.statusCode).toBe(401);
     expect(deps.getAdminOverview).not.toHaveBeenCalled();
     expect(deps.listAdminJobs).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+
+  it('maps unconfigured platform enable errors to HTTP 409 conflict', async () => {
+    const updatePlatformConnectionControl = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new DomainHttpError(409, 'platform_not_configured', 'PLATFORM_NOT_CONFIGURED');
+      })
+      .mockImplementationOnce(() => {
+        throw new Error('platform_not_configured');
+      });
+    const { app } = createApp({ updatePlatformConnectionControl });
+
+    const domainRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/platforms/qq/control',
+      headers: { 'x-api-key': 'admin-key' },
+      payload: { enabled: true },
+    });
+    const legacyRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/platforms/douyin/control',
+      headers: { 'x-api-key': 'admin-key' },
+      payload: { enabled: true },
+    });
+
+    expect(domainRes.statusCode).toBe(409);
+    expect(domainRes.json()).toEqual({ detail: 'platform_not_configured' });
+    expect(legacyRes.statusCode).toBe(409);
+    expect(legacyRes.json()).toEqual({ detail: 'platform_not_configured' });
 
     await app.close();
   });

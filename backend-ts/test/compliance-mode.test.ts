@@ -479,7 +479,7 @@ describe('comment-ingest compliance gate force-on (TASK-003, G3 ISS-001)', () =>
     expect(recordObservabilityEventMock).toHaveBeenCalledWith(
       expect.objectContaining({
         event_type: 'passive_response_gate',
-        status: 'rejected',
+        status: 'gated_out',
       }),
     );
   });

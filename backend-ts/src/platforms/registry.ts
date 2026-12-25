@@ -1,6 +1,8 @@
 import type { RuntimeSettings } from '../domain/contracts/runtime.js';
 import { PLATFORM_NAMES, type PlatformAdapterContract, type PlatformName } from '../domain/contracts/platform.js';
+import { MAX_INTERVAL_SECONDS, parseEnvBoolean, parseEnvInt } from '../lib/env-parse.js';
 import type { CollectorSource } from '../services/collector.js';
+import { isCompliancePassive } from '../services/compliance-mode.js';
 
 export type PlatformIngressRoute = {
   path: string;
@@ -20,14 +22,14 @@ export type RegisteredPlatformAdapter = PlatformAdapterContract & {
   resolvePollingRuntime: (env?: NodeJS.ProcessEnv) => PlatformPollingRuntime;
 };
 
-function parseBoolean(value: string | undefined, defaultValue: boolean): boolean {
-  if (value == null) return defaultValue;
-  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
-}
-
-function parseInteger(value: string | undefined, defaultValue: number): number {
-  const parsed = Number.parseInt(value ?? '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
+function isPassiveForEnv(env: NodeJS.ProcessEnv): boolean {
+  if (env === process.env) {
+    return isCompliancePassive();
+  }
+  if (env.COMPLIANCE_MODE !== undefined) {
+    return env.COMPLIANCE_MODE.trim().toLowerCase() === 'passive';
+  }
+  return isCompliancePassive();
 }
 
 const PLATFORM_ADAPTERS: Record<PlatformName, RegisteredPlatformAdapter> = {
@@ -42,8 +44,10 @@ const PLATFORM_ADAPTERS: Record<PlatformName, RegisteredPlatformAdapter> = {
     resolvePublishSource: (settings) => settings.platformBilibiliPublishSource.trim() || 'bilibili-bot',
     isEnabled: (settings) => settings.platformBilibiliEnabled || settings.bilibiliEnabled,
     resolvePollingRuntime: (env = process.env) => ({
-      enabled: parseBoolean(env.BILIBILI_POLL_ENABLED, false),
-      intervalSeconds: parseInteger(env.BILIBILI_POLL_INTERVAL_SECONDS, 300),
+      enabled: !isPassiveForEnv(env) && parseEnvBoolean(env.BILIBILI_POLL_ENABLED, false),
+      intervalSeconds: parseEnvInt(env.BILIBILI_POLL_INTERVAL_SECONDS, 300, 1, MAX_INTERVAL_SECONDS, {
+        overflow: 'clamp-max',
+      }),
     }),
   },
   qq: {
